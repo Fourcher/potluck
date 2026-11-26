@@ -37,6 +37,25 @@ var (
 // faster, DSpark drafts supported. Measured on LLMOS: same writing speed (5.9 words/s).
 const engineTag = "b12728"
 
+// engineDigests are the SHA-256 sums of the engine files Potluck installs, for engineTag.
+// Each was checked on 2026-11-26 against llama.cpp's signed build record (GitHub artifact
+// attestation from its own release-publish workflow, `gh attestation verify --repo
+// ggml-org/llama.cpp`), so they are the files llama.cpp's own build made. Kept here, a file
+// changed on GitHub later is refused rather than trusted because GitHub lists its new sum.
+// Update them with engineTag.
+var engineDigests = map[string]string{
+	"llama-b12728-bin-macos-arm64.tar.gz":       "001140842db7fa5253e57f891c14db5377937faf07d955a2646b471df0e7d9bd",
+	"llama-b12728-bin-macos-x64.tar.gz":         "817b0faa91432ff32ccd6895a7b11a19f0d6ee57d3800c75e93c7d78265c1a9d",
+	"llama-b12728-bin-ubuntu-arm64.tar.gz":      "fd00c6490374e11509e22feebfeb3e576662736a18c1ce56b190e388c2e7b003",
+	"llama-b12728-bin-ubuntu-x64.tar.gz":        "7c8d787ff15384423d6742a42fad8e7e453d61b94a9c4cd85296e800d538b178",
+	"llama-b12728-bin-ubuntu-vulkan-x64.tar.gz": "99b1a7a54829fa53964c5db6ab34c5f9a7734fb8029506e55bf3d04e24ba4979",
+	"llama-b12728-bin-win-cpu-arm64.zip":        "c4babfa1a8ba38b7a86f3719c7254cf15b918eca81179b1a0c76a23779d3985a",
+	"llama-b12728-bin-win-cpu-x64.zip":          "a8ace09d44bb10e2617268c55c3f2db0e0adeedd9c1ba722969920665a3ae698",
+	"llama-b12728-bin-win-vulkan-x64.zip":       "d95e91824e3efc5a0de2746ba09a99700e9b81e741573e0b7ffbe404e500257d",
+	"llama-b12728-bin-win-cuda-12.4-x64.zip":    "85b6e332ed7b40fd7a240ac7f32c4f1a29e9ddf6b52853925a215fda23ef24b3",
+	"cudart-llama-bin-win-cuda-12.4-x64.zip":    "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+}
+
 // For trying a build next to a Potluck that is already running: POTLUCK_PORT_OFFSET=100
 // moves every port up by 100. Computers only find each other with the same offset.
 func init() {
@@ -856,7 +875,13 @@ func (h *Host) engineAssets(tag string) (map[string]Asset, error) {
 	}
 	m := map[string]Asset{}
 	for _, a := range rel.Assets {
-		m[a.Name] = Asset{Name: a.Name, URL: a.URL, SHA256: strings.TrimPrefix(a.Digest, "sha256:"), Size: a.Size}
+		sum := strings.TrimPrefix(a.Digest, "sha256:")
+		if want, ok := engineDigests[a.Name]; ok && tag == engineTag && sum != want {
+			// The file on GitHub is not the one this Potluck was made and checked with.
+			_ = os.Remove(cache)
+			return nil, fmt.Errorf("the AI engine file %s on GitHub has changed since this version of Potluck was made, so it is not used. Update Potluck", a.Name)
+		}
+		m[a.Name] = Asset{Name: a.Name, URL: a.URL, SHA256: sum, Size: a.Size}
 	}
 	h.mu.Lock()
 	h.release = m
