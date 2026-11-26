@@ -160,6 +160,8 @@ function cleanChat(c) {
     if ("reasoning" in m) o.reasoning = str(m.reasoning);
     if ("bi" in m) o.bi = Math.max(0, Math.floor(n(m.bi)));
     if ("callId" in m) o.callId = str(m.callId);
+    // An answer still being written when the page closed: shown as cut off, with Continue.
+    if (o.partial) { delete o.partial; if (o.role === "assistant") o.cut = true; }
     if ("name" in m) o.name = str(m.name);
     o.files = Array.isArray(m.files) ? m.files.filter(f => f && typeof f === "object").map(f => ({ ...f, name: str(f.name), size: n(f.size), text: str(f.text), skipped: typeof f.skipped === "string" ? f.skipped : f.skipped ? "skipped" : "" })) : undefined;
     if (!o.files) delete o.files;
@@ -190,7 +192,13 @@ function cleanChat(c) {
   out.totals = { in: n(t.in), out: n(t.out), ms: n(t.ms), replies: n(t.replies) };
   out.grants = c.grants && typeof c.grants === "object" && !Array.isArray(c.grants) ? c.grants : {};
   if ("session" in c) out.session = str(c.session);
+  if (c.mode === "review") out.mode = "review"; else delete out.mode;
   return out;
+}
+// What the chat list keeps of a chat: enough text to search a long chat all the way through,
+// and whether it is a task's chat (those are listed under Tasks, not again in the history).
+function chatMeta(c) {
+  return { id: c.id, title: c.title, updated: c.updated, starred: c.starred, task: !!c.session, text: c.messages.filter(m => m.role !== "tool").map(m => m.content || "").join(" ").slice(0, 60000).toLowerCase() };
 }
 function newChat() { return { id: uid(), title: "", titled: false, created: Date.now(), updated: Date.now(), starred: false, messages: [], totals: { in: 0, out: 0, ms: 0, replies: 0 }, used: 0, grants: {}, summary: "" }; }
 // Chats deleted on this page: a reply still being written (or a title being made) ends with a
@@ -202,7 +210,7 @@ async function saveChat(c = S.cur) {
   // A failed save is said, and the chat goes on in this page (it is not lost from the screen).
   try { await Store.putChat(c); } catch (e) { toast("This chat could not be saved in the browser: " + (e.message || e)); return; }
   const i = S.chats.findIndex(x => x.id === c.id);
-  const meta = { id: c.id, title: c.title, updated: c.updated, starred: c.starred, text: c.messages.filter(m => m.role !== "tool").map(m => m.content || "").join(" ").slice(0, 4000).toLowerCase() };
+  const meta = chatMeta(c);
   if (i >= 0) S.chats[i] = meta; else S.chats.unshift(meta);
   drawList();
 }
@@ -303,8 +311,10 @@ function taskFollow() {
       t.q = ev.question && !ev.question.answer ? ev.question : null; drawThread(); drawTools(); scrollDown(true);
       if (t.q) { $("#input").focus(); notifyQuestion(t.q); }
     } else if (ev.type === "status") {
+      const was = t.status;
       t.status = ev.status; t.error = ev.error; drawTools(); drawThread();
       // A run ended: read the task again for its report.
+      if ((was === "working" || was === "waiting") && ev.status !== "working" && ev.status !== "waiting") notifyDone(ev.status === "error" ? "A task stopped with an error" : ev.status === "stopped" ? "A task was stopped" : "A task finished", chat.title || "Task");
       if (ev.status !== "working" && ev.status !== "waiting") taskApi("sessions/" + id).then(ss => { if (S.cur === chat && S.task) { S.task.report = ss.report || ""; drawThread(); } }).catch(() => { });
     }
   };
@@ -316,7 +326,7 @@ async function taskSend(text) {
   if (!c.title || (c.project && c.title === c.project.name)) c.title = (c.project && c.project.name ? c.project.name + ": " : "") + titleFrom(text);
   $("#input").value = ""; autosize(); drawHeader(); drawThread(); scrollDown(true);
   try {
-    if (!c.session) { const ss = await taskApi("sessions", { project: c.project && c.project.root ? c.project : null, policy: taskPolicy(), text }); c.session = ss.id; }
+    if (!c.session) { const ss = await taskApi("sessions", { project: c.project && c.project.root ? c.project : null, policy: taskPolicy(), text, mode: c.mode === "review" && c.project && c.project.root ? "review" : "" }); c.session = ss.id; }
     else await taskApi("sessions/" + c.session + "/message", { text });
     // Sent while it works: the answer being written stays where it is (S.task.live).
     if (!(S.task && S.task.status === "working")) S.task = { status: "working" };
@@ -344,6 +354,19 @@ function notifyQuestion(q) {
   const show = () => { try { const n = new Notification("Potluck needs you", { body: q.title, tag: q.id }); n.onclick = () => { window.focus(); n.close(); }; } catch { } };
   if (Notification.permission === "granted") show(); else if (Notification.permission !== "denied") Notification.requestPermission().then(p => p === "granted" && show());
 }
+// A reply or task that finished while the page was in the background: a notification (if
+// allowed) and a dot in the tab's title until it is looked at again. Always said to screen readers.
+const baseTitle = document.title;
+function notifyDone(what, title) {
+  announce(what + ": " + title);
+  if (document.visibilityState === "visible") return;
+  document.title = "● " + baseTitle;
+  if ("Notification" in window && Notification.permission === "granted") {
+    try { const n = new Notification(what, { body: title, tag: "done-" + title }); n.onclick = () => { window.focus(); n.close(); }; } catch { }
+  }
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") document.title = baseTitle; });
+function announce(t) { const a = $("#announce"); if (a) { a.textContent = ""; setTimeout(() => { a.textContent = t; }, 50); } }
 function approveAllSheet() {
   sheet(`<h3>Approve everything in this task?</h3><p>The model will run commands, change and delete files, use your connectors and control apps <b>without asking you anything</b>, until you switch this off. It can do anything you can do on this computer, and mistakes or a misunderstanding can't be taken back.</p><p class="muted small">This is meant for tasks you would leave running unattended and trust the model with. It is experimental.</p><div class="foot"><button class="btn ghost" data-a="close">Cancel</button><button class="btn danger" data-a="yes">I understand, approve everything</button></div>`,
     { yes: () => { S.cur.approveAll = true; saveChat(S.cur); taskPolicySync(); closeSheet(); drawTools(); toast("Approve everything is on for this task."); } });
@@ -385,7 +408,21 @@ async function openTask(id) {
     c = newChat(); c.session = id; c.title = t.title || "Task"; c.project = t.project || null; c.task = true;
   }
   S.cur = c; S.cur.grants = S.cur.grants || {}; S.pending = []; S.folder = null;
-  await loadProject(); S.task = null; await taskLoad(); drawAll();
+  await loadProject(); S.task = null; await taskLoad(); $("#input").value = ""; autosize(); drawAll(); restoreDraft();
+}
+// A code review: a task that follows leads through the project and reports only the bugs it
+// could prove when each was checked on its own (review.go).
+function startReview() {
+  if (!S.cur || !S.cur.project || !S.cur.project.root) return toast("Open a project first (Projects in the sidebar), then type /review.");
+  if (S.gen) return toast("Wait for the reply to finish, or stop it first.");
+  if (S.cur.session || S.cur.messages.length) {
+    const proj = { ...S.cur.project };
+    S.cur = newChat(); S.cur.project = proj; S.pending = []; S.folder = null; closeTask(); S.task = null;
+  }
+  S.cur.mode = "review"; S.cur.title = S.cur.project.name + ": review";
+  $("#input").value = "Review the whole project for real bugs. Start with the parts that handle concurrency, files, the network and user input.";
+  autosize(); drawAll(); $("#input").focus();
+  toast("Review mode: change what to review if you like, then press Enter. It only reads; each finding is checked before it is reported.");
 }
 function newTaskChat() {
   if (S.gen) return toast("Wait for the reply to finish, or stop it first.");
@@ -427,13 +464,32 @@ async function openChat(id) {
   await restoreFolder();
   await loadProject();
   S.task = null; await taskLoad();
-  drawAll();
+  $("#input").value = ""; autosize();
+  drawAll(); restoreDraft();
   $("#input").focus();
   if (window.innerWidth <= 820) document.body.classList.add("side-closed");
 }
+// What was typed but not sent stays with its chat: switching chats or reloading keeps it.
+let draftTimer = 0;
+function keepDraft() {
+  clearTimeout(draftTimer);
+  const id = S.cur && S.cur.id, v = $("#input").value;
+  draftTimer = setTimeout(() => { if (!id) return; (v.trim() ? Store.set("draft:" + id, v) : Store.del("draft:" + id)).catch(() => { }); }, 600);
+}
+async function restoreDraft() {
+  const id = S.cur && S.cur.id; if (!id) return;
+  const v = await Store.get("draft:" + id).catch(() => "");
+  if (S.cur && S.cur.id === id && typeof v === "string" && !$("#input").value.trim()) { $("#input").value = v; autosize(); drawTools(); }
+}
+function dropDraft(id) { clearTimeout(draftTimer); if (id) Store.del("draft:" + id).catch(() => { }); }
 function titleFrom(text) { const t = text.replace(/\s+/g, " ").trim(); return t.length > 48 ? t.slice(0, 46).replace(/\s+\S*$/, "") + "…" : t || "New chat"; }
 async function deleteChat(id) {
   deletedChats.add(id);
+  const full = await Store.getChat(id).catch(() => null);
+  if (full && full.session && confirm("This chat is a task in Potluck. Delete the task too (it stops if it is running)?")) {
+    await taskApi("sessions/" + full.session + "/delete", {}).catch(e => toast(e.message));
+    S.tasks = (S.tasks || []).filter(t => t.id !== full.session); drawProjects();
+  }
   await Store.delChat(id); await Store.del("folder:" + id);
   S.chats = S.chats.filter(c => c.id !== id);
   if (S.cur && S.cur.id === id) { S.gen && stop(); S.cur = newChat(); S.folder = null; S.pending = []; drawAll(); } else drawList();
@@ -441,7 +497,7 @@ async function deleteChat(id) {
 
 function drawList() {
   const f = S.filter.trim().toLowerCase();
-  const list = S.chats.filter(c => !f || (c.title || "").toLowerCase().includes(f) || (c.text || "").includes(f)).sort((a, b) => b.updated - a.updated);
+  const list = S.chats.filter(c => (!c.task || f) && (!f || (c.title || "").toLowerCase().includes(f) || (c.text || "").includes(f))).sort((a, b) => b.updated - a.updated);
   const day = 86400000, now = Date.now(), start = new Date().setHours(0, 0, 0, 0);
   const groups = [["Starred", c => c.starred], ["Today", c => c.updated >= start], ["Yesterday", c => c.updated >= start - day], ["Last 7 days", c => c.updated >= now - 7 * day], ["Older", () => true]];
   const used = new Set(); let h = "";
@@ -494,7 +550,7 @@ function drawThread() {
   if (!c.messages.length) {
     const pooled = ((S.server && S.server.nodes) || []).some(n => n.role === "worker");
     const sugg = c.project && c.project.root
-      ? ["Explain how this project works and where it stands", "Run the tests and fix whatever fails", "Find bugs and fix the worst ones", "Suggest the most valuable next improvement, then build it"]
+      ? ["Explain how this project works and where it stands", "Run the tests and fix whatever fails", "Review this project for bugs (each one checked)", "Suggest the most valuable next improvement, then build it"]
       : [pooled ? "Explain how this model is running across my computers" : "What can you do on this computer?", "Help me plan my week", "Draft a polite email declining a meeting", "Summarize a file I attach"];
     el.innerHTML = (c.summary ? `<div class="wrap"><details class="think"><summary>${ic("file")}<span>Continued from an earlier chat. Its summary is included.</span></summary><div class="t">${esc(c.summary)}</div></details></div>` : "") +
       `<div class="hello"><h2>${c.project && c.project.root ? "What shall we do in " + esc(c.project.name) + "?" : c.task ? "What should this task do?" : "What shall we work on?"}</h2><p>${running() ? (pooled ? "Running privately on your own computers." : "Running privately on this computer.") : "Type away; your message is sent once a model is ready."}</p><div class="suggest">${sugg.map(s => `<button data-a="suggest">${esc(s)}</button>`).join("")}</div></div>`;
@@ -506,7 +562,7 @@ function drawThread() {
   c.messages.forEach((m, i) => {
     if (m.role === "user") {
       const files = (m.files || []).map(f => `<span class="chip ${f.skipped ? "bad" : ""}" title="${esc(f.skipped || "")}">${ic("file")}<span class="n">${esc(f.name)}</span><small>${f.skipped ? "not included" : bytes(f.size)}</small></span>`).join("");
-      h += `<div class="msg user ${i === lastUser ? "last" : ""}" data-i="${i}">${files ? `<div class="files">${files}</div>` : ""}${m.content ? `<div class="bubble">${esc(m.content)}</div>` : ""}<div class="acts">${m.branches && m.branches.length > 1 ? `<span class="versions"><button class="icon" data-a="branch" data-d="-1" title="Earlier version" aria-label="Earlier version" ${m.bi === 0 ? "disabled" : ""}>‹</button><span>${m.bi + 1} / ${m.branches.length}</span><button class="icon" data-a="branch" data-d="1" title="Later version" aria-label="Later version" ${m.bi === m.branches.length - 1 ? "disabled" : ""}>›</button></span>` : ""}<button class="icon" data-a="edit-msg" title="Edit and resend" aria-label="Edit and resend">${ic("edit")}</button><button class="icon" data-a="copy-msg" title="Copy" aria-label="Copy">${ic("copy")}</button></div></div>`;
+      h += `<div class="msg user ${i === lastUser ? "last" : ""}" data-i="${i}">${files ? `<div class="files">${files}</div>` : ""}${m.content ? `<div class="bubble">${esc(m.content)}</div>` : ""}<div class="acts">${m.branches && m.branches.length > 1 ? `<span class="versions"><button class="icon" data-a="branch" data-d="-1" title="Earlier version" aria-label="Earlier version" ${m.bi === 0 ? "disabled" : ""}>‹</button><span>${m.bi + 1} / ${m.branches.length}</span><button class="icon" data-a="branch" data-d="1" title="Later version" aria-label="Later version" ${m.bi === m.branches.length - 1 ? "disabled" : ""}>›</button></span>` : ""}${isTask() ? "" : `<button class="icon" data-a="edit-msg" title="Edit and resend" aria-label="Edit and resend">${ic("edit")}</button>`}<button class="icon" data-a="copy-msg" title="Copy" aria-label="Copy">${ic("copy")}</button></div></div>`;
     } else if (m.role === "assistant") {
       const next = c.messages[i + 1], endOfTurn = !next || next.role === "user";
       const live = S.gen && S.gen.msg === m;
@@ -514,7 +570,7 @@ function drawThread() {
         (m.error ? `<div class="err">${esc(m.error)}${m.overflow ? ` <button class="btn small" data-a="compact-retry">Summarize and continue</button>` : ""}</div>` : "") +
         (m.cut && !live && endOfTurn ? `<div class="small muted">The answer reached its length limit before it was finished. <button class="btn small ghost" data-a="continue">Continue</button></div>` : "") +
         (live ? `<div class="waiting" data-wait>${m.content || m.reasoning ? "" : `<span class="spin"></span><span>${esc(S.gen.note || "Reading your message…")}</span>`}</div>` :
-          endOfTurn ? `<div class="acts"><button class="icon" data-a="copy-msg" title="Copy" aria-label="Copy">${ic("copy")}</button><button class="icon" data-a="retry" title="Try again" aria-label="Try again">${ic("retry")}</button><button class="icon" data-a="speak" title="Read aloud" aria-label="Read aloud">${ic("speak")}</button><span class="stat">${esc(statLine(m.stats))}</span></div>` : "") + `</div>`;
+          endOfTurn ? `<div class="acts"><button class="icon" data-a="copy-msg" title="Copy" aria-label="Copy">${ic("copy")}</button>${isTask() ? "" : `<button class="icon" data-a="retry" title="Try again" aria-label="Try again">${ic("retry")}</button>`}<button class="icon" data-a="speak" title="Read aloud" aria-label="Read aloud">${ic("speak")}</button><span class="stat">${esc(statLine(m.stats))}</span></div>` : "") + `</div>`;
     }
   });
   if (isTask() && S.task) {
@@ -542,7 +598,19 @@ function drawLive() { // redraw only the message being written
     const w = $("[data-wait]", el); if (w) w.innerHTML = m.content || m.reasoning ? "" : `<span class="spin"></span><span>${esc(S.gen.note || "Reading your message…")}</span>`;
     scrollDown();
   });
+  keepPartial();
 }
+// The answer being written is saved every few seconds: at a few words a second, a reload or
+// a closed tab would otherwise lose minutes of it. Marked partial until it is finished.
+let partialAt = 0;
+function keepPartial() {
+  if (!S.gen || !S.gen.msg || Date.now() - partialAt < 5000) return;
+  partialAt = Date.now();
+  const c = S.chats && S.cur; if (!c || S.gen.chatId !== c.id) return;
+  S.gen.msg.partial = true;
+  Store.putChat(c).catch(() => { });
+}
+window.addEventListener("beforeunload", e => { if (S.gen) { e.preventDefault(); e.returnValue = ""; } });
 
 // ---------- composer ----------
 function drawChips() {
@@ -1082,7 +1150,9 @@ async function generate() {
   } finally {
     const last = c.messages[c.messages.length - 1];
     S.gen = null;
+    c.messages.forEach(m => { delete m.partial; });
     await saveChat(c);
+    if (last && last.role === "assistant" && (last.content || last.error)) notifyDone(last.error ? "The model stopped with an error" : "Reply finished", c.title || "Potluck");
     if (S.cur.id === c.id) { drawThread(); drawTools(); scrollDown(); }
     if (S.settings.speak && last && last.role === "assistant" && last.content) speakText(last.content);
   }
@@ -1094,6 +1164,7 @@ async function send(text) {
   if (!t && !files.some(f => !f.skipped)) return;
   if (t.startsWith("/") && !files.length && runSlash(t)) { $("#input").value = ""; autosize(); hideSlash(); drawTools(); return; }
   stopDictation();
+  dropDraft(S.cur && S.cur.id);
   if (isTask()) { S.pending = []; drawChips(); return taskSend(t); }
   const c = S.cur;
   c.messages.push({ id: uid(), role: "user", content: t, files: files.length ? files : undefined, t: Date.now() });
@@ -1413,6 +1484,7 @@ const COMMANDS = [
   ["think", "Turn thinking before answering on or off", () => { S.settings.thinking = !S.settings.thinking; saveSettings(); drawTools(); toast(S.settings.thinking ? "The model will think first. Slower, sometimes better." : "Thinking is off."); }],
   ["usage", "See memory and usage", () => usageSheet()],
   ["retry", "Have the model answer again", () => retry()],
+  ["review", "Review this project for bugs: every finding is checked against the code before it is reported", () => startReview()],
   ["stop", "Stop the reply being written", () => stop()],
   ["copy", "Copy the last reply", () => { const m = [...S.cur.messages].reverse().find(x => x.role === "assistant" && x.content); m ? copyText(m.content) : toast("No reply yet."); }],
   ["compact", "Summarize this chat and continue in a fresh one", () => compact()],
@@ -1487,7 +1559,7 @@ async function loadChats() {
     if (c.id !== raw.id) { await Store.delChat(raw.id).catch(() => {}); await Store.putChat(c).catch(() => {}); } // kept under a plain id
     all.push(c);
   }
-  S.chats = all.map(c => ({ id: c.id, title: c.title, updated: c.updated, starred: c.starred, text: c.messages.filter(m => m.role !== "tool").map(m => m.content || "").join(" ").slice(0, 4000).toLowerCase() }));
+  S.chats = all.map(chatMeta);
   drawList();
 }
 function wire() {
@@ -1528,7 +1600,7 @@ function wire() {
     const b = e.target.closest("[data-a^=q-]"); if (!b) return;
     taskAnswer({ "q-yes": "yes", "q-no": "no", "q-always": "always" }[b.dataset.a]);
   });
-  input.oninput = () => { autosize(); S.slashSel = 0; drawSlash(); drawTools(); };
+  input.oninput = () => { autosize(); S.slashSel = 0; drawSlash(); drawTools(); keepDraft(); };
   input.onkeydown = e => {
     const slashOpen = !$("#slash").hidden;
     if (slashOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) { const n = $$("#slash .mi").length; S.slashSel = (S.slashSel + (e.key === "ArrowDown" ? 1 : n - 1)) % n; drawSlash(); return e.preventDefault(); }
@@ -1597,7 +1669,7 @@ function wire() {
     const el = b.closest(".msg"), i = el ? +el.dataset.i : -1, m = S.cur.messages[i], a = b.dataset.a;
     if (a === "copy-code") copyText($("code", b.closest(".code")).textContent);
     else if (a === "preview") showPreview(b.closest(".code").dataset.lang, $("code", b.closest(".code")).textContent);
-    else if (a === "suggest") { $("#input").value = b.textContent; autosize(); drawTools(); $("#input").focus(); }
+    else if (a === "suggest") { if (b.textContent.startsWith("Review this project for bugs")) return startReview(); $("#input").value = b.textContent; autosize(); drawTools(); $("#input").focus(); }
     else if (a === "copy-msg") {
       if (m.role === "user") return copyText(m.content);
       let j = i; while (j > 0 && S.cur.messages[j - 1].role !== "user") j--;

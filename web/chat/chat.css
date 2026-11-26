@@ -155,7 +155,8 @@ body:not(.side-closed) #side-open{display:none}
 .tool .state.no{color:var(--bad)}.tool .state.ok{color:var(--ok)}
 
 /* ---------- composer ---------- */
-#composer-wrap{padding:0 16px 10px;position:relative}
+#composer-wrap{padding:0 16px max(10px, env(safe-area-inset-bottom));position:relative}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 #composer{max-width:780px;margin:0 auto;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:10px 10px 8px;box-shadow:0 2px 10px rgba(40,30,15,.06)}
 #composer:focus-within{border-color:var(--accent)}
 #composer.drag{outline:2px dashed var(--accent)}
