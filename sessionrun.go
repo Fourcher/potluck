@@ -399,11 +399,11 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 	if review {
 		kept := t[:0]
 		for _, x := range t {
-			if x.Function.Name != "edit_file" && x.Function.Name != "write_file" {
+			if reviewTools[x.Function.Name] {
 				kept = append(kept, x)
 			}
 		}
-		t = append(kept, reportFindingSpec())
+		return append(kept, reportFindingSpec())
 	}
 	t = append(t, spec("remember", "Save a short note for your future tasks: a lesson learned, how this project builds or tests, a preference the user stated, where things are. Notes are read at the start of every later task (the project's notes in tasks on this project, global notes everywhere). Save only what will matter again; one fact per note.",
 		`{"type":"object","properties":{"note":{"type":"string"},"scope":{"type":"string","enum":["project","global"],"description":"project (default in a project) or global"}},"required":["note"]}`))
@@ -802,7 +802,7 @@ const summaryAsk = "Before carrying on: summarise the work so far for the assist
 // on its own as before.
 func (st *sessionStore) summarise(ctx context.Context, s *Session, model string, old []SMsg, ctxTok int) (string, error) {
 	s.mu.Lock()
-	thinking := s.Policy.Thinking
+	thinking := s.Policy.Thinking && s.Kind != "helper" // as complete sends it
 	s.mu.Unlock()
 	msgs := st.apiMessages(s)
 	msgs = append(msgs, map[string]any{"role": "user", "content": summaryAsk})
@@ -839,6 +839,7 @@ func (st *sessionStore) askOnce(ctx context.Context, body map[string]any) (strin
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			Finish string `json:"finish_reason"`
 		} `json:"choices"`
 		Error *struct {
 			Message string `json:"message"`
@@ -846,6 +847,9 @@ func (st *sessionStore) askOnce(ctx context.Context, body map[string]any) (strin
 	}
 	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
 		return "", err
+	}
+	if len(out.Choices) > 0 && out.Choices[0].Finish == "length" {
+		return "", errors.New("the answer was cut off at the length limit")
 	}
 	if out.Error != nil {
 		return "", errors.New(out.Error.Message)
@@ -883,6 +887,13 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 			}
 			return res
 		}
+	}
+	s.mu.Lock()
+	inReview := s.Mode == "review"
+	s.mu.Unlock()
+	if inReview && !reviewTools[call.Name] {
+		res.State, res.Content = "denied", "A review only reads the code; it does not run commands or change anything."
+		return res
 	}
 	if s.Kind == "verify" && call.Name != "read_file" && call.Name != "search_files" && call.Name != "outline_file" &&
 		call.Name != "find_definition" && call.Name != "find_references" {

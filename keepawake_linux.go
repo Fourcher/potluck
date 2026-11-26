@@ -9,12 +9,13 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 )
 
 var awake struct {
 	mu     sync.Mutex
 	cmd    *exec.Cmd
-	failed bool // systemd-inhibit was refused once: not tried again
+	failed time.Time // systemd-inhibit was refused: not tried again for ten minutes
 }
 
 // keepAwake on Linux: with systemd, an inhibitor lock keeps the computer from sleeping by
@@ -32,7 +33,7 @@ func keepAwake(on bool) {
 		_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL) // the lock and the program holding it
 		return
 	}
-	if awake.failed {
+	if time.Since(awake.failed) < 10*time.Minute {
 		return
 	}
 	path, err := exec.LookPath("systemd-inhibit")
@@ -60,7 +61,7 @@ func keepAwake(on bool) {
 		if awake.cmd == c {
 			awake.cmd = nil
 			if err != nil {
-				awake.failed = true // refused (no session, or not allowed): stay quiet from now on
+				awake.failed = time.Now() // refused (no session yet, or not allowed): wait a while
 			}
 		}
 		awake.mu.Unlock()
@@ -68,6 +69,6 @@ func keepAwake(on bool) {
 	if <-started {
 		awake.cmd = c
 	} else {
-		awake.failed = true
+		awake.failed = time.Now()
 	}
 }

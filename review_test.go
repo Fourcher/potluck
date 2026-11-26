@@ -21,10 +21,10 @@ func TestReviewChecksFindings(t *testing.T) {
 		"text:I looked at a.go.",
 		// The first check: real, with a quote that is in the file.
 		`call:find_definition:{"name":"get"}`,
-		`call:verdict:{"real":true,"quotes":[{"file":"a.go","line":4,"text":"\tmu.Lock()\n\treturn m[k]"}],"reason":"Lock with no Unlock."}`,
+		`call:verdict:{"real":true,"quotes":[{"file":"a.go","line":3,"text":"func get(m map[string]int, k string) int {\n\tmu.Lock()\n\treturn m[k]"}],"reason":"Lock with no Unlock."}`,
 		// The second: claimed real with a quote that is not there, then given up.
 		`call:verdict:{"real":true,"quotes":[{"file":"a.go","line":5,"text":"if m == nil { panic() }"}],"reason":"nil map"}`,
-		`call:verdict:{"real":false,"quotes":[],"reason":"Reading a nil map is fine in Go."}`,
+		`call:verdict:{"real":false,"quotes":[{"file":"a.go","line":5,"text":"return m[k]"},{"file":"a.go","line":3,"text":"func get(m map[string]int, k string) int {"}],"reason":"Reading a nil map is fine in Go."}`,
 	)
 	s := st.create(&ProjectRef{Root: root, Name: "x"}, Policy{Files: "read"})
 	s.Mode = "review"
@@ -46,7 +46,7 @@ func TestReviewChecksFindings(t *testing.T) {
 	if len(s.Findings) != 2 {
 		t.Fatalf("findings: %+v", s.Findings)
 	}
-	if f := s.Findings[0]; f.Verdict != "confirmed" || len(f.Proof) != 1 || f.Proof[0].Line != 4 {
+	if f := s.Findings[0]; f.Verdict != "confirmed" || len(f.Proof) != 1 || f.Proof[0].Line != 3 {
 		t.Fatalf("first finding: %+v", f)
 	}
 	if f := s.Findings[1]; f.Verdict != "rejected" {

@@ -444,6 +444,18 @@ func codeMap(root, sub string, max int) (string, error) {
 	}
 	syms := projectSymbols(root)
 	byFile := map[string][]codeSym{}
+	// "." , "./src", "src/" and the folder's full path all mean what they say.
+	if sub != "" {
+		if filepath.IsAbs(sub) {
+			if p, err := inRoot(root, sub); err == nil {
+				sub = relTo(root, p)
+			}
+		}
+		sub = strings.Trim(filepath.ToSlash(filepath.Clean(sub)), "/")
+		if sub == "." {
+			sub = ""
+		}
+	}
 	for _, s := range syms {
 		if isTestFile(s.File) {
 			continue // tests are found with find_references; the map is for finding one's way

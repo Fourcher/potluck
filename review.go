@@ -43,6 +43,14 @@ type Quote struct {
 	Text string `json:"text"`
 }
 
+// maxFindings is as many findings as one review checks: each check takes the model a while.
+const maxFindings = 25
+
+// reviewTools are the only tools a review may use: it reads, notes and asks, and changes
+// nothing (no commands, file changes, connectors or crew, whatever the task's settings).
+var reviewTools = map[string]bool{"read_file": true, "list_files": true, "search_files": true, "code_map": true, "outline_file": true,
+	"find_definition": true, "find_references": true, "report_finding": true, "ask_user": true}
+
 const reviewInstructions = "This task is a code review: find real bugs, the kind that make the program do the wrong thing " +
 	"(crashes, races and deadlocks, data loss, security holes, wrong results, resources never freed, errors swallowed). " +
 	"Not style, naming, missing comments or ideas for features.\n\n" +
@@ -61,8 +69,8 @@ const verifyInstructions = "You check one reported bug in a code project. It may
 	"Then call verdict once. real is true only if the bug happens as described (or in a closely related way you can show). " +
 	"In quotes, give the exact lines of code that show it, copied from read_file without the line numbers, each with its " +
 	"file and the line number it starts at; give the lines that prove it, not just where it is. Potluck checks every quote " +
-	"against the file. If the code guards against the problem somewhere, the report is not real: say where. reason is one " +
-	"or two sentences."
+	"against the file. If the code guards against the problem somewhere, the report is not real: quote the lines that guard " +
+	"against it. reason is one or two sentences."
 
 func verifyToolSpecs() []toolSpec {
 	return []toolSpec{
@@ -94,8 +102,11 @@ func (st *sessionStore) reportFinding(s *Session, args map[string]any) (string, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.Findings) >= maxFindings {
+		return fmt.Sprintf("%d findings is as many as one review checks. Finish the review now with a short summary; start another review for the rest.", maxFindings), nil
+	}
 	for _, o := range s.Findings {
-		if o.File == f.File && (o.Line == f.Line || strings.EqualFold(o.Title, f.Title)) {
+		if o.File == f.File && (o.Line == f.Line && f.Line > 0 || strings.EqualFold(o.Title, f.Title)) {
 			return fmt.Sprintf("Already noted as finding %d. Carry on with the review.", o.N), nil
 		}
 	}
@@ -127,7 +138,7 @@ func (st *sessionStore) verifyFindings(ctx context.Context, s *Session) {
 		f := s.Findings[i]
 		s.mu.Unlock()
 		s.emit(SEvent{Type: "status", Status: "working", Error: fmt.Sprintf("Checking finding %d of %d: %s", k+1, len(todo), trimTo(f.Title, 80))})
-		verdict, reason, proof := st.checkFinding(ctx, proj, pol, f)
+		verdict, reason, proof := st.checkFinding(ctx, s, proj, pol, f)
 		if ctx.Err() != nil {
 			return
 		}
@@ -141,7 +152,7 @@ func (st *sessionStore) verifyFindings(ctx context.Context, s *Session) {
 
 // checkFinding runs one check. The checker's conversation is a session of its own that is
 // never stored or shown: the finding, the reading it does, its verdict.
-func (st *sessionStore) checkFinding(ctx context.Context, proj *ProjectRef, pol Policy, f Finding) (string, string, []Quote) {
+func (st *sessionStore) checkFinding(ctx context.Context, parent *Session, proj *ProjectRef, pol Policy, f Finding) (string, string, []Quote) {
 	c := &Session{ID: "check-" + randomHex(4), Kind: "verify", Project: proj, Status: "working",
 		Policy: Policy{Files: "read", Commands: "ask", Thinking: pol.Thinking}, subs: map[chan SEvent]bool{}}
 	c.deleted = true // nothing of it is written to disk (fitResult)
@@ -156,6 +167,11 @@ func (st *sessionStore) checkFinding(ctx context.Context, proj *ProjectRef, pol 
 			}
 			pressed = true
 			c.Messages = append(c.Messages, SMsg{Role: "user", At: time.Now(), Content: "You have read enough: call verdict now with what you found."})
+		}
+		// The review's turn on the model, like any of its steps: another task waiting gets
+		// the model in between (takeModel), rather than waiting for every check.
+		if err := st.takeModel(ctx, parent); err != nil {
+			return "unproven", "The check could not finish: " + err.Error(), nil
 		}
 		msg, err := st.complete(ctx, c)
 		if err != nil {
@@ -185,9 +201,6 @@ func (st *sessionStore) checkFinding(ctx context.Context, proj *ProjectRef, pol 
 				c.Messages = append(c.Messages, res)
 				continue
 			}
-			if !v.Real {
-				return "rejected", v.Reason, nil
-			}
 			var good []Quote
 			var bad []string
 			for _, q := range v.Quotes {
@@ -198,14 +211,21 @@ func (st *sessionStore) checkFinding(ctx context.Context, proj *ProjectRef, pol 
 					bad = append(bad, fmt.Sprintf("%s line %d", q.File, q.Line))
 				}
 			}
-			if len(good) > 0 && len(bad) == 0 {
+			quoted := 0
+			for _, q := range good {
+				quoted += len(strings.Join(strings.Fields(q.Text), " "))
+			}
+			if len(good) > 0 && len(bad) == 0 && quoted >= 40 {
+				if !v.Real {
+					return "rejected", v.Reason, good
+				}
 				return "confirmed", v.Reason, good
 			}
 			if misses++; misses >= 2 {
-				return "unproven", v.Reason + " (Its quotes did not match the code.)", good
+				return "unproven", v.Reason + " (It could not quote the code that decides it.)", good
 			}
-			if len(v.Quotes) == 0 {
-				res.Content = "A verdict that the bug is real needs the exact lines that prove it. Read them and call verdict again."
+			if len(v.Quotes) == 0 || len(bad) == 0 {
+				res.Content = "A verdict needs the exact lines that decide it: for a real bug the lines that cause it, for a false alarm the lines that guard against it (a full statement or more, not a fragment). Read them and call verdict again."
 			} else {
 				res.Content = "These quotes are not in the file at that place: " + strings.Join(bad, "; ") +
 					". Read those lines again and quote them exactly (without line numbers), or decide the bug is not real."

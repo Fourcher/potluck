@@ -319,7 +319,7 @@ function pushView() {
   return `<h3 style="margin-top:16px">Alerts on your phone</h3>
     <p class="muted small">When a task is waiting for an answer, the Potluck app on your iPhone shows the question as soon as you open it, and you can answer it there. Nothing to set up.</p>
     ${p.error ? `<div class="err">${esc(p.error)}</div>` : ""}
-    <details data-pushadv ${p.set || phones.advOpen ? "open" : ""} style="margin-top:8px"><summary class="small">Advanced: use your own Apple push key</summary>
+    <details data-pushadv ${(phones.advOpen ?? p.set) ? "open" : ""} style="margin-top:8px"><summary class="small">Advanced: use your own Apple push key</summary>
     <p class="muted small" style="margin-top:6px">With a push key, Potluck alerts your phone even when the app is closed, and you can answer Yes, No or reply from the alert itself. Apple only delivers alerts signed with a push key from the developer account the app was built with: in your Apple developer account, open Certificates, Identifiers &amp; Profiles, then Keys, make a key with "Apple Push Notifications service", and download its .p8 file.</p>
     ${p.set ? `<p class="small" style="margin-top:6px">Alerts are on (key ${esc(p.keyID)}, team ${esc(p.teamID)}). <button class="link" data-a="pushtest">Send a test alert</button> · <button class="link" data-a="pushoff">Turn alerts off</button>${p.testAnswer ? `<br>Your phone answered the test: <b>${esc(p.testAnswer)}</b>` : ""}${p.error ? `<br><span style="color:var(--warn)">${esc(p.error)}</span>` : ""}</p>` : `
     <div class="row small" style="margin-top:8px;gap:8px;flex-wrap:wrap">

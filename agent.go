@@ -567,6 +567,7 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 				a.note("Model file: "+s, before+d, in.Size)
 			})
 			if err != nil {
+				a.note("The model file did not download: "+err.Error(), 0, 0) // not still downloading
 				return nil, err
 			}
 			before += part.Size
@@ -575,6 +576,7 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 			if err := downloadFile(ctx, v.URL, filepath.Join(a.dir, "models", filepath.Base(v.File)), v.Size, v.SHA256, 8, func(d, t int64, s string) {
 				a.note("Image add-on: "+s, d, t)
 			}); err != nil {
+				a.note("The image add-on did not download: "+err.Error(), 0, 0)
 				return nil, fmt.Errorf("the model's image add-on: %w", err)
 			}
 		}
@@ -590,6 +592,7 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 			a.note("Its share of the model: downloading", d, t)
 		})
 		if err != nil {
+			a.note("Its share of the model did not download: "+err.Error(), 0, 0)
 			return nil, err
 		}
 		a.note("Its share of the model is ready", 0, 0)

@@ -645,7 +645,10 @@ func (st *sessionStore) busy() bool {
 	st.mu.Unlock()
 	for _, s := range all {
 		s.mu.Lock()
-		b := s.Status == "working" || s.Status == "waiting"
+		// A task waiting for an answer counts only if it carries on by itself after a while
+		// (the away answer); one set to wait for ever should not keep the model loaded for
+		// ever. The Potluck helper runs on its own small model.
+		b := s.Kind != "helper" && (s.Status == "working" || s.Status == "waiting" && s.Policy.awayAfter() > 0)
 		s.mu.Unlock()
 		if b {
 			return true
