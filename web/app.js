@@ -13,6 +13,7 @@ let kit = { drives: null, msg: "" };
 let logText = "";
 let disk = { data: null, loading: false, sums: {} };   // what Potluck keeps on each computer's disk
 let found = { data: null, loading: false, deep: false, error: "" };   // models other apps keep on this computer
+const fwHidden = () => { try { return localStorage.getItem("potluck-fw-hidden") === "1"; } catch (e) { return false; } };
 
 async function api(path, body) {
   const opt = body === undefined ? { headers: { "X-Potluck": "1" } } : { method: "POST", headers: { "Content-Type": "application/json", "X-Potluck": "1" }, body: JSON.stringify(body) };
@@ -120,15 +121,38 @@ function viewHelper() {
   } else {
     top = `<div class="card"><h1>Looking for your main computer…</h1>
       <p class="muted">${esc(link.note || "")} Both computers need to be on the same network, with Potluck open on the main one.</p>
+      ${link.lastErr ? `<div class="note small" style="margin-top:8px">${esc(link.lastErr)}</div>` : ""}
+      ${link.hint ? `<div class="note small" style="margin-top:8px">${esc(link.hint)}</div>` : ""}
       <div class="row" style="margin-top:12px"><input type="text" id="manual" placeholder="Main computer's address, e.g. 192.168.1.20" style="flex:1;min-width:220px" aria-label="Main computer address">
       <button class="btn quiet" data-a="manual">Connect</button></div>
-      <p class="small muted">Only needed if it is not found by itself. The address is shown on the main computer under "Add a computer".</p></div>`;
+      <p class="small muted">Only needed if it is not found by itself. The address is shown on the main computer under "Add a computer"; you can type it just as it is shown there.</p></div>`;
   }
   return `${top}
     <h2>How hard may this computer work?</h2>
     <div class="grid"><div class="card">${limitsUI(S.id, i.limits, false)}</div>
     <div class="card"><div class="row spread"><h3>${esc(i.name)}</h3><button class="link" data-a="rename" data-id="${esc(S.id)}" data-name="${esc(i.name)}">Rename</button></div>${specs(i)}
+      ${autostartView()}
       ${link.mainName ? `<p style="margin-top:12px"><button class="link" data-a="leave">Stop lending to ${esc(link.mainName)}</button></p>` : ""}</div></div>`;
+}
+
+// Start at login (autostart.go): a spare computer is only useful while Potluck runs on it.
+// An older Potluck has no such switch (the request is not found): then nothing is shown.
+let autostart = { data: null, at: 0, missing: false, busy: false };
+function loadAutostart() {
+  fetch("/api/autostart", { headers: { "X-Potluck": "1" } }).then(async r => {
+    if (r.status === 404) { autostart.missing = true; return; }
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) autostart.data = j;
+  }).catch(() => {}).finally(() => draw());
+}
+function autostartView() {
+  if (autostart.missing) return "";
+  if (!autostart.busy && Date.now() - autostart.at > 15000) { autostart.at = Date.now(); loadAutostart(); }
+  const a = autostart.data;
+  if (!a) return "";
+  if (!a.supported) return a.note ? `<p class="small muted" style="margin-top:12px">${esc(a.note)}</p>` : "";
+  return `<label class="sw" style="margin-top:12px"><input type="checkbox" data-autostart ${a.on ? "checked" : ""} ${autostart.busy ? "disabled" : ""}> Start Potluck when I log in to this computer</label>
+    <p class="small muted">So it is ready to lend again after a restart, without anyone opening it.</p>`;
 }
 
 // ---------- main computer: computers ----------
@@ -148,19 +172,30 @@ const benching = {};
 function nodeCard(n) {
   const i = n.info, L = i.limits || {};
   const badge = n.role === "head" ? `<span class="badge ok">Runs the model</span>` : n.role === "worker" ? `<span class="badge ok">Holds part of the model</span>` : "";
-  const lend = !n.online ? `<span class="muted">Not connected</span>` : !n.active ? `<span class="muted">${L.enabled ? "Resting (outside its hours)" : "Not lending"}</span>` : `Lends <b>${gb(n.offer)}</b> of memory, ${Math.max(1, Math.round((i.perfThreads || i.cores || 1) * (L.pedal || 0) / 100))} of ${i.perfThreads || i.cores || "?"} ${i.perfThreads ? "fast-core threads" : "cores"}`;
+  const lend = !n.online ? `<span class="muted">${esc(lastSeen(n.lastSeen))}</span>` : !n.active ? `<span class="muted">${L.enabled ? "Resting (outside its hours)" : "Not lending"}</span>` : `Lends <b>${gb(n.offer)}</b> of memory, ${Math.max(1, Math.round((i.perfThreads || i.cores || 1) * (L.pedal || 0) / 100))} of ${i.perfThreads || i.cores || "?"} ${i.perfThreads ? "fast-core threads" : "cores"}`;
+  const ver = i.version ? `<div class="small muted" style="margin-top:4px">Potluck ${esc(i.version)}</div>` : "";
+  const old = !n.isMain && i.version && S.version && i.version !== S.version ? `<div class="note small">This computer has Potluck ${esc(i.version)} and the main computer has ${esc(S.version)}. Update Potluck on ${esc(i.name)} so the two work well together.</div>` : "";
   const slow = !n.isMain && n.online && n.linkMs > 30 ? `<div class="note small">Slow connection to this computer: about ${Math.round(n.linkMs)} ms per round trip. A network cable, or a spot nearer the router, would speed it up.</div>` : "";
   return `<div class="card ${n.online ? "" : "off"}" data-node="${esc(i.id)}">
     <div class="row spread"><div class="row"><span class="dot ${n.online ? "on" : ""}" title="${n.online ? "Connected" : "Not connected"}"></span><h3>${esc(i.name)}</h3></div>
       <div class="row">${n.isMain ? `<span class="badge main">Main computer</span>` : ""}${badge}</div></div>
     ${specs(i)}
-    <div class="lend">${lend}</div>${slow}${profileLine(n)}
+    ${ver}<div class="lend">${lend}</div>${old}${slow}${profileLine(n)}
     ${limitsUI(i.id, L, n.isMain)}
     ${progress(n.status, n.done, n.total, n.info.id)}
     ${n.prepareErr ? `<div class="err small">Its AI engine could not be set up: ${esc(n.prepareErr)}. Potluck tries again by itself, waiting longer each time.</div>` : ""}
     <div class="row small" style="margin-top:6px"><button class="link" data-a="rename" data-id="${esc(i.id)}" data-name="${esc(i.name)}">Rename</button>
       ${n.isMain ? "" : `<button class="link" data-a="forget" data-id="${esc(i.id)}" data-name="${esc(i.name)}">Remove</button>`}</div>
   </div>`;
+}
+
+// lastSeen: when a computer that is not connected now was last heard from.
+function lastSeen(t) {
+  const when = t ? new Date(t) : null;
+  if (!when || isNaN(when) || when.getFullYear() < 2000) return "Not connected. Is it asleep or turned off?";
+  const m = Math.max(0, (Date.now() - when) / 60000);
+  const ago = m < 1.5 ? "a minute ago" : m < 90 ? Math.round(m) + " minutes ago" : m < 36 * 60 ? Math.round(m / 60) + " hours ago" : "on " + when.toLocaleString();
+  return `Not connected. Last seen ${ago}. Is it asleep or turned off?`;
 }
 
 function viewComputers() {
@@ -170,8 +205,14 @@ function viewComputers() {
       <div class="row"><button class="btn" data-a="pending" data-id="${esc(p.id)}" data-ok="1">Add it</button>
       <button class="btn ghost" data-a="pending" data-id="${esc(p.id)}" data-ok="">Not mine</button></div></div></div>`).join("");
   if (!kit.drives) { kit.drives = []; api("/api/kit").then(r => { kit.drives = r.drives || []; draw(); }).catch(() => {}); }
+  const fwCmd = String(m.firewall || "").startsWith("command:") ? m.firewall.slice(8) : "";
   const fw = m.firewall === "blocked" ? `<div class="banner"><div class="row spread"><div><b>This computer's firewall is keeping your other computers out.</b><br><span class="small">Allow Potluck once and they can connect. Your computer will ask for your password.</span></div>
-      <button class="btn" data-a="firewall">Allow Potluck</button></div></div>` : "";
+      <button class="btn" data-a="firewall">Allow Potluck</button></div></div>`
+    : m.firewall === "public" ? `<div class="banner"><div class="row spread"><div><b>Windows treats this network as public, so your other computers can't reach this one.</b><br><span class="small">Open network settings and set it to Private. Only do this on your own home or work network.</span></div>
+      <button class="btn" data-a="netsettings">Open network settings</button></div></div>`
+    : fwCmd && !fwHidden() ? `<div class="banner"><div><b>This computer's firewall may keep your other computers out.</b><br><span class="small">If they can't connect, type this in a terminal on this computer (it asks for your password):</span>
+      <p class="addr" style="font-size:13px;margin-top:6px;user-select:all;overflow-wrap:anywhere">${esc(fwCmd)}</p>
+      <div class="row small" style="margin-top:6px"><button class="link" data-a="copytext" data-text="${esc(fwCmd)}">Copy</button><button class="link" data-a="fwhide">They connect fine, hide this</button></div></div></div>` : "";
   return `${fw}${pend}
     <h1>Your computers</h1>
     <div class="summary">
@@ -275,26 +316,28 @@ function contView() {
 function pushView() {
   const p = phones.push || {};
   return `<h3 style="margin-top:16px">Alerts on your phone</h3>
-    <p class="muted small">When a task needs an answer, Potluck alerts your phone, and you can answer Yes, No or reply from the alert itself. Apple only delivers alerts signed with a push key from the developer account the app was built with: in your Apple developer account, open Certificates, Identifiers &amp; Profiles, then Keys, make a key with "Apple Push Notifications service", and download its .p8 file.</p>
+    <p class="muted small">When a task is waiting for an answer, the Potluck app on your iPhone shows the question as soon as you open it, and you can answer it there. Nothing to set up.</p>
     ${p.error ? `<div class="err">${esc(p.error)}</div>` : ""}
+    <details data-pushadv ${p.set || phones.advOpen ? "open" : ""} style="margin-top:8px"><summary class="small">Advanced: use your own Apple push key</summary>
+    <p class="muted small" style="margin-top:6px">With a push key, Potluck alerts your phone even when the app is closed, and you can answer Yes, No or reply from the alert itself. Apple only delivers alerts signed with a push key from the developer account the app was built with: in your Apple developer account, open Certificates, Identifiers &amp; Profiles, then Keys, make a key with "Apple Push Notifications service", and download its .p8 file.</p>
     ${p.set ? `<p class="small" style="margin-top:6px">Alerts are on (key ${esc(p.keyID)}, team ${esc(p.teamID)}). <button class="link" data-a="pushtest">Send a test alert</button> · <button class="link" data-a="pushoff">Turn alerts off</button>${p.testAnswer ? `<br>Your phone answered the test: <b>${esc(p.testAnswer)}</b>` : ""}${p.error ? `<br><span style="color:var(--warn)">${esc(p.error)}</span>` : ""}</p>` : `
     <div class="row small" style="margin-top:8px;gap:8px;flex-wrap:wrap">
       <input data-push="keyPath" placeholder="Full path of the .p8 file" style="flex:2;min-width:240px">
       <input data-push="keyID" placeholder="Key ID (10 letters)" style="flex:1;min-width:120px">
       <input data-push="teamID" placeholder="Team ID" style="flex:1;min-width:110px">
       <button class="btn sm" data-a="pushon">Turn alerts on</button>
-    </div>`}`;
+    </div>`}</details>`;
 }
 
 // ---------- main computer: models ----------
 
 // speedLine: how fast this file is expected to write here, or how fast it did.
 function speedLine(f) {
-  if (f.measured) return `<br><span class="small"><b>${f.measured.gen} words/s</b> measured on ${esc(f.measured.layout)}</span>`;
+  if (f.measured) return `<br><span class="small"><b>${f.measured.gen} words a second</b> measured on ${esc(f.measured.layout)}</span>`;
   const est = (f.estimates || []).filter(e => e.high > 0), none = (f.estimates || []).find(e => !e.high);
   if (!est.length) return none ? `<br><span class="small muted">${esc(none.basis)}</span>` : "";
   const label = { one: "on one computer", pool: "pooled", stream: "streamed from disk" };
-  return `<br><span class="small">Estimate: ${est.map(e => `<b>${e.low}–${e.high} words/s</b> ${label[e.route]}${e.machine ? " (" + esc(e.machine) + ")" : ""}`).join(", ")}</span>`;
+  return `<br><span class="small">Estimate: ${est.map(e => `<b>${e.low}–${e.high} words a second</b> ${label[e.route]}${e.machine ? " (" + esc(e.machine) + ")" : ""}`).join(", ")}</span>`;
 }
 
 function verdictBadge(f) {
@@ -429,7 +472,7 @@ function diskView() {
       if (f.found) return `<div class="file"><span class="q">${esc(f.file.replace(/\.gguf$/, ""))}</span><span>${gb(f.size)}</span>
         <span class="n muted small">Kept by another app at <span style="overflow-wrap:anywhere">${esc(f.found)}</span>. Potluck reads it there and never changes it.</span>
         <span class="row"><button class="btn sm" data-a="planlocal" data-node="${esc(id)}" data-file="${esc(f.file)}">Set up</button>
-        <button class="btn sm quiet" data-a="forget" data-node="${esc(id)}" data-file="${esc(f.file)}">Remove from list</button></span></div>`;
+        <button class="btn sm quiet" data-a="forgetfound" data-node="${esc(id)}" data-file="${esc(f.file)}">Remove from list</button></span></div>`;
       return `<div class="file"><span class="q">${esc(f.file.replace(/\.gguf$/, ""))}</span><span>${gb(f.size)}</span>
         <span class="n muted small">${f.complete ? (f.addOn ? "A model's helper file (image add-on or similar)" : later ? "Part of a model that comes in several files" : "On " + esc(n.info.name)) : "Unfinished download"}${sum ? `<br>SHA-256: <span style="user-select:all;overflow-wrap:anywhere">${esc(sum)}</span>` : ""}</span>
         <span class="row">${f.complete && !later && !f.addOn ? `<button class="btn sm" data-a="planlocal" data-node="${esc(id)}" data-file="${esc(f.file)}">Set up</button>` : ""}
@@ -669,7 +712,7 @@ function viewRunMain() {
     ${planBar(p)}
     <div class="grid" style="margin-top:18px">
       <div class="card speed"><h3>Speed</h3>
-        ${c.tps ? `<p><b>${c.tps.toFixed(1)}</b> tokens per second</p><p class="muted small">Measured on a short question. A token is about three quarters of a word; people read roughly 5 per second.</p>` : `<p class="muted">Not measured yet.</p>`}
+        ${c.tps ? `<p><b>${c.tps.toFixed(1)}</b> words a second</p><p class="muted small">Measured on a short question. People read roughly 5 words a second.</p>` : `<p class="muted">Not measured yet.</p>`}
         <p><button class="btn quiet sm" data-a="test" ${c.testing ? "disabled" : ""}>${c.testing ? "Measuring…" : "Measure speed"}</button></p>
         ${c.reply ? `<p class="small muted" style="margin-top:8px">"${esc(c.reply.slice(0, 360))}"</p>` : ""}</div>
       <div class="card"><h3>Use it from other apps and devices</h3>
@@ -764,6 +807,8 @@ const actions = {
   forget(t) { if (confirm(`Remove ${t.dataset.name} from your setup? It can join again later.`)) act(() => api("/api/forget", { id: t.dataset.id })); },
   leave() { if (confirm("Stop lending this computer? It will look for a main computer again.")) act(() => api("/api/forget", {})); },
   firewall() { toast("Look for the password dialog from your computer."); act(() => api("/api/firewall", {})); },
+  netsettings() { toast("In the settings that open, choose your network and set it to Private."); act(() => api("/api/firewall", {})); },
+  fwhide() { try { localStorage.setItem("potluck-fw-hidden", "1"); } catch (e) {} draw(true); },
   manual() { const v = $("#manual").value.trim(); if (v) act(() => api("/api/manual", { addr: v })); },
   kit() {
     let path = $("#kitdrive").value;
@@ -837,7 +882,7 @@ const actions = {
       openPlan({ source: "local", node: S.id, file: r.file });
     } catch (e) { toast(e.message); }
   },
-  forget(t) { api("/api/storage", { node: t.dataset.node, action: "delete_model", file: t.dataset.file }).then(() => { loadDisk(); found.data = null; }).catch(e => toast(e.message)); },
+  forgetfound(t) { api("/api/storage", { node: t.dataset.node, action: "delete_model", file: t.dataset.file }).then(() => { loadDisk(); found.data = null; }).catch(e => toast(e.message)); },
   founddeep() { loadFound(true); },
   foundagain() { loadFound(false); },
   adddir() { const v = $("#adddir").value.trim(); if (v) act(() => api("/api/local", { modelDirs: [...(S.main.modelDirs || []), v] }).then(() => loadFound(false))); },
@@ -919,6 +964,13 @@ document.addEventListener("input", e => {
 });
 document.addEventListener("change", e => {
   if (e.target.matches("[data-share]")) { const on = e.target.checked; holdUntil = 0; return act(() => api("/api/share", { on })); }
+  if (e.target.matches("[data-autostart]")) {
+    const on = e.target.checked; holdUntil = 0; autostart.busy = true;
+    fetch("/api/autostart", { method: "POST", headers: { "Content-Type": "application/json", "X-Potluck": "1" }, body: JSON.stringify({ on }) })
+      .then(async r => { const j = await r.json().catch(() => ({})); if (r.status === 404) autostart.missing = true; else if (!r.ok) throw new Error(j.error || "Something went wrong."); else autostart.data = j; })
+      .catch(err => toast(err.message)).finally(() => { autostart.busy = false; autostart.at = 0; draw(true); });
+    return;
+  }
   if (e.target.matches("[data-head]")) { const id = e.target.value; holdUntil = 0; return act(() => api("/api/head", { id })); }
   const loc = e.target.dataset.local;
   if (loc === "single") { holdUntil = 0; return act(() => api("/api/local", { single: e.target.checked })); }
@@ -930,6 +982,8 @@ document.addEventListener("change", e => {
   holdUntil = 0;
   act(() => api("/api/node", { id, limits, name: "" }));
 });
+// The push key section stays as the person left it across redraws.
+document.addEventListener("toggle", e => { if (e.target.matches && e.target.matches("[data-pushadv]")) phones.advOpen = e.target.open; }, true);
 document.addEventListener("keydown", e => {
   if (e.key === "Enter" && e.target.id === "q") actions.search();
   if (e.key === "Enter" && e.target.id === "manual") actions.manual();

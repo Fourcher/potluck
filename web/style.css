@@ -111,3 +111,4 @@ footer{margin-top:40px;padding-top:14px;border-top:1px solid var(--line);overflo
 .tier-items { display: grid; gap: 6px; flex: 1; min-width: 0; }
 .tier-item { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 details.model > summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+details[data-pushadv] > summary{cursor:pointer;color:var(--muted)}
