@@ -5,14 +5,19 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const macFirewall = "/usr/libexec/ApplicationFirewall/socketfilterfw"
 
 // firewallState says whether this computer's firewall lets other computers reach Potluck:
-// "ok", "blocked" or "unknown". Only the main computer needs this; helpers connect outwards.
+// "ok", "blocked", "public" (Windows treats the network as public, where Potluck's rule
+// does not apply), "command:<what to type>" (a Linux firewall that is on; the page shows
+// the command that opens Potluck's ports) or "unknown". Only the main computer needs this;
+// helpers connect outwards.
 func firewallState() string {
 	exe, _ := os.Executable()
 	switch runtime.GOOS {
@@ -34,6 +39,11 @@ func firewallState() string {
 		}
 		return "blocked"
 	case "windows":
+		// The rule covers home and work networks. On a network Windows calls public, the
+		// firewall keeps every other computer out whatever the rule says.
+		if windowsPublicNetwork() {
+			return "public"
+		}
 		// Windows blocks incoming connections to a program until a rule allows it. The rule
 		// this app adds is named Potluck and covers this exact program file.
 		out := run(8*time.Second, "netsh", "advfirewall", "firewall", "show", "rule", "name=Potluck", "verbose")
@@ -44,8 +54,82 @@ func firewallState() string {
 			return "blocked"
 		}
 		return "ok"
+	case "linux":
+		if cmd := linuxFirewallCommand(); cmd != "" {
+			return "command:" + cmd
+		}
+		return "ok"
 	}
 	return "unknown"
+}
+
+var netCat struct {
+	mu     sync.Mutex
+	at     time.Time
+	public bool
+}
+
+// windowsPublicNetwork: a network this computer is on is marked Public, and the firewall is
+// on for public networks. Checked at most once a minute (PowerShell is slow to start).
+func windowsPublicNetwork() bool {
+	netCat.mu.Lock()
+	defer netCat.mu.Unlock()
+	if time.Since(netCat.at) < time.Minute {
+		return netCat.public
+	}
+	netCat.at = time.Now()
+	out := run(6*time.Second, "powershell", "-NoProfile", "-NonInteractive", "-Command",
+		"Get-NetConnectionProfile | ForEach-Object { $_.NetworkCategory.ToString() }")
+	netCat.public = false
+	for _, l := range strings.Split(out, "\n") {
+		if strings.EqualFold(strings.TrimSpace(l), "Public") {
+			netCat.public = strings.Contains(strings.ToUpper(run(6*time.Second, "netsh", "advfirewall", "show", "publicprofile", "state")), "ON")
+			break
+		}
+	}
+	return netCat.public
+}
+
+// mainPorts: what other computers reach on the main computer: the join page, the helpers'
+// link (and its discovery), paired phones and shared devices.
+func mainPorts() (tcp []int, udp []int) {
+	return []int{portJoin, portLink, portPhone, portShare}, []int{portLink}
+}
+
+// linuxFirewallCommand: when ufw or firewalld is on and does not already let Potluck in,
+// the exact command that does, else "".
+func linuxFirewallCommand() string {
+	tcp, udp := mainPorts()
+	if b, err := os.ReadFile("/etc/ufw/ufw.conf"); err == nil && strings.Contains(strings.ReplaceAll(string(b), " ", ""), "ENABLED=yes") {
+		// Its rules can only be read with administrator rights; when they can be read here
+		// and already open the helpers' port, nothing to do.
+		if r, err := os.ReadFile("/etc/ufw/user.rules"); err == nil && strings.Contains(string(r), "--dport "+strconv.Itoa(portLink)) {
+			return ""
+		}
+		var t []string
+		for _, p := range tcp {
+			t = append(t, strconv.Itoa(p))
+		}
+		cmd := "sudo ufw allow " + strings.Join(t, ",") + "/tcp"
+		for _, p := range udp {
+			cmd += " && sudo ufw allow " + strconv.Itoa(p) + "/udp"
+		}
+		return cmd
+	}
+	if _, err := exec.LookPath("firewall-cmd"); err == nil && strings.Contains(run(4*time.Second, "firewall-cmd", "--state"), "running") {
+		if strings.Contains(run(4*time.Second, "firewall-cmd", "--query-port", strconv.Itoa(portLink)+"/tcp"), "yes") {
+			return ""
+		}
+		cmd := "sudo firewall-cmd --permanent"
+		for _, p := range tcp {
+			cmd += " --add-port=" + strconv.Itoa(p) + "/tcp"
+		}
+		for _, p := range udp {
+			cmd += " --add-port=" + strconv.Itoa(p) + "/udp"
+		}
+		return cmd + " && sudo firewall-cmd --reload"
+	}
+	return ""
 }
 
 // allowThroughFirewall asks the operating system, with its own password or permission
@@ -67,6 +151,14 @@ func allowThroughFirewall() error {
 		}
 		return nil
 	case "windows":
+		if windowsPublicNetwork() {
+			// The rule can't help on a public network: open the settings where it can be
+			// marked private instead.
+			if err := exec.Command("explorer.exe", "ms-settings:network").Start(); err != nil {
+				return errors.New("open Settings, then Network & internet, and set this network to Private")
+			}
+			return nil
+		}
 		// Home and work networks only: on a network Windows calls Public, helpers stay out.
 		rule := `netsh advfirewall firewall delete rule name=Potluck & netsh advfirewall firewall add rule name=Potluck dir=in action=allow enable=yes profile=private,domain program="` + exe + `"`
 		ps := `Start-Process -FilePath cmd.exe -ArgumentList '/c ` + strings.ReplaceAll(rule, "'", "''") + `' -Verb RunAs -WindowStyle Hidden -Wait`
@@ -77,5 +169,11 @@ func allowThroughFirewall() error {
 		}
 		return nil
 	}
-	return errors.New("on this system, open ports 7715 and 7717 in your firewall by hand")
+	if runtime.GOOS == "linux" {
+		if cmd := linuxFirewallCommand(); cmd != "" {
+			return errors.New("open Potluck's ports by typing this in a terminal on this computer: " + cmd)
+		}
+	}
+	tcp, udp := mainPorts()
+	return errors.New("on this system, open ports " + strconv.Itoa(tcp[0]) + " and " + strconv.Itoa(tcp[1]) + " (and " + strconv.Itoa(udp[0]) + " for finding each other) in your firewall by hand")
 }
