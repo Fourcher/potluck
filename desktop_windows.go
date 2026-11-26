@@ -185,6 +185,12 @@ func winRun(ui string) {
 			}()
 		}, nil)
 	}()
+	// Started at login (autostart_windows.go adds --no-browser): just the icon by the clock.
+	for _, a := range os.Args[1:] {
+		if a == "--no-browser" || a == "-no-browser" {
+			return
+		}
+	}
 	time.Sleep(700 * time.Millisecond)
 	winShow(ui)
 }

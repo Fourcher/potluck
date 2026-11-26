@@ -6,7 +6,8 @@
 # It downloads the Potluck program for this computer, checks it against the release's
 # checksums, puts it in ~/.local/bin, adds Potluck to the applications menu, and starts it.
 # To remove Potluck: rm ~/.local/bin/potluck ~/.local/share/applications/potluck.desktop
-# and the ~/Potluck folder (its settings and models).
+# ~/.config/autostart/potluck.desktop (there when a spare computer starts Potluck at login,
+# a switch on its page) and the ~/Potluck folder (its settings and models).
 set -eu
 
 REPO="Fourcher/potluck"
