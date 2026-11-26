@@ -124,6 +124,12 @@ func (h *Host) idleLoop() {
 		if phase != "running" || model == nil || h.inflight.Load() > 0 || time.Since(last) < time.Duration(mins)*time.Minute {
 			continue
 		}
+		// Nor while a task is under way, even one waiting for an answer: the away answer and
+		// the idle time are both half an hour by default, so the model would be let go just
+		// as the task carries on, costing a full reload and a re-read of the whole task.
+		if h.sessionStore().busy() {
+			continue
+		}
 		m := *model
 		// Resting is set first, so a message that arrives while it stops waits and loads it
 		// again instead of finding no model.

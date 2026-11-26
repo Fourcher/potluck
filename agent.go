@@ -888,6 +888,8 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 		// follow-up that cannot continue from where the last answer ended is read again
 		// from the start, which is far cheaper here.
 		args = append(args, "-ctxcp", "0", "-cram", "0")
+	} else {
+		args = append(args, "-cram", strconv.Itoa(cacheRAMMiB(info.RAMTotal)))
 	}
 	p, err := a.startProc("head", rt, findBin(rt, "llama-server"), args, false, info.Limits.Pedal < 100)
 	if err != nil {
@@ -1207,4 +1209,15 @@ func (a *Agent) foundVision(name string) (string, int64) {
 		}
 	}
 	return "", 0
+}
+
+// cacheRAMMiB is how much memory the engine may keep earlier conversations in, so that going
+// back to one (a task after a chat message, say) does not mean reading it all again. The
+// engine's own default is 8 GiB, which the memory plan does not count: on a 32 GB computer
+// holding a 23.5 GB model with 3.4 GB to spare (Monolith, measured), it would push the
+// computer into paging. A thirty-second of the memory, between 512 MiB and 2 GiB, holds
+// about one full conversation and stays inside the eighth the plan keeps in reserve.
+func cacheRAMMiB(ramTotal uint64) int {
+	mib := int(ramTotal / 32 >> 20)
+	return max(512, min(2048, mib))
 }

@@ -544,11 +544,18 @@ func (h *Host) inventoryLoop() {
 				ids = append(ids, id)
 			}
 		}
+		running := h.cluster.Phase == "running"
 		h.mu.Unlock()
 		for _, id := range ids {
 			go h.refreshNode(id)
 		}
-		time.Sleep(6 * time.Second)
+		// While a model runs, every check reads each computer's hardware (nvidia-smi and the
+		// like) on processors busy writing the answer: half a minute is fresh enough then.
+		if running {
+			time.Sleep(30 * time.Second)
+		} else {
+			time.Sleep(6 * time.Second)
+		}
 	}
 }
 

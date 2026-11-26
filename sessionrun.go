@@ -444,12 +444,29 @@ func mcpTools(ctx context.Context, data, root string, servers []string) []MCPToo
 			continue
 		}
 		c2, cancel := context.WithTimeout(ctx, 60*time.Second)
-		t, _ := mcps.client(c).listTools(c2)
+		t, err := mcps.client(c).listTools(c2)
 		cancel()
+		key := root + "\x00" + c.Name
+		lastTools.mu.Lock()
+		if err == nil {
+			lastTools.m[key] = t
+		} else if old, ok := lastTools.m[key]; ok {
+			// A connector that fails once (restarting, slow to answer) keeps its tools in the
+			// list: dropping them would change the start of the task's prompt, and the model
+			// would read the whole task again. Calling a tool then says what went wrong.
+			t = old
+		}
+		lastTools.mu.Unlock()
 		out = append(out, t...)
 	}
 	return out
 }
+
+// lastTools holds each connector's last good tool list (mcpTools).
+var lastTools = struct {
+	mu sync.Mutex
+	m  map[string][]MCPTool
+}{m: map[string][]MCPTool{}}
 
 // ---------- asking the model ----------
 
@@ -605,6 +622,13 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 			Usage *struct {
 				Prompt int `json:"prompt_tokens"`
 			} `json:"usage"`
+			Timings *struct {
+				CacheN    int     `json:"cache_n"`
+				PromptN   int     `json:"prompt_n"`
+				PromptMs  float64 `json:"prompt_ms"`
+				PredictN  int     `json:"predicted_n"`
+				PredictMs float64 `json:"predicted_ms"`
+			} `json:"timings"`
 			Error *struct {
 				Message string `json:"message"`
 			} `json:"error"`
@@ -621,6 +645,9 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 		if len(ch.Choices) > 0 && ch.Choices[0].Finish != nil && *ch.Choices[0].Finish != "" {
 			ended = true
 			msg.cut = *ch.Choices[0].Finish == "length"
+		}
+		if t := ch.Timings; t != nil {
+			msg.Stats = &StepStats{Read: t.PromptN, Cached: t.CacheN, Wrote: t.PredictN, ReadMs: t.PromptMs, WriteMs: t.PredictMs}
 		}
 		if ch.Usage != nil {
 			s.mu.Lock()
@@ -705,16 +732,61 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 	if cut < 2 {
 		return nil // the latest step is all there is: nothing older to summarise
 	}
-	sum := map[string]any{"model": model, "messages": []map[string]string{
+	text, err := st.summarise(ctx, s, model, old, ctxTok)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	rest := s.Messages[cut:] // with anything added while the summary was written
+	s.Messages = append([]SMsg{{Role: "user", Content: "Summary of the work so far (it replaces the earlier log):\n\n" + text, At: time.Now()}}, rest...)
+	s.lastPrompt, s.lastPromptN = 0, 0
+	s.mu.Unlock()
+	return nil
+}
+
+const summaryAsk = "Before carrying on: summarise the work so far for the assistant that continues it, " +
+	"because the earlier part of this conversation is about to be replaced by your summary. Include the task, " +
+	"what was done, what was found, files changed, decisions, and what is left. Be complete and specific. " +
+	"Do not call any tool; answer with the summary only."
+
+// summarise writes the summary that replaces the older part of a task. It is asked as one
+// more turn of the task's own conversation, with the same instructions, tools and thinking
+// setting, so the engine reuses everything it already holds and reads only the request: at
+// about 11 tokens a second, re-reading a 20,000-token log as a separate conversation took
+// half an hour. If that fails (the conversation no longer fits, say), the log is summarised
+// on its own as before.
+func (st *sessionStore) summarise(ctx context.Context, s *Session, model string, old []SMsg, ctxTok int) (string, error) {
+	s.mu.Lock()
+	thinking := s.Policy.Thinking
+	s.mu.Unlock()
+	msgs := st.apiMessages(s)
+	msgs = append(msgs, map[string]any{"role": "user", "content": summaryAsk})
+	body := map[string]any{"model": model, "messages": msgs, "tools": st.tools(ctx, s),
+		"thinking": map[bool]string{true: "high", false: "off"}[thinking]}
+	if text, err := st.askOnce(ctx, body); err == nil && strings.TrimSpace(text) != "" {
+		return text, nil
+	} else if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	body = map[string]any{"model": model, "messages": []map[string]string{
 		{"role": "system", "content": "Summarise this work log for the assistant that continues it: the task, what was done, what was found, files changed, decisions, and what is left. Be complete and specific; it replaces the log."},
 		{"role": "user", "content": compactLog(old, ctxTok*2)},
 	}, "thinking": "off"}
-	body, _ := json.Marshal(sum)
-	req, _ := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+strconv.Itoa(portChat)+"/v1/chat/completions", bytes.NewReader(body))
+	text, err := st.askOnce(ctx, body)
+	if err != nil {
+		return "", fmt.Errorf("could not summarise the task to make room: %v", err)
+	}
+	return text, nil
+}
+
+// askOnce sends one request to the model and returns its answer's text.
+func (st *sessionStore) askOnce(ctx context.Context, body map[string]any) (string, error) {
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+strconv.Itoa(portChat)+"/v1/chat/completions", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	res, err := sessionHTTP.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer res.Body.Close()
 	var out struct {
@@ -723,16 +795,20 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&out); err != nil || len(out.Choices) == 0 {
-		return fmt.Errorf("could not summarise the task to make room: %v", err)
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		return "", err
 	}
-	s.mu.Lock()
-	rest := s.Messages[cut:] // with anything added while the summary was written
-	s.Messages = append([]SMsg{{Role: "user", Content: "Summary of the work so far (it replaces the earlier log):\n\n" + out.Choices[0].Message.Content, At: time.Now()}}, rest...)
-	s.lastPrompt, s.lastPromptN = 0, 0
-	s.mu.Unlock()
-	return nil
+	if out.Error != nil {
+		return "", errors.New(out.Error.Message)
+	}
+	if res.StatusCode != 200 || len(out.Choices) == 0 {
+		return "", errors.New(res.Status)
+	}
+	return out.Choices[0].Message.Content, nil
 }
 
 // ---------- running tools ----------
