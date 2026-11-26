@@ -198,7 +198,7 @@ function cleanChat(c) {
 // What the chat list keeps of a chat: enough text to search a long chat all the way through,
 // and whether it is a task's chat (those are listed under Tasks, not again in the history).
 function chatMeta(c) {
-  return { id: c.id, title: c.title, updated: c.updated, starred: c.starred, task: !!c.session, text: c.messages.filter(m => m.role !== "tool").map(m => m.content || "").join(" ").slice(0, 60000).toLowerCase() };
+  return { id: c.id, title: c.title, updated: c.updated, starred: c.starred, session: c.session || "", text: c.messages.filter(m => m.role !== "tool").map(m => m.content || "").join(" ").slice(0, 20000).toLowerCase() };
 }
 function newChat() { return { id: uid(), title: "", titled: false, created: Date.now(), updated: Date.now(), starred: false, messages: [], totals: { in: 0, out: 0, ms: 0, replies: 0 }, used: 0, grants: {}, summary: "" }; }
 // Chats deleted on this page: a reply still being written (or a title being made) ends with a
@@ -326,6 +326,7 @@ async function taskSend(text) {
   if (!c.title || (c.project && c.title === c.project.name)) c.title = (c.project && c.project.name ? c.project.name + ": " : "") + titleFrom(text);
   $("#input").value = ""; autosize(); drawHeader(); drawThread(); scrollDown(true);
   try {
+    if (!c.session && c.mode === "review" && !/review|bug|audit|check/i.test(text)) { c.mode = ""; toast("This runs as an ordinary task, not a review: it may change files as your settings allow."); }
     if (!c.session) { const ss = await taskApi("sessions", { project: c.project && c.project.root ? c.project : null, policy: taskPolicy(), text, mode: c.mode === "review" && c.project && c.project.root ? "review" : "" }); c.session = ss.id; }
     else await taskApi("sessions/" + c.session + "/message", { text });
     // Sent while it works: the answer being written stays where it is (S.task.live).
@@ -356,16 +357,15 @@ function notifyQuestion(q) {
 }
 // A reply or task that finished while the page was in the background: a notification (if
 // allowed) and a dot in the tab's title until it is looked at again. Always said to screen readers.
-const baseTitle = document.title;
 function notifyDone(what, title) {
   announce(what + ": " + title);
   if (document.visibilityState === "visible") return;
-  document.title = "● " + baseTitle;
+  if (!document.title.startsWith("● ")) document.title = "● " + document.title;
   if ("Notification" in window && Notification.permission === "granted") {
     try { const n = new Notification(what, { body: title, tag: "done-" + title }); n.onclick = () => { window.focus(); n.close(); }; } catch { }
   }
 }
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") document.title = baseTitle; });
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && document.title.startsWith("● ")) document.title = document.title.slice(2); });
 function announce(t) { const a = $("#announce"); if (a) { a.textContent = ""; setTimeout(() => { a.textContent = t; }, 50); } }
 function approveAllSheet() {
   sheet(`<h3>Approve everything in this task?</h3><p>The model will run commands, change and delete files, use your connectors and control apps <b>without asking you anything</b>, until you switch this off. It can do anything you can do on this computer, and mistakes or a misunderstanding can't be taken back.</p><p class="muted small">This is meant for tasks you would leave running unattended and trust the model with. It is experimental.</p><div class="foot"><button class="btn ghost" data-a="close">Cancel</button><button class="btn danger" data-a="yes">I understand, approve everything</button></div>`,
@@ -433,7 +433,7 @@ function drawProjects() {
   const el = $("#project-list"); if (!el) return;
   const ps = ((S.ctx && S.ctx.projects) || []).filter(p => p.path);
   if (!S.server || !S.server.owner) { el.innerHTML = ""; return; }
-  const ts = (S.tasks || []).slice().sort((a, b) => (b.status === "waiting") - (a.status === "waiting") || Date.parse(b.updated) - Date.parse(a.updated)).slice(0, 6);
+  const ts = shownTasks();
   const dot = st => st === "waiting" ? `<span class="tdot wait" title="Waiting for you"></span>` : st === "working" ? `<span class="tdot work" title="Working"></span>` : `<span class="tdot" title="${esc(st)}"></span>`;
   const tasksHTML = `<h4>Tasks <button class="icon small" data-a="new-task" title="New task" aria-label="New task">${ic("plus")}</button><button class="btn small ghost" data-a="schedules" title="Tasks that run by themselves at set times">Scheduled</button></h4>` +
     (ts.length ? ts.map(t => `<div class="chat-item ${S.cur && S.cur.session === t.id ? "on" : ""}" data-task="${esc(t.id)}" tabindex="0" role="button" title="${esc(t.question ? "Waiting: " + t.question.title : t.status)}">${dot(t.status)}<span class="t">${esc(t.title || "Task")}</span></div>`).join("") : `<div class="empty-list small">Tasks keep going in Potluck when you close this page.</div>`);
@@ -490,14 +490,20 @@ async function deleteChat(id) {
     await taskApi("sessions/" + full.session + "/delete", {}).catch(e => toast(e.message));
     S.tasks = (S.tasks || []).filter(t => t.id !== full.session); drawProjects();
   }
-  await Store.delChat(id); await Store.del("folder:" + id);
+  await Store.delChat(id); await Store.del("folder:" + id); dropDraft(id);
   S.chats = S.chats.filter(c => c.id !== id);
   if (S.cur && S.cur.id === id) { S.gen && stop(); S.cur = newChat(); S.folder = null; S.pending = []; drawAll(); } else drawList();
 }
 
+function shownTasks() {
+  if (!S.server || !S.server.owner) return [];
+  return (S.tasks || []).slice().sort((a, b) => (b.status === "waiting") - (a.status === "waiting") || Date.parse(b.updated) - Date.parse(a.updated)).slice(0, 6);
+}
 function drawList() {
   const f = S.filter.trim().toLowerCase();
-  const list = S.chats.filter(c => (!c.task || f) && (!f || (c.title || "").toLowerCase().includes(f) || (c.text || "").includes(f))).sort((a, b) => b.updated - a.updated);
+  // A task's chat is listed under Tasks; here only when it is not among the tasks shown there.
+  const shown = new Set(shownTasks().map(t => t.id));
+  const list = S.chats.filter(c => (!c.session || f || !shown.has(c.session)) && (!f || (c.title || "").toLowerCase().includes(f) || (c.text || "").includes(f))).sort((a, b) => b.updated - a.updated);
   const day = 86400000, now = Date.now(), start = new Date().setHours(0, 0, 0, 0);
   const groups = [["Starred", c => c.starred], ["Today", c => c.updated >= start], ["Yesterday", c => c.updated >= start - day], ["Last 7 days", c => c.updated >= now - 7 * day], ["Older", () => true]];
   const used = new Set(); let h = "";
@@ -606,7 +612,8 @@ let partialAt = 0;
 function keepPartial() {
   if (!S.gen || !S.gen.msg || Date.now() - partialAt < 5000) return;
   partialAt = Date.now();
-  const c = S.chats && S.cur; if (!c || S.gen.chatId !== c.id) return;
+  const c = S.cur; if (!c || S.gen.chatId !== c.id || deletedChats.has(c.id)) return;
+  c.messages.forEach(m => { if (m !== S.gen.msg) delete m.partial; }); // earlier steps are finished
   S.gen.msg.partial = true;
   Store.putChat(c).catch(() => { });
 }
@@ -1162,7 +1169,7 @@ async function send(text) {
   if (S.gen || S.compacting) return;
   const t = (text ?? $("#input").value).trim(), files = S.pending;
   if (!t && !files.some(f => !f.skipped)) return;
-  if (t.startsWith("/") && !files.length && runSlash(t)) { $("#input").value = ""; autosize(); hideSlash(); drawTools(); return; }
+  if (t.startsWith("/") && !files.length && runSlash(t)) { dropDraft(S.cur && S.cur.id); $("#input").value = ""; autosize(); hideSlash(); drawTools(); return; }
   stopDictation();
   dropDraft(S.cur && S.cur.id);
   if (isTask()) { S.pending = []; drawChips(); return taskSend(t); }
@@ -1203,11 +1210,12 @@ async function switchBranch(i, step) {
   await saveChat(c); drawThread(); drawTools();
 }
 async function retry() {
-  if (S.gen) return; const c = S.cur, i = c.messages.map(m => m.role).lastIndexOf("user"); if (i < 0) return;
+  if (S.gen) return;
+  if (isTask()) return toast("A task runs in Potluck: send a message to have it try again."); const c = S.cur, i = c.messages.map(m => m.role).lastIndexOf("user"); if (i < 0) return;
   branchFrom(i, c.messages[i].content); drawThread(); await generate();
 }
 function editMessage(i) {
-  if (S.gen) return; const el = $(`.msg[data-i="${i}"]`), m = S.cur.messages[i]; if (!el || !m) return;
+  if (S.gen || isTask()) return; const el = $(`.msg[data-i="${i}"]`), m = S.cur.messages[i]; if (!el || !m) return;
   el.innerHTML = `<div class="edit-box"><textarea>${esc(m.content)}</textarea><div class="row"><button class="btn small ghost" data-a="edit-cancel">Cancel</button><button class="btn small" data-a="edit-save" data-i="${i}">Send again</button></div></div>`;
   const ta = $("textarea", el); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
 }
@@ -1465,7 +1473,7 @@ function settingsSheet() {
       },
       "export-all": async () => download("potluck-chats.json", JSON.stringify({ potluckChats: 1, chats: await Store.allChats() }), "application/json"),
       "import-all": () => { const i = document.createElement("input"); i.type = "file"; i.accept = ".json,application/json"; i.onchange = async () => { try { const j = JSON.parse(await i.files[0].text()); if (!j.potluckChats || !Array.isArray(j.chats)) throw 0; const ok = j.chats.map(cleanChat).filter(Boolean); for (const c of ok) await Store.putChat(c); await loadChats(); closeSheet(); toast(ok.length + " chats imported" + (ok.length < j.chats.length ? ` (${j.chats.length - ok.length} were not chats)` : "") + "."); } catch { toast("That is not a Potluck chat export."); } }; i.click(); },
-      wipe: () => sheet(`<h3>Delete all chats?</h3><p>Every chat in this browser will be removed. This cannot be undone.</p><div class="foot"><button class="btn ghost" data-a="close">Cancel</button><button class="btn danger" data-a="yes">Delete all</button></div>`, { yes: async () => { S.chats.forEach(c => deletedChats.add(c.id)); if (S.cur) deletedChats.add(S.cur.id); S.gen && stop(); await Store.clearChats(); S.chats = []; S.cur = newChat(); S.folder = null; closeSheet(); drawAll(); } }),
+      wipe: () => sheet(`<h3>Delete all chats?</h3><p>Every chat in this browser will be removed. This cannot be undone.</p><div class="foot"><button class="btn ghost" data-a="close">Cancel</button><button class="btn danger" data-a="yes">Delete all</button></div>`, { yes: async () => { S.chats.forEach(c => { deletedChats.add(c.id); dropDraft(c.id); }); if (S.cur) deletedChats.add(S.cur.id); S.gen && stop(); await Store.clearChats(); S.chats = []; S.cur = newChat(); S.folder = null; closeSheet(); drawAll(); } }),
     });
 }
 function shortcutsSheet() {

@@ -890,6 +890,12 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 		args = append(args, "-ctxcp", "0", "-cram", "0")
 	} else {
 		args = append(args, "-cram", strconv.Itoa(cacheRAMMiB(info.RAMTotal)))
+		// Guess the next words from text already in the conversation and check several at
+		// once. Code edits and rewrites repeat what was read: measured on Monolith (Inkling 2
+		// Q6_K, experts in system memory, 2026-11-26), rewriting a file went from 4.7 to 11.4
+		// words a second with all 367 guesses right, and ordinary answers stayed at 4.7. Not
+		// with helpers, where it is not measured yet: there each check crosses the network.
+		args = append(args, "--spec-type", "ngram-mod")
 	}
 	p, err := a.startProc("head", rt, findBin(rt, "llama-server"), args, false, info.Limits.Pedal < 100)
 	if err != nil {
