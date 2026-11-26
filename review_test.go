@@ -125,3 +125,36 @@ func TestSummaryReusesTheConversation(t *testing.T) {
 		t.Fatalf("fallback: %d messages, first %q", n, first)
 	}
 }
+
+func TestTaskSurvivesTooLongResults(t *testing.T) {
+	root := t.TempDir()
+	big := strings.Repeat("x := 1 // filler line for a long file\n", 900)
+	_ = os.WriteFile(filepath.Join(root, "big.go"), []byte("package x\n\nfunc a() {\n"+big+"}\n"), 0o644)
+	f, st := withFakeModel(t,
+		`call:read_file:{"path":"big.go"}`,
+		"error:request (18380 tokens) exceeds the available context size (16384 tokens), try increasing it",
+		"text:done")
+	s := st.create(&ProjectRef{Root: root, Name: "x"}, Policy{Files: "read"})
+	_ = st.send(s, "look at big.go")
+	waitStatus(t, s, "idle", "error")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Status != "idle" {
+		t.Fatalf("status %s: %s", s.Status, s.Error)
+	}
+	var tool string
+	for _, m := range s.Messages {
+		if m.Role == "tool" {
+			tool = m.Content
+		}
+	}
+	if !strings.Contains(tool, "lines: its outline, then the first 200") || !strings.Contains(tool, "func a") {
+		t.Fatalf("long file read whole: %.300s", tool)
+	}
+	f.mu.Lock()
+	n := len(f.seen)
+	f.mu.Unlock()
+	if n != 3 {
+		t.Fatalf("%d requests, want 3 (the step tried again once)", n)
+	}
+}

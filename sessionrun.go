@@ -117,6 +117,12 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			return
 		}
 		msg, err := st.complete(ctx, s)
+		if err != nil && ctx.Err() == nil && contextFull(err) {
+			if _, ctxTok := st.taskModel(s); st.shrinkLatest(s, ctxTok, true) {
+				steps--
+				continue // the same step again, with the latest results cut to fit
+			}
+		}
 		if err != nil {
 			if ctx.Err() == nil && st.waitForModel(ctx, s, err, &retries) {
 				steps--
@@ -491,6 +497,64 @@ func mcpTools(ctx context.Context, data, root string, servers []string) []MCPToo
 	return out
 }
 
+// readStart: a task asking for a whole long file gets its start and an outline of the rest,
+// so it reads on where it needs to. A local model reads about 15 tokens a second: a whole
+// 2,000-line file is ten minutes or more, and it fills the conversation's memory.
+func readStart(root, path string) (string, bool) {
+	const show = 200
+	p, err := inRoot(root, path)
+	if err != nil {
+		return "", false
+	}
+	b, err := os.ReadFile(p)
+	if err != nil || !isText(b) || strings.Count(string(b), "\n") <= show+100 {
+		return "", false
+	}
+	lines := strings.Count(string(b), "\n") + 1
+	head, err := projectFS(FSReq{Op: "read", Root: root, Path: path, Start: 1, Max: show})
+	if err != nil {
+		return "", false
+	}
+	outline, _ := codeOutline(root, path)
+	// The outline first: if the result has to be cut to fit, the map of the file survives.
+	return fmt.Sprintf("%s has %d lines: its outline, then the first %d. Read on with start_line and max_lines; find_definition shows one function.\n\n%s\n%s", path, lines, show, outline, head), true
+}
+
+// shrinkLatest cuts the newest tool results so the conversation fits the model's memory
+// again: several large results in one step can overflow it before the task is long enough to
+// summarise. refused: the engine already said it is too long (Potluck's estimate of 3
+// characters a token can be off), so each result is at least halved. It reports whether
+// anything was cut.
+func (st *sessionStore) shrinkLatest(s *Session, ctxTok int, refused bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	first := len(s.Messages)
+	for first > 0 && s.Messages[first-1].Role == "tool" {
+		first--
+	}
+	if first == len(s.Messages) {
+		return false
+	}
+	// What is left for them: the memory's three quarters, less what the model read last
+	// time, at about 3 characters a token; at least 1,500 characters each.
+	room := (ctxTok*3/4 - s.lastPrompt) * 3
+	n := len(s.Messages) - first
+	each := max(1500, room/n)
+	cut := false
+	for i := first; i < len(s.Messages); i++ {
+		lim := each
+		if refused {
+			lim = min(each, max(1500, len(s.Messages[i].Content)/2))
+		}
+		if c := s.Messages[i].Content; len(c) > lim {
+			each := lim
+			s.Messages[i].Content = trimTo(c, each) + "\n\n[Cut to fit the model's memory: read a smaller part (start_line and max_lines), or use find_definition.]"
+			cut = true
+		}
+	}
+	return cut
+}
+
 // lastTools holds each connector's last good tool list (mcpTools).
 var lastTools = struct {
 	mu sync.Mutex
@@ -724,6 +788,12 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 	return msg, ctx.Err()
 }
 
+// contextFull says whether the engine refused a request for being longer than its memory.
+func contextFull(err error) bool {
+	e := strings.ToLower(err.Error())
+	return strings.Contains(e, "exceeds the available context") || strings.Contains(e, "context size") || strings.Contains(e, "context length")
+}
+
 // thinkingFor is how hard the model thinks at each step. A review and its checks think at
 // medium: high allows 8,192 tokens of thinking a step, half an hour at home-computer speeds,
 // and medium is what the review yardstick was measured at.
@@ -768,7 +838,11 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 		}
 	}
 	s.mu.Unlock()
-	if used < ctxTok*3/4 || n < 8 {
+	if used < ctxTok*3/4 {
+		return nil
+	}
+	if n < 8 {
+		st.shrinkLatest(s, ctxTok, false) // too young to summarise: make the newest results fit
 		return nil
 	}
 	s.emit(SEvent{Type: "status", Status: "working", Error: "Summarising the earlier part of this task to make room"})
@@ -952,6 +1026,11 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 				}
 			}
 			b, _ := args["all"].(bool)
+			if op == "read" && num("start_line") <= 0 && num("max_lines") <= 0 {
+				if out, ok := readStart(root, str("path")); ok {
+					return out, nil
+				}
+			}
 			return projectFS(FSReq{Op: op, Root: root, Path: str("path"), Glob: str("pattern"), Query: str("query"), Start: num("start_line"), Max: num("max_lines"), Content: str("content"), Old: str("old"), New: str("new"), All: b})
 		case "code_map", "outline_file", "find_definition", "find_references":
 			if root == "" {
