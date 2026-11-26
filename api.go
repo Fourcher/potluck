@@ -831,6 +831,8 @@ func (app *App) serveUI() error {
 		return nil, nil
 	})
 
+	api("/api/autostart", app.autostartAPI)
+
 	api("/api/firewall", func(r *http.Request) (any, error) {
 		if _, err := needMain(); err != nil {
 			return nil, err

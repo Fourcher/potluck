@@ -132,7 +132,8 @@ function viewHelper() {
     <div class="grid"><div class="card">${limitsUI(S.id, i.limits, false)}</div>
     <div class="card"><div class="row spread"><h3>${esc(i.name)}</h3><button class="link" data-a="rename" data-id="${esc(S.id)}" data-name="${esc(i.name)}">Rename</button></div>${specs(i)}
       ${autostartView()}
-      ${link.mainName ? `<p style="margin-top:12px"><button class="link" data-a="leave">Stop lending to ${esc(link.mainName)}</button></p>` : ""}</div></div>`;
+      ${link.mainName ? `<p style="margin-top:12px"><button class="link" data-a="leave">Stop lending to ${esc(link.mainName)}</button></p>` : ""}
+      <p style="margin-top:8px"><button class="link" data-a="rolereset">Change this computer's job</button></p></div></div>`;
 }
 
 // Start at login (autostart.go): a spare computer is only useful while Potluck runs on it.
@@ -533,6 +534,7 @@ function localSettings() {
     <p class="small" style="margin-top:10px"><label>AI engine when a model runs here alone <select data-local="engine" style="max-width:100%">${engSel}</select></label></p>
     <p class="small" style="margin-top:10px"><label>Agent mode in the chat starts commands in <input type="text" data-local="agentdir" value="${esc(m.agentDir || "")}" style="min-width:300px"></label> <button class="btn sm quiet" data-a="agentdir">Save</button></p>
     <p class="small" style="margin-top:10px"><label>Hugging Face key, for gated models <input type="password" data-local="hfkey" placeholder="${m.hasHFKey ? "Saved. Type a new one to replace it" : "hf_…"}" autocomplete="off" style="min-width:260px"></label> <button class="btn sm quiet" data-a="hfkey">Save</button>${m.hasHFKey ? ` <button class="btn sm quiet" data-a="hfkeyrm">Remove</button>` : ""}</p>
+    <p class="small" style="margin-top:10px"><button class="btn sm quiet" data-a="rolereset">Change this computer's job</button> <span class="muted">Main computer, lend to another, or use it by itself.</span></p>
     <p class="muted small">Some models only download after you accept their terms on their Hugging Face page while signed in. Then make a key that can read them at <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener">huggingface.co/settings/tokens</a> and paste it here. Potluck sends it only to Hugging Face, and to your own computers when they download for you.</p>
   </div>`;
 }
@@ -792,6 +794,7 @@ async function refresh() {
 const actions = {
   tab(t) { tab = t.dataset.tab; location.hash = tab; logText = ""; if (tab === "models") disk.data = null; draw(true); },
   role(t) { act(() => api("/api/role", { role: t.dataset.role })); },
+  rolereset() { if (confirm("Change this computer's job? Potluck forgets the job chosen for it. Quit Potluck and open it again to choose a new one; your models and settings stay.")) api("/api/role", { role: "reset" }).then(() => toast("Done. Quit Potluck and open it again to choose this computer's new job.")).catch(e => toast(e.message)); },
   pending(t) { act(() => api("/api/pending", { id: t.dataset.id, approve: !!t.dataset.ok })); },
   rename(t) {
     const name = prompt("Name for this computer:", t.dataset.name);
