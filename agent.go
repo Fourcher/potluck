@@ -893,8 +893,18 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 		args = append(args, "-ctxcp", "0", "-cram", "0")
 	} else {
 		args = append(args, "-cram", strconv.Itoa(cacheRAMMiB(info.RAMTotal)))
+		// Snapshots of the conversation the engine keeps so a follow-up can start part-way
+		// (models with sliding-window attention, like Inkling 2, cannot be rolled back
+		// otherwise). The engine keeps up to 32 per conversation, limited by count only and
+		// counted neither by -cram nor by the memory plan (llama.cpp b12728,
+		// server-context.cpp:4464-4556, common.h:661). Each was 164 MiB on Monolith at a long
+		// task's length: 32 is 5.2 GB on a computer with 3.4 GB to spare. A task's next step
+		// continues from the end, so the newest few are what it uses.
+		args = append(args, "-ctxcp", "4")
 		// Guess the next words from text already in the conversation and check several at
-		// once. Code edits and rewrites repeat what was read: measured on Monolith (Inkling 2
+		// once. A guess is kept only if it is what the model samples there anyway, so what it
+		// writes is unchanged (llama.cpp b12728: common/sampling.cpp:698, server-context.cpp:
+		// 4911); it costs a 16 MiB table and tries only after 48 matching tokens in a row. Code edits and rewrites repeat what was read: measured on Monolith (Inkling 2
 		// Q6_K, experts in system memory, 2026-11-26), rewriting a file went from 4.7 to 11.4
 		// words a second with all 367 guesses right, and ordinary answers stayed at 4.7. Not
 		// with helpers, where it is not measured yet: there each check crosses the network.

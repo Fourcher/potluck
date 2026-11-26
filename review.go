@@ -26,14 +26,14 @@ import (
 
 // Finding is a suspected bug noted during a review.
 type Finding struct {
-	N       int    `json:"n"`
-	File    string `json:"file"`
-	Line    int    `json:"line"`
-	Title   string `json:"title"`
-	Why     string `json:"why"`
-	Verdict string `json:"verdict,omitempty"` // "" (not checked yet) | confirmed | rejected | unproven
-	Reason  string `json:"reason,omitempty"`  // the checker's reason
-	Proof   []Quote `json:"proof,omitempty"`  // the quotes that matched the file
+	N       int     `json:"n"`
+	File    string  `json:"file"`
+	Line    int     `json:"line"`
+	Title   string  `json:"title"`
+	Why     string  `json:"why"`
+	Verdict string  `json:"verdict,omitempty"` // "" (not checked yet) | confirmed | rejected | unproven
+	Reason  string  `json:"reason,omitempty"`  // the checker's reason
+	Proof   []Quote `json:"proof,omitempty"`   // the quotes that matched the file
 }
 
 // Quote is a passage of a file the checker points to as proof.

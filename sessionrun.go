@@ -278,7 +278,7 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 		} else {
 			p = append(p, fmt.Sprintf("You are working in the user's project %q, the folder %s%s. "+
 				"Use list_files, read_file, search_files, edit_file and write_file with paths relative to that folder, and run_command for builds, tests, git and anything else (it starts in the project folder). "+
-					"To find your way in the code, code_map shows what each file defines, find_definition shows the code of a function or type, and find_references shows everything that uses it: follow these rather than reading whole files. "+
+				"To find your way in the code, code_map shows what each file defines, find_definition shows the code of a function or type, and find_references shows everything that uses it: follow these rather than reading whole files. "+
 				"Work like a careful senior engineer: read the files you change, make focused edits with edit_file, build or run the tests to check your work, and fix what fails.",
 				pi.Name, pi.Root, map[bool]string{true: " (a git repository)", false: ""}[pi.Git]))
 			if strings.TrimSpace(pi.Instructions) != "" {
@@ -657,6 +657,8 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 				PromptMs  float64 `json:"prompt_ms"`
 				PredictN  int     `json:"predicted_n"`
 				PredictMs float64 `json:"predicted_ms"`
+				DraftN    int     `json:"draft_n"`
+				DraftOK   int     `json:"draft_n_accepted"`
 			} `json:"timings"`
 			Error *struct {
 				Message string `json:"message"`
@@ -676,7 +678,7 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 			msg.cut = *ch.Choices[0].Finish == "length"
 		}
 		if t := ch.Timings; t != nil {
-			msg.Stats = &StepStats{Read: t.PromptN, Cached: t.CacheN, Wrote: t.PredictN, ReadMs: t.PromptMs, WriteMs: t.PredictMs}
+			msg.Stats = &StepStats{Read: t.PromptN, Cached: t.CacheN, Wrote: t.PredictN, ReadMs: t.PromptMs, WriteMs: t.PredictMs, Guessed: t.DraftN, Kept: t.DraftOK}
 		}
 		if ch.Usage != nil {
 			s.mu.Lock()

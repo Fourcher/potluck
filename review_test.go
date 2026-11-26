@@ -76,11 +76,11 @@ func TestQuoteInFile(t *testing.T) {
 		at   int
 		want bool
 	}{
-		{Quote{"b.go", 4, "x := 1\nreturn x + yourLongName"}, 4, true},                // blank line and indentation ignored
+		{Quote{"b.go", 4, "x := 1\nreturn x + yourLongName"}, 4, true},               // blank line and indentation ignored
 		{Quote{"b.go", 6, "     6\treturn x + yourLongName"}, 6, true},               // copied with its line number
-		{Quote{"b.go", 40, "x := 1"}, 0, false},                            // far from where it was said to be
-		{Quote{"b.go", 4, "x := 2"}, 0, false},                             // not in the file
-		{Quote{"../b.go", 4, "x := 1"}, 0, false},                          // outside the project
+		{Quote{"b.go", 40, "x := 1"}, 0, false},                                      // far from where it was said to be
+		{Quote{"b.go", 4, "x := 2"}, 0, false},                                       // not in the file
+		{Quote{"../b.go", 4, "x := 1"}, 0, false},                                    // outside the project
 		{Quote{"b.go", 3, "func f() {\n    x := 1\n\n    return x + your"}, 3, true}, // the last line may be partial
 	}
 	for i, c := range cases {

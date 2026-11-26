@@ -87,11 +87,13 @@ type SMsg struct {
 // fresh, how much it took from what it already held, and how long reading and writing took.
 // It is what shows whether something keeps making the model read the whole task again.
 type StepStats struct {
-	Read    int     `json:"read"`    // tokens read fresh
-	Cached  int     `json:"cached"`  // tokens reused from the engine's memory
-	Wrote   int     `json:"wrote"`   // tokens written (thinking included)
-	ReadMs  float64 `json:"readMs"`  // time spent reading
-	WriteMs float64 `json:"writeMs"` // time spent writing
+	Read    int     `json:"read"`              // tokens read fresh
+	Cached  int     `json:"cached"`            // tokens reused from the engine's memory
+	Wrote   int     `json:"wrote"`             // tokens written (thinking included)
+	ReadMs  float64 `json:"readMs"`            // time spent reading
+	WriteMs float64 `json:"writeMs"`           // time spent writing
+	Guessed int     `json:"guessed,omitempty"` // words guessed from earlier text (ngram-mod)
+	Kept    int     `json:"kept,omitempty"`    // of those, the ones the model wrote too
 }
 
 type SToolCall struct {
