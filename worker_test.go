@@ -37,3 +37,12 @@ func TestParseMainAddr(t *testing.T) {
 		}
 	}
 }
+
+// The banner for ufw goes away once the command it suggests has been run: that command
+// saves one rule for a list of ports.
+func TestUfwOpens(t *testing.T) {
+	rules := "### tuple ### allow tcp 7715,7717,7721,7722 0.0.0.0/0 any 0.0.0.0/0 in\n-A ufw-user-input -p tcp -m multiport --dports 7715,7717,7721,7722 -j ACCEPT\n"
+	if !ufwOpens(rules, 7717) || ufwOpens(rules, 771) || ufwOpens("-A ufw-user-input -p tcp --dport 22 -j ACCEPT", 7717) || !ufwOpens("-p udp --dport 7717 -j ACCEPT", 7717) {
+		t.Fatal("ufwOpens misread the rules")
+	}
+}

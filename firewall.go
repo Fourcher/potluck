@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
@@ -69,8 +70,10 @@ var netCat struct {
 	public bool
 }
 
-// windowsPublicNetwork: a network this computer is on is marked Public, and the firewall is
-// on for public networks. Checked at most once a minute (PowerShell is slow to start).
+// windowsPublicNetwork: the network other computers reach this one on (the one holding the
+// address the page shows for joining) is marked Public, and the firewall is on for public
+// networks. Other adapters (a VPN, WSL, Hyper-V, Docker) often say Public and don't matter.
+// Checked at most once a minute (PowerShell is slow to start).
 func windowsPublicNetwork() bool {
 	netCat.mu.Lock()
 	defer netCat.mu.Unlock()
@@ -78,15 +81,17 @@ func windowsPublicNetwork() bool {
 		return netCat.public
 	}
 	netCat.at = time.Now()
-	out := run(6*time.Second, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-		"Get-NetConnectionProfile | ForEach-Object { $_.NetworkCategory.ToString() }")
 	netCat.public = false
-	for _, l := range strings.Split(out, "\n") {
-		if strings.EqualFold(strings.TrimSpace(l), "Public") {
-			netCat.public = strings.Contains(strings.ToUpper(run(6*time.Second, "netsh", "advfirewall", "show", "publicprofile", "state")), "ON")
-			break
-		}
+	ips := localIPs()
+	if len(ips) == 0 || net.ParseIP(ips[0]) == nil {
+		return false
 	}
+	ps := "$i = (Get-NetIPAddress -IPAddress '" + ips[0] + "' -ErrorAction SilentlyContinue | Select-Object -First 1).InterfaceIndex; " +
+		"if ($i) { (Get-NetConnectionProfile -InterfaceIndex $i -ErrorAction SilentlyContinue).NetworkCategory.ToString() }; " +
+		"(Get-NetFirewallProfile -Name Public).Enabled.ToString()"
+	out := strings.Fields(run(8*time.Second, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps))
+	// The first word is the network's category and the last whether the public firewall is on.
+	netCat.public = len(out) >= 2 && strings.EqualFold(out[0], "Public") && strings.EqualFold(out[len(out)-1], "True")
 	return netCat.public
 }
 
@@ -96,6 +101,24 @@ func mainPorts() (tcp []int, udp []int) {
 	return []int{portJoin, portLink, portPhone, portShare}, []int{portLink}
 }
 
+// ufwOpens: ufw's saved rules let port in (a rule for it alone, --dport, or in a list,
+// --dports, as the command above writes).
+func ufwOpens(rules string, port int) bool {
+	want := strconv.Itoa(port)
+	f := strings.Fields(rules)
+	for i := 0; i+1 < len(f); i++ {
+		if f[i] != "--dport" && f[i] != "--dports" {
+			continue
+		}
+		for _, p := range strings.Split(f[i+1], ",") {
+			if p == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // linuxFirewallCommand: when ufw or firewalld is on and does not already let Potluck in,
 // the exact command that does, else "".
 func linuxFirewallCommand() string {
@@ -103,7 +126,7 @@ func linuxFirewallCommand() string {
 	if b, err := os.ReadFile("/etc/ufw/ufw.conf"); err == nil && strings.Contains(strings.ReplaceAll(string(b), " ", ""), "ENABLED=yes") {
 		// Its rules can only be read with administrator rights; when they can be read here
 		// and already open the helpers' port, nothing to do.
-		if r, err := os.ReadFile("/etc/ufw/user.rules"); err == nil && strings.Contains(string(r), "--dport "+strconv.Itoa(portLink)) {
+		if r, err := os.ReadFile("/etc/ufw/user.rules"); err == nil && ufwOpens(string(r), portLink) {
 			return ""
 		}
 		var t []string

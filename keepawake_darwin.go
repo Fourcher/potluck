@@ -25,8 +25,7 @@ func keepAwake(on bool) {
 	if !on {
 		c := awake.cmd
 		awake.cmd = nil
-		_ = c.Process.Kill()
-		go func() { _ = c.Wait() }()
+		_ = c.Process.Kill() // the goroutine that started it collects it
 		return
 	}
 	c := exec.Command("/usr/bin/caffeinate", "-i", "-w", strconv.Itoa(os.Getpid()))
