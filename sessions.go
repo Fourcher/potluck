@@ -118,6 +118,8 @@ type Session struct {
 	ID       string      `json:"id"`
 	Title    string      `json:"title"`
 	Kind     string      `json:"kind,omitempty"` // "" for a task, "helper" for the Potluck helper
+	Mode     string      `json:"mode,omitempty"` // "review": a code review, its findings checked (review.go)
+	Findings []Finding   `json:"findings,omitempty"`
 	Project  *ProjectRef `json:"project,omitempty"`
 	Created  time.Time   `json:"created"`
 	Updated  time.Time   `json:"updated"`
@@ -494,7 +496,8 @@ func (st *sessionStore) allowed(ctx context.Context, s *Session, call SToolCall,
 		} else {
 			title, detail = "Write "+str("path")+"?", trimTo(str("content"), 3000)
 		}
-	case call.Name == "read_file" || call.Name == "list_files" || call.Name == "search_files":
+	case call.Name == "read_file" || call.Name == "list_files" || call.Name == "search_files" ||
+		call.Name == "code_map" || call.Name == "outline_file" || call.Name == "find_definition" || call.Name == "find_references":
 		if p, _ := args["path"].(string); strings.HasPrefix(p, taskOutputPrefix) && call.Name != "list_files" {
 			return "", nil // the task's own saved results
 		}

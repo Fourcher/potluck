@@ -144,6 +144,12 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			if st.hasInbox(s) {
 				continue // the person wrote meanwhile: answer that too
 			}
+			s.mu.Lock()
+			review := s.Mode == "review"
+			s.mu.Unlock()
+			if review {
+				st.verifyFindings(ctx, s)
+			}
 			return
 		}
 		var pics []string
@@ -222,6 +228,9 @@ func (st *sessionStore) taskSystem(s *Session) string {
 }
 
 func (st *sessionStore) systemPrompt(s *Session) string {
+	if s.Kind == "verify" {
+		return verifyInstructions // the same for every check, so the engine reads it once
+	}
 	if s.Kind == "helper" {
 		osName := map[string]string{"darwin": "Mac", "windows": "Windows PC", "linux": "Linux computer"}[runtime.GOOS]
 		return helperSystem + "\n\nThe person is at their " + osName + ", the main computer of their Potluck."
@@ -269,6 +278,7 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 		} else {
 			p = append(p, fmt.Sprintf("You are working in the user's project %q, the folder %s%s. "+
 				"Use list_files, read_file, search_files, edit_file and write_file with paths relative to that folder, and run_command for builds, tests, git and anything else (it starts in the project folder). "+
+					"To find your way in the code, code_map shows what each file defines, find_definition shows the code of a function or type, and find_references shows everything that uses it: follow these rather than reading whole files. "+
 				"Work like a careful senior engineer: read the files you change, make focused edits with edit_file, build or run the tests to check your work, and fix what fails.",
 				pi.Name, pi.Root, map[bool]string{true: " (a git repository)", false: ""}[pi.Git]))
 			if strings.TrimSpace(pi.Instructions) != "" {
@@ -282,8 +292,11 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 		p = append(p, "Commands start in "+h.agentDir()+" unless you give a folder.")
 	}
 	s.mu.Lock()
-	scheduled := s.Schedule != ""
+	scheduled, review := s.Schedule != "", s.Mode == "review"
 	s.mu.Unlock()
+	if review {
+		p = append(p, reviewInstructions)
+	}
 	if scheduled && !pol.All {
 		p = append(p, scheduledNote())
 	} else if !pol.All {
@@ -325,8 +338,11 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 	if s.Kind == "helper" {
 		return helperTools()
 	}
+	if s.Kind == "verify" {
+		return verifyToolSpecs()
+	}
 	s.mu.Lock()
-	proj, pol := s.Project, s.Policy
+	proj, pol, review := s.Project, s.Policy, s.Mode == "review"
 	s.mu.Unlock()
 	shell := map[string]string{"windows": "PowerShell", "darwin": "the zsh shell"}[runtime.GOOS]
 	if shell == "" {
@@ -349,6 +365,10 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 			spec("list_files", "List the project's files (dependency and build folders left out).", `{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string","description":"e.g. *.go or src/**/*.ts"}}}`),
 			spec("read_file", "Read a file from the project, with line numbers.", `{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]}`),
 			spec("search_files", "Find lines in the project's files containing some text, or matching /a regular expression/.", `{"type":"object","properties":{"query":{"type":"string"},"pattern":{"type":"string"}},"required":["query"]}`),
+			spec("code_map", "A short map of the project's code: each file and the functions and types it defines. Read it once, early, to find your way; give a folder to see just that part.", `{"type":"object","properties":{"path":{"type":"string","description":"A folder, to map only that part"}}}`),
+			spec("outline_file", "List what a file defines (functions, methods, types), with the line range of each, so you can read just the part you need.", `{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
+			spec("find_definition", "Show where a function, method, type or variable is defined, with its code. Use Type.method for a method.", `{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}`),
+			spec("find_references", "List every place in the project's code that uses a name, each with the function it is in: who calls a function, who uses a type or field.", `{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}`),
 			spec("edit_file", "Replace exact text in a file. old must match the file exactly (copied from read_file, without the line numbers) and be unique unless all is true.", `{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"all":{"type":"boolean"}},"required":["path","old","new"]}`),
 			spec("write_file", "Create a file in the project, or replace its whole content.", `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`))
 	}
@@ -375,6 +395,15 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 	if crew := st.host.CrewList(); len(crew) > 0 {
 		t = append(t, spec("delegate", "Hand a self-contained sub-task to a crew member: another model running on another of the user's computers. It gets only the text you give it (no tools, no files), so include everything it needs. Call delegate several times in one step to have several crew members work at the same time.",
 			`{"type":"object","properties":{"member":{"type":"string","description":"The crew member's name"},"task":{"type":"string","description":"The complete sub-task, with all the material it needs"}},"required":["member","task"]}`))
+	}
+	if review {
+		kept := t[:0]
+		for _, x := range t {
+			if x.Function.Name != "edit_file" && x.Function.Name != "write_file" {
+				kept = append(kept, x)
+			}
+		}
+		t = append(kept, reportFindingSpec())
 	}
 	t = append(t, spec("remember", "Save a short note for your future tasks: a lesson learned, how this project builds or tests, a preference the user stated, where things are. Notes are read at the start of every later task (the project's notes in tasks on this project, global notes everywhere). Save only what will matter again; one fact per note.",
 		`{"type":"object","properties":{"note":{"type":"string"},"scope":{"type":"string","enum":["project","global"],"description":"project (default in a project) or global"}},"required":["note"]}`))
@@ -566,7 +595,7 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 	body := map[string]any{
 		"model": model, "stream": true, "messages": st.apiMessages(s), "tools": st.tools(ctx, s),
 		"stream_options": map[string]bool{"include_usage": true},
-		"thinking":       map[bool]string{true: "high", false: "off"}[thinking], // Potluck's one switch (thinking.go)
+		"thinking":       thinkingFor(s, thinking), // Potluck's one switch (thinking.go)
 	}
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+strconv.Itoa(portChat)+"/v1/chat/completions", bytes.NewReader(b))
@@ -693,6 +722,22 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 	return msg, ctx.Err()
 }
 
+// thinkingFor is how hard the model thinks at each step. A review and its checks think at
+// medium: high allows 8,192 tokens of thinking a step, half an hour at home-computer speeds,
+// and medium is what the review yardstick was measured at.
+func thinkingFor(s *Session, on bool) string {
+	if !on {
+		return "off"
+	}
+	s.mu.Lock()
+	r := s.Mode == "review" || s.Kind == "verify"
+	s.mu.Unlock()
+	if r {
+		return "medium"
+	}
+	return "high"
+}
+
 // taskModel is the model a task talks to and the size of its conversation memory.
 func (st *sessionStore) taskModel(s *Session) (string, int) {
 	if s.Kind == "helper" {
@@ -762,7 +807,7 @@ func (st *sessionStore) summarise(ctx context.Context, s *Session, model string,
 	msgs := st.apiMessages(s)
 	msgs = append(msgs, map[string]any{"role": "user", "content": summaryAsk})
 	body := map[string]any{"model": model, "messages": msgs, "tools": st.tools(ctx, s),
-		"thinking": map[bool]string{true: "high", false: "off"}[thinking]}
+		"thinking": thinkingFor(s, thinking)}
 	if text, err := st.askOnce(ctx, body); err == nil && strings.TrimSpace(text) != "" {
 		return text, nil
 	} else if ctx.Err() != nil {
@@ -825,6 +870,25 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 	}
 	str := func(k string) string { v, _ := args[k].(string); return v }
 	num := func(k string) int { v, _ := args[k].(float64); return int(v) }
+	if call.Name == "report_finding" {
+		s.mu.Lock()
+		review := s.Mode == "review"
+		s.mu.Unlock()
+		if review {
+			out, err := st.reportFinding(s, args)
+			if err != nil {
+				res.State, res.Content = "error", err.Error()
+			} else {
+				res.State, res.Content = "ok", out
+			}
+			return res
+		}
+	}
+	if s.Kind == "verify" && call.Name != "read_file" && call.Name != "search_files" && call.Name != "outline_file" &&
+		call.Name != "find_definition" && call.Name != "find_references" {
+		res.State, res.Content = "denied", "Only reading the code is possible while checking a finding."
+		return res
+	}
 	no, err := st.allowed(ctx, s, call, args)
 	if err != nil {
 		res.State, res.Content = "denied", "Stopped."
@@ -876,6 +940,19 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 			}
 			b, _ := args["all"].(bool)
 			return projectFS(FSReq{Op: op, Root: root, Path: str("path"), Glob: str("pattern"), Query: str("query"), Start: num("start_line"), Max: num("max_lines"), Content: str("content"), Old: str("old"), New: str("new"), All: b})
+		case "code_map", "outline_file", "find_definition", "find_references":
+			if root == "" {
+				return "", errors.New("this task has no project folder")
+			}
+			switch call.Name {
+			case "code_map":
+				return codeMap(root, str("path"), 0)
+			case "outline_file":
+				return codeOutline(root, str("path"))
+			case "find_definition":
+				return codeDefinition(root, str("name"))
+			}
+			return codeReferences(root, str("name"))
 		case "remember":
 			return remember(st.host.a.dir, root, str("scope"), str("note"))
 		case "use_skill":

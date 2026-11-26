@@ -71,6 +71,7 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 			Policy  Policy      `json:"policy"`
 			Text    string      `json:"text"`
 			Kind    string      `json:"kind"` // "helper": the Potluck helper
+			Mode    string      `json:"mode"` // "review": a code review (review.go)
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in); err != nil {
 			fail(w, err)
@@ -86,7 +87,19 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 			in.Project = nil
 			st.host.EnsureHelper()
 		}
+		if in.Mode != "" && (in.Mode != "review" || in.Project == nil) {
+			fail(w, errors.New("a review needs a project folder"))
+			return
+		}
 		s := st.create(in.Project, in.Policy)
+		if in.Mode == "review" {
+			s.mu.Lock()
+			s.Mode = "review"
+			if s.Policy.Files == "edit" {
+				s.Policy.Files = "read" // a review changes nothing
+			}
+			s.mu.Unlock()
+		}
 		if in.Kind == "helper" {
 			s.mu.Lock()
 			s.Kind, s.Title = "helper", "Potluck helper"

@@ -37,6 +37,11 @@ func (f *scriptModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Unlock()
 	if !body.Stream { // a request for one whole answer (summarising)
+		if m, ok := strings.CutPrefix(reply, "fail:"); ok {
+			w.WriteHeader(500)
+			writeJSON(w, map[string]any{"error": map[string]any{"message": m}})
+			return
+		}
 		t, _ := strings.CutPrefix(reply, "text:")
 		writeJSON(w, map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": t}}}})
 		return
