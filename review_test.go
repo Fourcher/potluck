@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,11 +94,12 @@ func TestQuoteInFile(t *testing.T) {
 
 func TestSummaryReusesTheConversation(t *testing.T) {
 	f, st := withFakeModel(t, "text:the summary", "text:done")
+	st.host.lastCtx = 16384
 	s := st.create(nil, Policy{})
 	for i := 0; i < 20; i++ {
 		s.Messages = append(s.Messages, SMsg{Role: "user", Content: "old", At: time.Now()}, SMsg{Role: "assistant", Content: "old answer", At: time.Now()})
 	}
-	s.lastPrompt, s.lastPromptN = 1_000_000, len(s.Messages)
+	s.lastPrompt, s.lastPromptN = 11000, len(s.Messages)
 	_ = st.send(s, "carry on")
 	waitStatus(t, s, "idle", "error")
 	f.mu.Lock()
@@ -108,11 +110,12 @@ func TestSummaryReusesTheConversation(t *testing.T) {
 	}
 	// And when that fails, the log is summarised on its own.
 	f2, st2 := withFakeModel(t, "fail:too long", "text:the summary", "text:done")
+	st2.host.lastCtx = 16384
 	s2 := st2.create(nil, Policy{})
 	for i := 0; i < 20; i++ {
 		s2.Messages = append(s2.Messages, SMsg{Role: "user", Content: "old", At: time.Now()}, SMsg{Role: "assistant", Content: "old answer", At: time.Now()})
 	}
-	s2.lastPrompt, s2.lastPromptN = 1_000_000, len(s2.Messages)
+	s2.lastPrompt, s2.lastPromptN = 11000, len(s2.Messages)
 	_ = st2.send(s2, "carry on")
 	waitStatus(t, s2, "idle", "error")
 	s2.mu.Lock()
@@ -156,5 +159,40 @@ func TestTaskSurvivesTooLongResults(t *testing.T) {
 	f.mu.Unlock()
 	if n != 3 {
 		t.Fatalf("%d requests, want 3 (the step tried again once)", n)
+	}
+}
+
+// A conversation already too full to ask for the summary within it goes straight to
+// summarising the log, and what is kept after the summary leaves room for the next step
+// (seen: a review summarising every step for four hours without moving on).
+func TestFullTaskSummarisesAndMovesOn(t *testing.T) {
+	f, st := withFakeModel(t, "text:the summary", "text:done")
+	st.host.lastCtx = 16384
+	s := st.create(nil, Policy{})
+	for i := 0; i < 10; i++ {
+		s.Messages = append(s.Messages, SMsg{Role: "user", Content: "old", At: time.Now()}, SMsg{Role: "assistant", Content: "old answer", At: time.Now()})
+	}
+	big := strings.Repeat("a line of a file that was read whole\n", 400) // about 4,800 tokens each
+	for i := 0; i < 3; i++ {
+		s.Messages = append(s.Messages, SMsg{Role: "assistant", Calls: []SToolCall{{ID: fmt.Sprint("c", i), Name: "read_file", Args: "{}"}}, At: time.Now()},
+			SMsg{Role: "tool", CallID: fmt.Sprint("c", i), Name: "read_file", Content: big, At: time.Now()})
+	}
+	s.lastPrompt, s.lastPromptN = 4000, 20
+	_ = st.send(s, "carry on")
+	waitStatus(t, s, "idle", "error")
+	f.mu.Lock()
+	n := len(f.seen[0])
+	f.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("the summary was asked within a full conversation (%d messages)", n)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := 0
+	for _, m := range s.Messages[1:] {
+		kept += len(m.Content)
+	}
+	if !strings.Contains(s.Messages[0].Content, "the summary") || kept/3 > 16384/3 {
+		t.Fatalf("after the summary %d tokens are kept", kept/3)
 	}
 }

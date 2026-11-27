@@ -21,7 +21,7 @@ func TestRestartNeedsNoInternet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.Close() // the internet is gone
+	srv.Close()           // the internet is gone
 	a.OtherBytes += 12345 // start adds this run's sizes to what it is given
 	b, err := h.modelInfo(context.Background(), m)
 	if err != nil {

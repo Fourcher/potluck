@@ -170,7 +170,7 @@ type Host struct {
 	// infoCache: each model's blueprint as first read, by address and checksum, so a restart
 	// does not need the internet.
 	infoCache map[string]ModelInfo
-	stale      bool // limits changed on a computer that is part of the running model
+	stale     bool // limits changed on a computer that is part of the running model
 
 	lastUse    time.Time // the last request to the model
 	asleep     *ModelRef // let go after being unused for a while; the next request loads it

@@ -838,7 +838,9 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 		}
 	}
 	s.mu.Unlock()
-	if used < ctxTok*3/4 {
+	// Summarise early enough that the summary can still be asked within the conversation
+	// (summarise needs about 4,000 tokens of room for it): at 16,384 tokens, from 10,240.
+	if used < max(ctxTok/2, min(ctxTok*3/4, ctxTok-6144)) {
 		return nil
 	}
 	if n < 8 {
@@ -853,7 +855,7 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 	if cut < 2 {
 		return nil // the latest step is all there is: nothing older to summarise
 	}
-	text, err := st.summarise(ctx, s, model, old, ctxTok)
+	text, err := st.summarise(ctx, s, model, old, ctxTok, used)
 	if err != nil {
 		return err
 	}
@@ -861,8 +863,35 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 	rest := s.Messages[cut:] // with anything added while the summary was written
 	s.Messages = append([]SMsg{{Role: "user", Content: "Summary of the work so far (it replaces the earlier log):\n\n" + text, At: time.Now()}}, rest...)
 	s.lastPrompt, s.lastPromptN = 0, 0
+	fitKept(s.Messages[1:], ctxTok)
 	s.mu.Unlock()
 	return nil
+}
+
+// fitKept cuts the tool results kept after a summary to about a quarter of the model's
+// memory between them (3 characters a token, at least 1,500 characters each). Kept whole,
+// a review's last few file reads filled the memory again at the very next step: seen on
+// Monolith, a 16,384-token task summarised every step for four hours (each round re-reading
+// 13,000 tokens at 10 a second) and never moved on.
+func fitKept(ms []SMsg, ctxTok int) {
+	budget := ctxTok / 4 * 3
+	var tools []int
+	for i, m := range ms {
+		if m.Role == "tool" {
+			tools = append(tools, i)
+		} else {
+			budget -= len(m.Content) + len(m.Reasoning)
+		}
+	}
+	if len(tools) == 0 {
+		return
+	}
+	each := max(1500, budget/len(tools))
+	for _, i := range tools {
+		if c := ms[i].Content; len(c) > each {
+			ms[i].Content = trimTo(c, each) + "\n\n[Cut to fit the model's memory after a summary: read a smaller part again if you need it (start_line and max_lines), or use find_definition.]"
+		}
+	}
 }
 
 const summaryAsk = "Before carrying on: summarise the work so far for the assistant that continues it, " +
@@ -876,10 +905,16 @@ const summaryAsk = "Before carrying on: summarise the work so far for the assist
 // about 11 tokens a second, re-reading a 20,000-token log as a separate conversation took
 // half an hour. If that fails (the conversation no longer fits, say), the log is summarised
 // on its own as before.
-func (st *sessionStore) summarise(ctx context.Context, s *Session, model string, old []SMsg, ctxTok int) (string, error) {
+func (st *sessionStore) summarise(ctx context.Context, s *Session, model string, old []SMsg, ctxTok, used int) (string, error) {
 	s.mu.Lock()
 	thinking := s.Policy.Thinking && s.Kind != "helper" // as complete sends it
 	s.mu.Unlock()
+	// The turn has to fit with room for the thinking and the summary itself: when the newest
+	// results already filled the memory it can only be refused (seen every time on a review),
+	// so go straight to summarising the log on its own.
+	if used+4096 > ctxTok {
+		return st.summariseLog(ctx, model, old, ctxTok)
+	}
 	msgs := st.apiMessages(s)
 	msgs = append(msgs, map[string]any{"role": "user", "content": summaryAsk})
 	body := map[string]any{"model": model, "messages": msgs, "tools": st.tools(ctx, s),
@@ -889,7 +924,12 @@ func (st *sessionStore) summarise(ctx context.Context, s *Session, model string,
 	} else if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	body = map[string]any{"model": model, "messages": []map[string]string{
+	return st.summariseLog(ctx, model, old, ctxTok)
+}
+
+// summariseLog summarises the older part of a task as a conversation of its own.
+func (st *sessionStore) summariseLog(ctx context.Context, model string, old []SMsg, ctxTok int) (string, error) {
+	body := map[string]any{"model": model, "messages": []map[string]string{
 		{"role": "system", "content": "Summarise this work log for the assistant that continues it: the task, what was done, what was found, files changed, decisions, and what is left. Be complete and specific; it replaces the log."},
 		{"role": "user", "content": compactLog(old, ctxTok*2)},
 	}, "thinking": "off"}
