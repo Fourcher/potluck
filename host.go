@@ -159,6 +159,17 @@ type Host struct {
 	pausedInfo *ModelInfo
 	pausedCtx  int
 	pauseWhy   string
+	// retry: a model the watcher restarted whose start failed for a passing reason (seen: the
+	// main computer's name lookups failing for a minute, which left a 12-hour task run with no
+	// model). It is tried again, waiting longer each time, until it runs or someone starts or
+	// stops a model. The guard's out-of-memory stops are never retried.
+	retry     *ModelRef
+	retryCtx  int
+	retryAt   time.Time
+	retryWait time.Duration
+	// infoCache: each model's blueprint as first read, by address and checksum, so a restart
+	// does not need the internet.
+	infoCache map[string]ModelInfo
 	stale      bool // limits changed on a computer that is part of the running model
 
 	lastUse    time.Time // the last request to the model
@@ -779,6 +790,12 @@ func (h *Host) watchLoop() {
 		h.mu.Lock()
 		phase, model, ctxSize, info := h.cluster.Phase, h.cluster.Model, h.lastCtx, h.lastInfo
 		paused, pInfo, pCtx := h.paused, h.pausedInfo, h.pausedCtx
+		if phase == "running" {
+			h.retry, h.retryWait = nil, 0
+		}
+		retry, retryCtx := h.retry, h.retryCtx
+		retryNow := retry != nil && phase == "error" && h.guardWhy == "" && !now.Before(h.retryAt) &&
+			!strings.Contains(strings.ToLower(h.cluster.Error), "memory")
 		var gone []string
 		if phase == "running" {
 			for _, n := range h.nodes {
@@ -794,7 +811,7 @@ func (h *Host) watchLoop() {
 			why := strings.Join(gone, " and ") + " stopped lending"
 			h.Stop()
 			if info != nil && h.planFor(info, h.soloChoice(), model.Node).Fits {
-				_ = h.Start(*model, ctxSize, h.soloChoice())
+				h.autoStart(*model, ctxSize)
 			} else {
 				h.mu.Lock()
 				h.paused, h.pauseWhy = model, why+". The model no longer fits on the computers that are left; it will start again by itself when they are back."
@@ -803,10 +820,22 @@ func (h *Host) watchLoop() {
 			}
 		case paused != nil && phase == "idle" && pInfo != nil:
 			if h.planFor(pInfo, h.soloChoice(), paused.Node).Fits {
-				_ = h.Start(*paused, pCtx, h.soloChoice())
+				h.autoStart(*paused, pCtx)
 			}
+		case retryNow:
+			h.autoStart(*retry, retryCtx)
 		}
 	}
+}
+
+// autoStart is a start the watcher makes on its own: if it fails for a passing reason it is
+// tried again by itself, after 30 seconds, then twice as long each time, up to 10 minutes.
+func (h *Host) autoStart(m ModelRef, ctxSize int) {
+	_ = h.Start(m, ctxSize, h.soloChoice()) // clears any earlier retry
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.retryWait = min(max(h.retryWait*2, 30*time.Second), 10*time.Minute)
+	h.retry, h.retryCtx, h.retryAt = &m, ctxSize, time.Now().Add(h.retryWait)
 }
 
 func (h *Host) soloChoice() string {
@@ -1053,7 +1082,24 @@ func (h *Host) planNodes() []PlanNode {
 // already has the file.
 func (h *Host) modelInfo(ctx context.Context, m *ModelRef) (*ModelInfo, error) {
 	if m.Source != "local" {
-		return fetchModelHeaders(ctx, m)
+		key := m.URL + "|" + m.SHA256 + "|" + strconv.Itoa(len(m.Parts))
+		h.mu.Lock()
+		c, ok := h.infoCache[key]
+		h.mu.Unlock()
+		if ok {
+			return &c, nil // a copy: start adds this run's sizes to what it is given
+		}
+		info, err := fetchModelHeaders(ctx, m)
+		if err != nil {
+			return nil, err
+		}
+		h.mu.Lock()
+		if h.infoCache == nil {
+			h.infoCache = map[string]ModelInfo{}
+		}
+		h.infoCache[key] = *info
+		h.mu.Unlock()
+		return info, nil
 	}
 	var info ModelInfo
 	if err := h.call(m.Node, "read_header", map[string]string{"file": m.File}, &info, 2*time.Minute); err != nil {
@@ -1216,6 +1262,7 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 	// Claim the start before letting go of the lock, so a second start (a click, the
 	// watcher, a phone) is turned away instead of running alongside this one.
 	running := h.cluster.Phase == "running"
+	h.retry = nil // what runs now was chosen; the watcher sets it again for its own restarts
 	if h.cancel != nil {
 		h.cancel()
 	}
@@ -1759,6 +1806,7 @@ func (h *Host) Stop() {
 		h.cancel = nil
 	}
 	h.paused, h.pausedInfo, h.pauseWhy = nil, nil, "" // a stop also ends a pause
+	h.retry = nil
 	if h.cluster.Phase == "idle" {
 		h.mu.Unlock()
 		return
