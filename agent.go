@@ -381,6 +381,10 @@ type (
 		// VisionCPU keeps the image add-on off the card, which is too small for it and the
 		// conversation both.
 		VisionCPU bool `json:"visionCPU,omitempty"`
+		// OutputCPU keeps the output head (output.weight, 380 MB for Inkling 2) in memory: the
+		// fitter's last resort when a small card is just short (seen: Monolith's 4 GB card
+		// 183 MB short once the desktop's apps held more of it).
+		OutputCPU bool `json:"outputCPU,omitempty"`
 		// Sampling: the maker's settings the model file leaves out, as engine flags (sampling.go).
 		Sampling []string `json:"sampling,omitempty"`
 	}
@@ -796,6 +800,11 @@ func (a *Agent) headArgs(in StartHeadReq, model, rt, gpuDev string, rpcList []st
 		args = append(args, "-ts", in.Split)
 	}
 	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8)...)
+	if in.OutputCPU && in.NGL > 0 {
+		// Each -ot adds a rule and names are matched with regex_search (llama.cpp b12728
+		// common/arg.cpp:241, src/llama-model-loader.cpp:1333), hence the anchors.
+		args = append(args, "-ot", `^output\.weight$=CPU`)
+	}
 	args = append(args, safeSampling(in.Sampling)...)
 	// The helpers must be named before the device list: the engine only knows the names
 	// RPC0, RPC1, ... once it has read --rpc.

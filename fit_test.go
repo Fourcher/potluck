@@ -185,3 +185,30 @@ func TestCardShortCountsHostMemory(t *testing.T) {
 		t.Fatalf("no host budget given, short %d", s)
 	}
 }
+
+// A card just short at every size and batch gets the output head moved to the processor,
+// before the conversation memory is halved (seen: Monolith 183 MB short while its desktop apps held more of the card).
+func TestFitStartMovesOutputHeadLast(t *testing.T) {
+	var tries []bool
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		tries = append(tries, r.OutputCPU)
+		self := int64(3100) // with the 384 margin, 125 MiB over 3359 free
+		if r.OutputCPU {
+			self -= 362
+		}
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3359, Self: self}}}, nil
+	}
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 16384, NGL: 999}, true, 0, nil, nil)
+	if !got.OutputCPU || got.Ctx != 16384 || !strings.Contains(got.Note, "output layer") {
+		t.Fatalf("got %+v", got)
+	}
+	// At 16k: every batch without moving it first (3 tries), then with it.
+	if len(tries) != 4 || tries[0] || !tries[3] {
+		t.Fatalf("the output head moved before the batch sizes were tried: %v", tries)
+	}
+	a := &Agent{}
+	args := a.headArgs(StartHeadReq{Ctx: 16384, NGL: 999, OutputCPU: true}, "m.gguf", "/rt/b1-win-cuda-12.4-x64", "CUDA0", nil, 8)
+	if !slices.Contains(args, `^output\.weight$=CPU`) {
+		t.Fatalf("no output override in %v", args)
+	}
+}

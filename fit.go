@@ -31,6 +31,7 @@ type fitOutcome struct {
 	Ctx       int
 	UBatch    int
 	VisionCPU bool
+	OutputCPU bool
 	ExpertCPU []int
 	Measured  bool   // false: the engine could not be asked; the plan's estimate stands
 	Short     int64  // MiB missing at the closest size tried, when nothing fits
@@ -68,52 +69,63 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 	keep := fitOutcome{Ctx: req.Ctx, UBatch: req.UBatch, ExpertCPU: req.ExpertCPU}
 	first := true
 	var least int64 // the smallest shortfall seen
+	// At each size, the output head goes to the processor only when nothing else fits there:
+	// it costs a little speed on every word, which is better than half the conversation memory.
+	outs := []bool{false}
+	if req.NGL > 0 {
+		outs = append(outs, true)
+	}
 	for _, c := range sizes {
-		for _, experts := range placements {
-			for _, ub := range []int{0, 256, 128} {
-				r := req
-				r.Ctx, r.UBatch, r.ExpertCPU = c, ub, experts
-				res, err := measure(node, r)
-				if err != nil {
-					if first {
-						keep.Note = "Could not measure it first (" + err.Error() + "); going by the estimate"
-						return keep
+		for _, outCPU := range outs {
+			for _, experts := range placements {
+				for _, ub := range []int{0, 256, 128} {
+					r := req
+					r.Ctx, r.UBatch, r.ExpertCPU, r.OutputCPU = c, ub, experts, outCPU
+					res, err := measure(node, r)
+					if err != nil {
+						if first {
+							keep.Note = "Could not measure it first (" + err.Error() + "); going by the estimate"
+							return keep
+						}
+						continue
 					}
-					continue
-				}
-				first = false
-				short := cardShortMiB(res, 0, budget)
-				if short > 0 {
-					if least == 0 || short < least {
-						least = short
+					first = false
+					short := cardShortMiB(res, 0, budget)
+					if short > 0 {
+						if least == 0 || short < least {
+							least = short
+						}
+						continue
 					}
-					continue
+					out := fitOutcome{Ctx: c, UBatch: ub, ExpertCPU: experts, OutputCPU: outCPU, Measured: true}
+					if visionMiB > 0 && cardShortMiB(res, visionMiB, budget) > 0 {
+						out.VisionCPU = true
+					}
+					var bits []string
+					if c != req.Ctx {
+						bits = append(bits, fmt.Sprintf("conversation memory %dk words instead of %dk", c/1024, req.Ctx/1024))
+					}
+					if len(experts) > len(req.ExpertCPU) {
+						bits = append(bits, "every expert in memory")
+					}
+					if ub != 0 {
+						bits = append(bits, fmt.Sprintf("reading prompts %d words at a time", ub))
+					}
+					if out.VisionCPU {
+						bits = append(bits, "the image add-on on the processor")
+					}
+					if outCPU {
+						bits = append(bits, "the output layer on the processor")
+					}
+					out.Note = "Fits on the graphics card"
+					if len(req.Workers) > 0 {
+						out.Note = "Fits on every computer"
+					}
+					if len(bits) > 0 {
+						out.Note += " with " + strings.Join(bits, ", ")
+					}
+					return out
 				}
-				out := fitOutcome{Ctx: c, UBatch: ub, ExpertCPU: experts, Measured: true}
-				if visionMiB > 0 && cardShortMiB(res, visionMiB, budget) > 0 {
-					out.VisionCPU = true
-				}
-				var bits []string
-				if c != req.Ctx {
-					bits = append(bits, fmt.Sprintf("conversation memory %dk words instead of %dk", c/1024, req.Ctx/1024))
-				}
-				if len(experts) > len(req.ExpertCPU) {
-					bits = append(bits, "every expert in memory")
-				}
-				if ub != 0 {
-					bits = append(bits, fmt.Sprintf("reading prompts %d words at a time", ub))
-				}
-				if out.VisionCPU {
-					bits = append(bits, "the image add-on on the processor")
-				}
-				out.Note = "Fits on the graphics card"
-				if len(req.Workers) > 0 {
-					out.Note = "Fits on every computer"
-				}
-				if len(bits) > 0 {
-					out.Note += " with " + strings.Join(bits, ", ")
-				}
-				return out
 			}
 		}
 	}
