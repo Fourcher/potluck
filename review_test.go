@@ -196,3 +196,22 @@ func TestFullTaskSummarisesAndMovesOn(t *testing.T) {
 		t.Fatalf("after the summary %d tokens are kept", kept/3)
 	}
 }
+
+func TestStepThinkBudgetLeavesRoom(t *testing.T) {
+	for _, c := range []struct {
+		ctx, used int
+		lvl       string
+		want      int
+	}{
+		{16384, 2000, "medium", 2048},  // plenty of room: the medium limit
+		{16384, 2000, "high", 4096},    // plenty of room: the high limit
+		{16384, 10741, "medium", 2048}, // the step that thought 5,205 tokens on Monolith
+		{16384, 12000, "high", 1424},   // half of what is left after the answer
+		{16384, 15800, "medium", 256},  // nearly full: the floor
+		{131072, 2000, "high", 4096},
+	} {
+		if got := stepThinkBudget(c.ctx, c.used, c.lvl); got != c.want {
+			t.Errorf("stepThinkBudget(%d, %d, %s) = %d, want %d", c.ctx, c.used, c.lvl, got, c.want)
+		}
+	}
+}

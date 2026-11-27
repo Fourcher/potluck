@@ -661,6 +661,13 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 		"stream_options": map[string]bool{"include_usage": true},
 		"thinking":       thinkingFor(s, thinking), // Potluck's one switch (thinking.go)
 	}
+	if lvl := thinkingFor(s, thinking); lvl != "off" && s.Kind != "helper" {
+		_, ctxTok := st.taskModel(s)
+		s.mu.Lock()
+		used := s.nextPrompt()
+		s.mu.Unlock()
+		body["reasoning_budget_tokens"] = stepThinkBudget(ctxTok, used, lvl)
+	}
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+strconv.Itoa(portChat)+"/v1/chat/completions", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
@@ -824,12 +831,10 @@ func (st *sessionStore) taskModel(s *Session) (string, int) {
 	return "potluck", c
 }
 
-// compactIfNeeded summarises the older part of a long session so it fits the context again.
-func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
-	model, ctxTok := st.taskModel(s)
-	s.mu.Lock()
-	// What the model will read next: what it read last time plus what was added since (a tool
-	// can return a whole file at once), at about 3 characters a token.
+// nextPrompt estimates what the model will read next: what it read last time plus what was
+// added since (a tool can return a whole file at once), at about 3 characters a token.
+// The caller holds s.mu.
+func (s *Session) nextPrompt() int {
 	used, n := s.lastPrompt, len(s.Messages)
 	for _, m := range s.Messages[min(s.lastPromptN, n):] {
 		used += (len(m.Content) + len(m.Reasoning)) / 3
@@ -837,6 +842,30 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 			used += len(c.Args) / 3
 		}
 	}
+	return used
+}
+
+// stepThinkBudget is how many tokens a task step may think. The engine's own backstop is
+// 8,192 (thinking.go), but a step must leave room for its answer and for the next step:
+// seen on Monolith (2026-11-27), a review step at 10,741 tokens thought 5,205 more (21
+// minutes at 4 a second), filling the 16,384-token memory, so every step forced a summary
+// and an 8-minute re-read, and four hours ended with no findings. So a step gets half of
+// what is left after 1,536 tokens for its answer, and at most 2,048 at medium (a review)
+// or 4,096 at high. The engine ends the thinking at the budget and lets the model answer
+// (llama.cpp b12728 common/reasoning-budget.cpp; per request: server-common.cpp:1674).
+func stepThinkBudget(ctxTok, used int, level string) int {
+	limit := 4096
+	if level == "medium" {
+		limit = 2048
+	}
+	return max(256, min(limit, (ctxTok-used-1536)/2))
+}
+
+// compactIfNeeded summarises the older part of a long session so it fits the context again.
+func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
+	model, ctxTok := st.taskModel(s)
+	s.mu.Lock()
+	used, n := s.nextPrompt(), len(s.Messages)
 	s.mu.Unlock()
 	// Summarise early enough that the summary can still be asked within the conversation
 	// (summarise needs about 4,000 tokens of room for it): at 16,384 tokens, from 10,240.
@@ -919,6 +948,9 @@ func (st *sessionStore) summarise(ctx context.Context, s *Session, model string,
 	msgs = append(msgs, map[string]any{"role": "user", "content": summaryAsk})
 	body := map[string]any{"model": model, "messages": msgs, "tools": st.tools(ctx, s),
 		"thinking": thinkingFor(s, thinking)}
+	if lvl := thinkingFor(s, thinking); lvl != "off" {
+		body["reasoning_budget_tokens"] = stepThinkBudget(ctxTok, used+200, lvl)
+	}
 	if text, err := st.askOnce(ctx, body); err == nil && strings.TrimSpace(text) != "" {
 		return text, nil
 	} else if ctx.Err() != nil {
