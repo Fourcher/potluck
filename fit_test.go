@@ -212,3 +212,32 @@ func TestFitStartMovesOutputHeadLast(t *testing.T) {
 		t.Fatalf("no output override in %v", args)
 	}
 }
+
+// Short only in the computer's own memory: no try that puts more there, and the outcome says
+// it was memory (seen: Monolith 130 MB short with its desktop apps open).
+func TestFitStartHostShortSkipsMovesToMemory(t *testing.T) {
+	var tries []StartHeadReq
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		tries = append(tries, r)
+		self := int64(21390)
+		if r.OutputCPU {
+			self += 362
+		}
+		self += int64(len(r.ExpertCPU)-22) * 1000
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3866, Self: 3000}}, Host: DevMem{Name: "Host", Self: self}}, nil
+	}
+	plan := make([]int, 22)
+	all := make([]int, 24)
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 16384, NGL: 49, ExpertCPU: plan}, false, 0, all, map[string]int64{hostBudget: 21260})
+	if !got.Measured || got.Short != 130 || !got.HostShort {
+		t.Fatalf("got %+v", got)
+	}
+	for _, r := range tries[1:] {
+		if r.OutputCPU || len(r.ExpertCPU) > 22 {
+			t.Fatalf("tried a move that only adds to memory: %+v", r)
+		}
+	}
+	if len(tries) != 3 {
+		t.Fatalf("%d tries, want the three batch sizes", len(tries))
+	}
+}

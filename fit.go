@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"strings"
 	"time"
 )
@@ -35,6 +36,7 @@ type fitOutcome struct {
 	ExpertCPU []int
 	Measured  bool   // false: the engine could not be asked; the plan's estimate stands
 	Short     int64  // MiB missing at the closest size tried, when nothing fits
+	HostShort bool   // that miss was in the computer's own memory, not on a card
 	Note      string // for the progress list
 }
 
@@ -75,10 +77,17 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 	if req.NGL > 0 {
 		outs = append(outs, true)
 	}
+	// Short only in the computer's own memory, the moves that put more there (the output head,
+	// every expert) cannot help: seen on Monolith (2026-11-27), 130 MB short in memory while its
+	// desktop apps were open, and those tries only made the miss larger.
+	hostOnly, leastHost := false, false
 	for _, c := range sizes {
 		for _, outCPU := range outs {
 			for _, experts := range placements {
 				for _, ub := range []int{0, 256, 128} {
+					if hostOnly && (outCPU || len(experts) > len(req.ExpertCPU)) {
+						continue
+					}
 					r := req
 					r.Ctx, r.UBatch, r.ExpertCPU, r.OutputCPU = c, ub, experts, outCPU
 					res, err := measure(node, r)
@@ -90,10 +99,14 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 						continue
 					}
 					first = false
-					short := cardShortMiB(res, 0, budget)
+					card, host := shortParts(res, 0, budget)
+					short := max(card, host)
+					log.Printf("fit on %s: ctx %d, batch %d, output on processor %v, %d expert layers in memory: card short %d MiB, memory %d MiB of %d lent (short %d MiB)",
+						node, c, ub, outCPU, len(experts), card, res.Host.Self, budget[hostBudget], host)
 					if short > 0 {
+						hostOnly = card == 0
 						if least == 0 || short < least {
-							least = short
+							least, leastHost = short, card == 0
 						}
 						continue
 					}
@@ -130,7 +143,7 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 		}
 	}
 	keep.Measured = !first
-	keep.Short = least
+	keep.Short, keep.HostShort = least, leastHost
 	keep.Note = fmt.Sprintf("The engine reports it will not fit at any size tried (%s short)", humanBytes(least<<20))
 	return keep
 }
@@ -140,6 +153,13 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 // checked against what they have free; a helper's devices against what it lends (budget),
 // and each of its devices against what it has free when that is a real figure (a card).
 func cardShortMiB(res MeasureRes, extra int64, budget map[string]int64) int64 {
+	card, host := shortParts(res, extra, budget)
+	return max(card, host)
+}
+
+// shortParts is cardShortMiB split in two: what the cards and helpers miss, and what this
+// computer's own memory misses.
+func shortParts(res MeasureRes, extra int64, budget map[string]int64) (card, host int64) {
 	var short int64
 	first := true
 	perNode := map[string]int64{}
@@ -171,7 +191,7 @@ func cardShortMiB(res MeasureRes, extra int64, budget map[string]int64) int64 {
 	// already leaves a reserve for the system and other apps (offer), so no card margin is
 	// added here: with one, Inkling 2 Q6_K on Monolith, which runs well, was refused 46 MB short.
 	if b := budget[hostBudget]; b > 0 && res.Host.Self > b {
-		short = max(short, res.Host.Self-b)
+		host = res.Host.Self - b
 	}
-	return short
+	return short, host
 }

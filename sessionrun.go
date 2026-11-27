@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -792,6 +793,14 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 		}
 		msg.Calls = append(msg.Calls, *c)
 	}
+	args := 0
+	for _, c := range msg.Calls {
+		args += len(c.Args)
+	}
+	// What a step wrote, by part: a step that fills the memory shows here whether it thought,
+	// answered or wrote a long tool call (the session itself may be deleted afterwards).
+	log.Printf("task %s step: thinking %d chars, answer %d chars, %d tool calls with %d chars of arguments, budget %v",
+		s.ID, len(msg.Reasoning), len(msg.Content), len(msg.Calls), args, body["reasoning_budget_tokens"])
 	return msg, ctx.Err()
 }
 
