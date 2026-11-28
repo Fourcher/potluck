@@ -15,6 +15,8 @@ func TestDelegateExploresWithTools(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte(code), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	surveyOn = false
+	defer func() { surveyOn = true }()
 	f, st := withFakeModel(t,
 		`call:delegate:{"member":"lab","task":"Where is get defined and what does it do?"}`,
 		`call:find_definition:{"name":"get"}`,

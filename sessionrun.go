@@ -100,6 +100,11 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			go st.notifyEnd(s)
 		}
 	}()
+	// A new project task: the crew starts exploring it at once, each from its own side, while
+	// the main model works; their reports join the conversation as they arrive.
+	surveyCtx, endSurvey := context.WithCancel(ctx)
+	defer endSurvey()
+	found := st.startSurvey(surveyCtx, s)
 	cuts := 0    // answers in a row cut off at the length limit
 	retries := 0 // model failures in a row (waitForModel)
 	shrinks := 0 // retries of one step with its newest results cut to fit
@@ -112,6 +117,7 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			return
 		}
 		st.takeInbox(s)
+		takeFound(st, s, found)
 		if err := st.takeModel(ctx, s); err != nil {
 			return
 		}
@@ -333,7 +339,7 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 			p = append(p, "Your crew (other models on the user's other computers) can explore the project for you with the delegate tool: each searches and reads the code itself and reports back briefly with file and line evidence, so the reading does not fill your own memory. "+
 				"Send them the finding-out (how something works, where it is, what calls it, what a change would touch), several at once on different questions, and keep the deciding and editing yourself. "+
 				"Your own memory fills after a few reads, and each time it fills the work so far is cut down to a short summary: whenever a question needs more than a read or two, delegate it rather than reading yourself. "+
-				"In your first step, before reading files yourself, call delegate once for each crew member with a different question this task needs answered; while they work, read only what you must:\n"+strings.Join(crew, "\n"))
+				surveyNote(pol)+"\n"+strings.Join(crew, "\n"))
 		} else {
 			p = append(p, "Your crew (other models on the user's other computers) can work on sub-tasks in parallel with the delegate tool. Split big work (reviewing many files, drafting several parts, checking several options) into self-contained pieces and hand them out at once, then check and combine what comes back:\n"+strings.Join(crew, "\n"))
 		}
