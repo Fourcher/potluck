@@ -78,3 +78,11 @@ func TestPlanSurvivesSummary(t *testing.T) {
 		t.Fatal("an empty plan was taken")
 	}
 }
+
+func TestReadLimitFollowsMemory(t *testing.T) {
+	for ctx, want := range map[int]int{4096: 60, 16384: 163, 32768: 327, 131072: 400} {
+		if got := readLimit(ctx); got != want {
+			t.Errorf("readLimit(%d) = %d, want %d", ctx, got, want)
+		}
+	}
+}

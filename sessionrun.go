@@ -519,17 +519,24 @@ func mcpTools(ctx context.Context, data, root string, servers []string) []MCPToo
 	return out
 }
 
+// readLimit is the most lines one read returns, from the model's memory: about 160 at
+// 16,384 tokens (some 2,000 tokens of Go). Reads of 260 and 400 lines filled a 16,384-token
+// task twice in its first five steps on Monolith (2026-11-28), and each summary and re-read
+// took about 20 minutes. A longer part is read on in further reads.
+func readLimit(ctxTok int) int {
+	return min(max(ctxTok/100, 60), 400)
+}
+
 // readStart: a task asking for a whole long file gets its start and an outline of the rest,
 // so it reads on where it needs to. A local model reads about 15 tokens a second: a whole
 // 2,000-line file is ten minutes or more, and it fills the conversation's memory.
-func readStart(root, path string) (string, bool) {
-	const show = 200
+func readStart(root, path string, show int) (string, bool) {
 	p, err := inRoot(root, path)
 	if err != nil {
 		return "", false
 	}
 	b, err := os.ReadFile(p)
-	if err != nil || !isText(b) || strings.Count(string(b), "\n") <= show+100 {
+	if err != nil || !isText(b) || strings.Count(string(b), "\n") <= show {
 		return "", false
 	}
 	lines := strings.Count(string(b), "\n") + 1
@@ -1135,12 +1142,20 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 				}
 			}
 			b, _ := args["all"].(bool)
-			if op == "read" && num("start_line") <= 0 && num("max_lines") <= 0 {
-				if out, ok := readStart(root, str("path")); ok {
-					return out, nil
+			maxLines := num("max_lines")
+			if op == "read" {
+				_, ctxTok := st.taskModel(s)
+				limit := readLimit(ctxTok)
+				if num("start_line") <= 0 && maxLines <= 0 {
+					if out, ok := readStart(root, str("path"), limit); ok {
+						return out, nil
+					}
+				}
+				if maxLines <= 0 || maxLines > limit {
+					maxLines = limit
 				}
 			}
-			return projectFS(FSReq{Op: op, Root: root, Path: str("path"), Glob: str("pattern"), Query: str("query"), Start: num("start_line"), Max: num("max_lines"), Content: str("content"), Old: str("old"), New: str("new"), All: b})
+			return projectFS(FSReq{Op: op, Root: root, Path: str("path"), Glob: str("pattern"), Query: str("query"), Start: num("start_line"), Max: maxLines, Content: str("content"), Old: str("old"), New: str("new"), All: b})
 		case "code_map", "outline_file", "find_definition", "find_references":
 			if root == "" {
 				return "", errors.New("this task has no project folder")

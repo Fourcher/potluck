@@ -151,7 +151,7 @@ func TestTaskSurvivesTooLongResults(t *testing.T) {
 			tool = m.Content
 		}
 	}
-	if !strings.Contains(tool, "lines: its outline, then the first 200") || !strings.Contains(tool, "func a") {
+	if !strings.Contains(tool, "lines: its outline, then the first 81") || !strings.Contains(tool, "func a") {
 		t.Fatalf("long file read whole: %.300s", tool)
 	}
 	f.mu.Lock()
