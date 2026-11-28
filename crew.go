@@ -81,6 +81,11 @@ func (h *Host) CrewList() []CrewMember {
 	for _, c := range h.crew {
 		out = append(out, *c)
 	}
+	for name, r := range h.crew {
+		if !slices.ContainsFunc(out, func(c CrewMember) bool { return c.Name == name }) {
+			out = append(out, *r)
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
@@ -451,4 +456,33 @@ func (h *Host) waitFreed(ctx context.Context, node, name string) bool {
 		}
 	}
 	return true
+}
+
+// crewRoster is the crew as the person set it up (the saved members), whether or not each is
+// running this minute. A task's instructions and tools list it: built from who happened to
+// be running, they changed when a member finished loading part-way through a task, and the
+// engine then had to read the whole conversation again (its saved reading starts with them).
+func (h *Host) crewRoster() []CrewMember {
+	if h.cfg == nil {
+		return h.CrewList()
+	}
+	saved := h.cfg.Get().Crew
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []CrewMember
+	for _, s := range saved {
+		c := CrewMember{Name: s.Name, Node: s.Node, Model: s.Model, Ctx: s.Ctx}
+		if n := h.nodes[s.Node]; n != nil {
+			c.NodeName = n.Info.Name
+		}
+		if r := h.crew[s.Name]; r != nil {
+			c.NodeName, c.Phase = r.NodeName, r.Phase
+		}
+		if c.NodeName == "" {
+			c.NodeName = "another computer"
+		}
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }

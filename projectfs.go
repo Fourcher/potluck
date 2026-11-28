@@ -223,8 +223,13 @@ func projectFS(in FSReq) (string, error) {
 		return sb.String(), nil
 
 	case "search":
+		if in.Query == "" && in.Glob != "" && !strings.ContainsAny(in.Glob, "*?") {
+			// The text was put where the file pattern goes (seen with Inkling 2: "pattern":
+			// "fitStart"): search for it rather than fail the step.
+			in.Query, in.Glob = in.Glob, ""
+		}
 		if in.Query == "" {
-			return "", errors.New("search for what?")
+			return "", errors.New("search for what? Give the text in query (pattern only narrows which files, e.g. *.go)")
 		}
 		match := func(s string) bool { return strings.Contains(strings.ToLower(s), strings.ToLower(in.Query)) }
 		if q := in.Query; len(q) > 2 && strings.HasPrefix(q, "/") && strings.HasSuffix(q, "/") {

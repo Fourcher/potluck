@@ -319,10 +319,8 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 		p = append(p, "The user has chosen to approve everything for this task: act without asking.")
 	}
 	var crew []string
-	for _, c := range h.CrewList() {
-		if c.Phase == "running" {
-			crew = append(crew, fmt.Sprintf("- %s: %s on %s", c.Name, strings.TrimSuffix(c.Model.File, ".gguf"), c.NodeName))
-		}
+	for _, c := range h.crewRoster() {
+		crew = append(crew, fmt.Sprintf("- %s: %s on %s", c.Name, strings.TrimSuffix(c.Model.File, ".gguf"), c.NodeName))
 	}
 	if len(crew) > 0 {
 		if proj != nil {
@@ -420,7 +418,7 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 			spec("screen_key", "Press keys, e.g. enter, tab, escape, cmd+s, ctrl+shift+t.", `{"type":"object","properties":{"keys":{"type":"string"}},"required":["keys"]}`),
 			spec("screen_scroll", "Scroll at a point: positive amount scrolls down, negative up.", `{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"amount":{"type":"integer"}},"required":["x","y"]}`))
 	}
-	if crew := st.host.CrewList(); len(crew) > 0 {
+	if crew := st.host.crewRoster(); len(crew) > 0 {
 		t = append(t, spec("delegate", delegateHelp(proj != nil),
 			`{"type":"object","properties":{"member":{"type":"string","description":"The crew member's name"},"task":{"type":"string","description":"The complete sub-task, with all the material it needs"}},"required":["member","task"]}`))
 	}
