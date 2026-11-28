@@ -1620,7 +1620,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 	}
 	h.mu.Unlock()
 	req := StartHeadReq{File: model.File, Vision: model.Vision, HFKey: currentHFKey(), Workers: plan.WorkerOrder, NGL: ngl, Split: plan.TensorSplit, Ctx: ctxSize, RPCDevices: rpcDevs, Stream: plan.Stream, DenseBytes: info.denseBytes(), KVKeyQ8: plan.KVKeyQ8,
-		ExpertCPU: plan.ExpertCPU, Sampling: samplingArgs(info),
+		ExpertCPU: plan.ExpertCPU, Sampling: samplingArgs(info), MTP: info.MTP && !plan.Stream,
 		// Every hardware thread except where it measured slower: the disk in play, or pooled with
 		// whole layers on the head's processor (see threadsFor).
 		AllThreads: plan.Overflow == 0 && !(!plan.Solo && len(plan.Shares) > 0 && plan.Shares[0].CPULayers > 0)}
@@ -1651,7 +1651,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 			}
 		}
 		f := fitStart(h.measureOn, plan.Head, req, auto, visionMiB, allExperts, budget)
-		req.Ctx, req.UBatch, req.VisionCPU, req.ExpertCPU, req.OutputCPU = f.Ctx, f.UBatch, f.VisionCPU, f.ExpertCPU, f.OutputCPU
+		req.Ctx, req.UBatch, req.VisionCPU, req.ExpertCPU, req.OutputCPU, req.OpOffload = f.Ctx, f.UBatch, f.VisionCPU, f.ExpertCPU, f.OutputCPU, f.OpOffload
 		if f.Ctx != ctxSize {
 			ctxSize = f.Ctx
 			h.mu.Lock()

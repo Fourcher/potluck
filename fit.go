@@ -34,6 +34,7 @@ type fitOutcome struct {
 	VisionCPU bool
 	OutputCPU bool
 	ExpertCPU []int
+	OpOffload bool   // the card reads long prompts with the experts kept in memory
 	Measured  bool   // false: the engine could not be asked; the plan's estimate stands
 	Short     int64  // MiB missing at the closest size tried, when nothing fits
 	HostShort bool   // that miss was in the computer's own memory, not on a card
@@ -111,6 +112,26 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 						continue
 					}
 					out := fitOutcome{Ctx: c, UBatch: ub, ExpertCPU: experts, OutputCPU: outCPU, Measured: true}
+					if len(experts) > 0 && len(req.Workers) == 0 {
+						// Can the card also read prompts with the experts kept in memory? With
+						// small experts that reads several times faster (see placementArgs); with
+						// large ones the room it reserves does not fit. A bigger batch first: the
+						// copy to the card is paid once per batch.
+						for _, oub := range []int{1024, ub} {
+							o := r
+							o.UBatch, o.OpOffload = oub, true
+							ores, err := measure(node, o)
+							if err != nil {
+								break
+							}
+							oc, oh := shortParts(ores, visionMiB, budget)
+							log.Printf("fit on %s: with op offload at batch %d: card short %d MiB, memory short %d MiB", node, oub, oc, oh)
+							if oc == 0 && oh == 0 {
+								out.UBatch, out.OpOffload, res = oub, true, ores
+								break
+							}
+						}
+					}
 					if visionMiB > 0 && cardShortMiB(res, visionMiB, budget) > 0 {
 						out.VisionCPU = true
 					}
@@ -121,8 +142,11 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 					if len(experts) > len(req.ExpertCPU) {
 						bits = append(bits, "every expert in memory")
 					}
-					if ub != 0 {
-						bits = append(bits, fmt.Sprintf("reading prompts %d words at a time", ub))
+					if out.UBatch != 0 && !out.OpOffload {
+						bits = append(bits, fmt.Sprintf("reading prompts %d words at a time", out.UBatch))
+					}
+					if out.OpOffload {
+						bits = append(bits, "the card helping read prompts")
 					}
 					if out.VisionCPU {
 						bits = append(bits, "the image add-on on the processor")

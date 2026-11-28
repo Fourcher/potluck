@@ -241,3 +241,31 @@ func TestFitStartHostShortSkipsMovesToMemory(t *testing.T) {
 		t.Fatalf("%d tries, want the three batch sizes", len(tries))
 	}
 }
+
+func TestFitStartOpOffloadOnlyWhenItFits(t *testing.T) {
+	// A card with 4095 MiB, 3400 free; the start needs 2000 MiB, op offload adds `extra`.
+	for _, tc := range []struct {
+		extra int64
+		want  bool
+	}{{500, true}, {14000, false}} {
+		measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+			self := int64(2000)
+			if r.OpOffload {
+				self += tc.extra
+			}
+			return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: self}}, Host: DevMem{Name: "Host"}}, nil
+		}
+		got := fitStart(measure, "m", StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0, 1}}, false, 0, nil, nil)
+		if got.OpOffload != tc.want || (tc.want && got.UBatch != 1024) || (!tc.want && got.UBatch != 0) {
+			t.Fatalf("extra %d: got %+v", tc.extra, got)
+		}
+	}
+}
+
+func TestHeadArgsMTP(t *testing.T) {
+	a := &Agent{}
+	args := strings.Join(a.headArgs(StartHeadReq{Ctx: 8192, MTP: true}, "m.gguf", "/rt/b1-win-cuda-12.4-x64", "", nil, 8), " ")
+	if !strings.Contains(args, "--spec-type draft-mtp") {
+		t.Fatalf("no MTP in %s", args)
+	}
+}

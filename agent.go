@@ -306,7 +306,7 @@ func threadsFor(info NodeInfo, all bool) int {
 // placementArgs are the engine flags that say where a model's weights and cache go, shared
 // by every engine Potluck starts (the main model, the helper's model, crew members), so a
 // rule learned for one applies to all.
-func placementArgs(ngl int, expertCPU []int, kvKeyQ8 bool) []string {
+func placementArgs(ngl int, expertCPU []int, kvKeyQ8, opOffload bool) []string {
 	args := []string{"-ngl", strconv.Itoa(ngl)}
 	if kvKeyQ8 {
 		args = append(args, "-ctk", "q8_0")
@@ -327,7 +327,11 @@ func placementArgs(ngl int, expertCPU []int, kvKeyQ8 bool) []string {
 		// quietly spills it into system memory, which filled a 30 GB computer and had it
 		// reading 6,500 pages a second from disk, the card idle. Short benchmarks hide this
 		// (22.8 vs 15.1 tokens/s reading at an 8k depth, where it still fits).
-		args = append(args, "--no-op-offload")
+		// Qwen3.6-35B-A3B (small experts) on the same card: 165 vs 44 tokens/s reading, the card
+		// 2.2 of 4 GB used (2026-11-28). So it is allowed when the dry run says it fits (fitStart).
+		if !opOffload {
+			args = append(args, "--no-op-offload")
+		}
 	}
 	return args
 }
@@ -367,6 +371,11 @@ type (
 		// ExpertCPU lists layers whose expert weights stay in memory while the rest of the
 		// layer sits on the graphics card.
 		ExpertCPU []int `json:"expertCPU,omitempty"`
+		// OpOffload lets the engine copy experts kept in memory to the card to read long
+		// prompts (see placementArgs). Set only when the engine's dry run says it fits.
+		OpOffload bool `json:"opOffload,omitempty"`
+		// MTP: guess words ahead with the model's own predictor (--spec-type draft-mtp).
+		MTP bool `json:"mtp,omitempty"`
 		// Stream: run the model with InferSSD, streaming experts from this computer's disk,
 		// instead of llama.cpp.
 		Stream bool `json:"stream,omitempty"`
@@ -800,13 +809,20 @@ func (a *Agent) headArgs(in StartHeadReq, model, rt, gpuDev string, rpcList []st
 	if in.Split != "" && in.NGL > 0 {
 		args = append(args, "-ts", in.Split)
 	}
-	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8)...)
+	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8, in.OpOffload)...)
 	if in.OutputCPU && in.NGL > 0 {
 		// Each -ot adds a rule and names are matched with regex_search (llama.cpp b12728
 		// common/arg.cpp:241, src/llama-model-loader.cpp:1333), hence the anchors.
 		args = append(args, "-ot", `^output\.weight$=CPU`)
 	}
 	args = append(args, safeSampling(in.Sampling)...)
+	if in.MTP {
+		// The model's own predictor guesses words ahead; a guess costs one more pass of a small
+		// layer, unlike guessing from earlier text (see startHead). Qwen3.6 on Monolith
+		// (2026-11-28): 22.2 instead of 12.5 words a second where the text follows what came
+		// before, 11.7 instead of 12.3 on new text, 42 to 99 in 100 guesses kept.
+		args = append(args, "--spec-type", "draft-mtp")
+	}
 	// The helpers must be named before the device list: the engine only knows the names
 	// RPC0, RPC1, ... once it has read --rpc.
 	if len(rpcList) > 0 {

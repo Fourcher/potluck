@@ -29,7 +29,7 @@ func TestThreadsFor(t *testing.T) {
 }
 
 func TestPlacementArgs(t *testing.T) {
-	a := placementArgs(999, []int{0, 1, 22}, true)
+	a := placementArgs(999, []int{0, 1, 22}, true, false)
 	s := strings.Join(a, " ")
 	if !strings.Contains(s, `-ot blk\.(0|1|22)\.ffn_[a-z_]*exps=CPU`) || !slices.Contains(a, "q8_0") {
 		t.Fatalf("placement flags: %s", s)
@@ -37,7 +37,10 @@ func TestPlacementArgs(t *testing.T) {
 	if !slices.Contains(a, "--no-op-offload") {
 		t.Fatalf("experts kept in memory must be worked on there (op offload fills memory at 32k): %s", s)
 	}
-	if s := strings.Join(placementArgs(0, nil, false), " "); s != "-ngl 0" {
+	if b := placementArgs(999, []int{0}, false, true); slices.Contains(b, "--no-op-offload") {
+		t.Fatalf("op offload asked for and fitted: %v", b)
+	}
+	if s := strings.Join(placementArgs(0, nil, false, false), " "); s != "-ngl 0" {
 		t.Fatalf("processor only: %q", s)
 	}
 }
