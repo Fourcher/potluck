@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -36,5 +37,17 @@ func TestShrinkLatestStopsAtTheFloor(t *testing.T) {
 		if st.shrinkLatest(s, 16384, true) && len(s.Messages[1].Content) <= 1500+len(cutNote)+10 {
 			t.Fatalf("cut again at the floor (%d characters)", len(s.Messages[1].Content))
 		}
+	}
+}
+
+func TestAnswerNudgeSteps(t *testing.T) {
+	var got []int
+	for i := 1; i <= 60; i++ {
+		if answerNudge(i) {
+			got = append(got, i)
+		}
+	}
+	if fmt.Sprint(got) != "[20 35 50]" {
+		t.Fatalf("nudges at %v, want [20 35 50]", got)
 	}
 }

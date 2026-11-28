@@ -166,7 +166,7 @@ type Session struct {
 	// back to disk.
 	saveMu  sync.Mutex
 	deleted bool
-	web     int8 // whether the task is about the web: 0 not yet decided, 1 yes, 2 no (mentionsWeb)
+	web     int8   // whether the task is about the web: 0 not yet decided, 1 yes, 2 no (mentionsWeb)
 	crew    string // an explore helper: the crew member it runs on, and that member's memory
 	crewCtx int
 }

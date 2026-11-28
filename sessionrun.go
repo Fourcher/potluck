@@ -197,7 +197,11 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 		}
 		s.mu.Lock()
 		s.Steps++
+		n, helper := s.Steps, s.Kind == "helper"
 		s.mu.Unlock()
+		if !helper && answerNudge(n) {
+			st.addMsg(s, SMsg{Role: "user", Content: fmt.Sprintf(nudgeText, n)})
+		}
 		st.save(s)
 	}
 }
@@ -970,7 +974,7 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 	}
 	s.mu.Lock()
 	rest := s.Messages[cut:] // with anything added while the summary was written
-	s.Messages = append([]SMsg{{Role: "user", Content: "Summary of the work so far (it replaces the earlier log):\n\n" + text + planText(s.Plan), At: time.Now()}}, rest...)
+	s.Messages = append([]SMsg{{Role: "user", Content: summaryHead + text + planText(s.Plan), At: time.Now()}}, rest...)
 	s.lastPrompt, s.lastPromptN = 0, 0
 	fitKept(s.Messages[1:], ctxTok)
 	s.mu.Unlock()
@@ -1003,9 +1007,23 @@ func fitKept(ms []SMsg, ctxTok int) {
 	}
 }
 
+// summaryHead opens the summary that replaces the log. Seen 2026-11-28: after a summary the
+// model re-read the files it covered "to verify the summary's claims", the same reads again at
+// 13 tokens a second, and a 3-hour research task never reached its answer.
+const summaryHead = "Summary of the work so far (it replaces the earlier log). It is accurate: do not read " +
+	"again the files or run again the searches it covers. If it already answers the task, write the final answer now.\n\n"
+
+// answerNudge says when a long task is reminded to finish: at step 20 and every 15 after.
+// Without it a task that had what it needed kept reading until it was stopped, with no answer.
+func answerNudge(step int) bool { return step >= 20 && (step-20)%15 == 0 }
+
+const nudgeText = "(That was step %d. If the task is done, or what you have found answers it, finish now " +
+	"with your answer. Otherwise do only what is still missing, the most important part first.)"
+
 const summaryAsk = "Before carrying on: summarise the work so far for the assistant that continues it, " +
-	"because the earlier part of this conversation is about to be replaced by your summary. In at most 400 words: " +
-	"the task, what you found (facts with file names, function names and line numbers), files changed, " +
+	"because the earlier part of this conversation is about to be replaced by your summary. In at most 400 words, " +
+	"starting with the answer so far (what you would tell the person if you had to stop now): " +
+	"the task, what you found (facts with file names, function names and line numbers, not the code line by line), files changed, " +
 	"decisions, and what is left. No preamble and no repetition. Do not call any tool; answer with the summary only."
 
 // summaryThink and summaryWords bound a summary. Writing is the slow part (4.5 tokens a
