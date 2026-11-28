@@ -317,7 +317,9 @@ func matchSym(s codeSym, name string) bool {
 }
 
 // codeDefinition shows where something is defined, with its code.
-func codeDefinition(root, name string) (string, error) {
+// codeDefinition shows where name is defined and its code, at most max lines in all (the
+// model's read limit: four long matches at 150 lines each overfilled a small model's memory).
+func codeDefinition(root, name string, max int) (string, error) {
 	name = strings.TrimSpace(strings.TrimSuffix(name, "()"))
 	if name == "" {
 		return "", fmt.Errorf("which name? (a function, method, type or variable)")
@@ -339,11 +341,14 @@ func codeDefinition(root, name string) (string, error) {
 		}
 		hits = hits[:4]
 	}
+	left := max
 	for _, h := range hits {
-		n := h.End - h.Line + 1
-		if n > 150 {
-			n = 150
+		if left < 20 {
+			fmt.Fprintf(&sb, "\n%s %s in %s (lines %d-%d): not shown, to fit the model's memory; read it with read_file.\n", h.Kind, h.Name, h.File, h.Line, h.End)
+			continue
 		}
+		n := min(h.End-h.Line+1, 150, left)
+		left -= n
 		code, err := projectFS(FSReq{Op: "read", Root: root, Path: h.File, Start: h.Line, Max: n})
 		if err != nil {
 			continue

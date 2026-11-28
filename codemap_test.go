@@ -29,7 +29,7 @@ func TestCodeMap(t *testing.T) {
 			t.Fatalf("js outline lacks %q:\n%s", want, out)
 		}
 	}
-	out, _ = codeDefinition(root, "Load")
+	out, _ = codeDefinition(root, "Load", 400)
 	if !strings.Contains(out, "method Host.Load in a.go (lines 5-7)") || !strings.Contains(out, "return h.n") {
 		t.Fatalf("definition:\n%s", out)
 	}

@@ -102,6 +102,7 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 	}()
 	cuts := 0    // answers in a row cut off at the length limit
 	retries := 0 // model failures in a row (waitForModel)
+	shrinks := 0 // retries of one step with its newest results cut to fit
 	for steps := 0; ; steps++ {
 		if ctx.Err() != nil {
 			return
@@ -119,7 +120,8 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			return
 		}
 		msg, err := st.complete(ctx, s)
-		if err != nil && ctx.Err() == nil && contextFull(err) {
+		if err != nil && ctx.Err() == nil && contextFull(err) && shrinks < 3 {
+			shrinks++
 			if _, ctxTok := st.taskModel(s); st.shrinkLatest(s, ctxTok, true) {
 				steps--
 				continue // the same step again, with the latest results cut to fit
@@ -135,7 +137,7 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			}
 			return
 		}
-		retries = 0
+		retries, shrinks = 0, 0
 		st.addMsg(s, msg)
 		if msg.cut && len(msg.Calls) == 0 {
 			// Cut off at the length limit, not finished. Ask it to carry on (the next step
@@ -572,6 +574,10 @@ func readStart(root, path string, show int) (string, bool) {
 		return "", false
 	}
 	outline, _ := codeOutline(root, path)
+	// A long file's outline is long too: at most about as many lines as the read itself.
+	if lim := show * 90; len(outline) > lim {
+		outline = trimTo(outline, lim) + " (outline cut to fit; outline_file shows all of it)\n"
+	}
 	// The outline first: if the result has to be cut to fit, the map of the file survives.
 	return fmt.Sprintf("%s has %d lines: its outline, then the first %d. Read on with start_line and max_lines; find_definition shows one function.\n\n%s\n%s", path, lines, show, outline, head), true
 }
@@ -602,14 +608,17 @@ func (st *sessionStore) shrinkLatest(s *Session, ctxTok int, refused bool) bool 
 		if refused {
 			lim = min(each, max(1500, len(s.Messages[i].Content)/2))
 		}
-		if c := s.Messages[i].Content; len(c) > lim {
-			each := lim
-			s.Messages[i].Content = trimTo(c, each) + "\n\n[Cut to fit the model's memory: read a smaller part (start_line and max_lines), or use find_definition.]"
+		// A result already cut to the floor stays as it is: cutting it again would report a
+		// cut every time and the step would be retried for ever.
+		if c := s.Messages[i].Content; len(c) > lim && !(lim <= 1500 && strings.Contains(c, cutNote)) {
+			s.Messages[i].Content = trimTo(c, lim) + "\n\n" + cutNote
 			cut = true
 		}
 	}
 	return cut
 }
+
+const cutNote = "[Cut to fit the model's memory: read a smaller part (start_line and max_lines), or use find_definition.]"
 
 // lastTools holds each connector's last good tool list (mcpTools).
 var lastTools = struct {
@@ -1225,7 +1234,8 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 			case "outline_file":
 				return codeOutline(root, str("path"))
 			case "find_definition":
-				return codeDefinition(root, str("name"))
+				_, ctxTok := st.taskModel(s)
+				return codeDefinition(root, str("name"), readLimit(ctxTok))
 			}
 			return codeReferences(root, str("name"))
 		case "update_plan":
@@ -1259,9 +1269,14 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 			return st.requestPermissions(ctx, s, args)
 		case "delegate":
 			s.mu.Lock()
-			proj, pol := s.Project, s.Policy
+			proj, pol, read := s.Project, s.Policy, s.Grants.Read
 			s.mu.Unlock()
 			if proj != nil {
+				// A crew member reads the project freely, on another computer: not for a task
+				// that asks the person before each read.
+				if pol.Files == "ask" && !read {
+					return "", errors.New("a crew member would read the project's files freely, and this task asks the person before reading files: read what you need yourself, or ask for permission to read the project first")
+				}
 				return st.explore(ctx, proj, pol, str("member"), str("task"))
 			}
 			return st.delegate(ctx, str("member"), str("task"))
@@ -1829,17 +1844,23 @@ func (st *sessionStore) giveModel(s *Session) {
 func (st *sessionStore) mentionsWeb(s *Session) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.web != 0 {
+		return s.web == 1 // decided once: a changing tool list makes the engine re-read everything
+	}
 	for _, m := range s.Messages {
-		if m.Role != "user" || strings.HasPrefix(m.Content, "Summary of the work so far") {
+		// The request, or (for a task loaded after a summary) the summary, which states it.
+		if m.Role != "user" {
 			continue
 		}
 		t := strings.ToLower(m.Content)
+		s.web = 2
 		for _, w := range []string{"http", "www.", "web", "site", "browser", "online", "internet", "page", "url", "download", "look up", "search for"} {
 			if strings.Contains(t, w) {
-				return true
+				s.web = 1
+				break
 			}
 		}
-		return false
+		return s.web == 1
 	}
 	return false
 }

@@ -66,7 +66,15 @@ func TestWatcherRetriesItsOwnStarts(t *testing.T) {
 		}
 	}
 	h.Stop()
-	if h.retry != nil {
+	if h.retry != nil || h.retryWait != 0 {
 		t.Fatal("a stop left the retry")
+	}
+	for _, e := range []string{"it does not fit in Monolith's memory: …", "it does not fit: the AI engine needs 2 GB more"} {
+		if !lastingFailure(e) {
+			t.Fatalf("%q would be retried for ever", e)
+		}
+	}
+	if lastingFailure("Monolith is not connected") {
+		t.Fatal("a passing failure is not retried")
 	}
 }

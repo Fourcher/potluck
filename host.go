@@ -795,7 +795,7 @@ func (h *Host) watchLoop() {
 		}
 		retry, retryCtx := h.retry, h.retryCtx
 		retryNow := retry != nil && phase == "error" && h.guardWhy == "" && !now.Before(h.retryAt) &&
-			!strings.Contains(strings.ToLower(h.cluster.Error), "memory")
+			!lastingFailure(h.cluster.Error)
 		var gone []string
 		if phase == "running" {
 			for _, n := range h.nodes {
@@ -831,11 +831,24 @@ func (h *Host) watchLoop() {
 // autoStart is a start the watcher makes on its own: if it fails for a passing reason it is
 // tried again by itself, after 30 seconds, then twice as long each time, up to 10 minutes.
 func (h *Host) autoStart(m ModelRef, ctxSize int) {
-	_ = h.Start(m, ctxSize, h.soloChoice()) // clears any earlier retry
+	h.mu.Lock()
+	wait := h.retryWait // Start resets it (a person's start begins afresh); the watcher's own carry on
+	h.mu.Unlock()
+	if h.Start(m, ctxSize, h.soloChoice()) != nil { // clears any earlier retry
+		return // refused (another start is under way, say): nothing of the watcher's to retry
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.retryWait = min(max(h.retryWait*2, 30*time.Second), 10*time.Minute)
+	h.retryWait = min(max(wait*2, 30*time.Second), 10*time.Minute)
 	h.retry, h.retryCtx, h.retryAt = &m, ctxSize, time.Now().Add(h.retryWait)
+}
+
+// lastingFailure says whether a start failed for a reason that trying again will not change:
+// the model does not fit (in memory, or at all), so restarting every 10 minutes would only stop
+// and re-measure every computer each time.
+func lastingFailure(err string) bool {
+	e := strings.ToLower(err)
+	return strings.Contains(e, "memory") || strings.Contains(e, "does not fit")
 }
 
 func (h *Host) soloChoice() string {
@@ -1262,7 +1275,7 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 	// Claim the start before letting go of the lock, so a second start (a click, the
 	// watcher, a phone) is turned away instead of running alongside this one.
 	running := h.cluster.Phase == "running"
-	h.retry = nil // what runs now was chosen; the watcher sets it again for its own restarts
+	h.retry, h.retryWait = nil, 0 // what runs now was chosen; the watcher sets it again for its own restarts
 	if h.cancel != nil {
 		h.cancel()
 	}
@@ -1648,7 +1661,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		}
 		h.setProgress(plan.Head, ProgressNote{Msg: f.Note})
 		if f.Measured && f.Short > 0 && f.HostShort {
-			err := fmt.Errorf("it does not fit in %s's memory: the AI engine needs %s more than Potluck lends there (it keeps an eighth of the memory free for the system). Choose a smaller version of the model or add a computer", h.nodeName(plan.Head), humanBytes(f.Short<<20))
+			err := fmt.Errorf("it does not fit in %s's memory: the AI engine needs %s more than Potluck lends there (it keeps an eighth of the memory, at most 3 GB, free for the system). Choose a smaller version of the model or add a computer", h.nodeName(plan.Head), humanBytes(f.Short<<20))
 			done(err)
 			return err
 		}
@@ -1815,7 +1828,7 @@ func (h *Host) Stop() {
 		h.cancel = nil
 	}
 	h.paused, h.pausedInfo, h.pauseWhy = nil, nil, "" // a stop also ends a pause
-	h.retry = nil
+	h.retry, h.retryWait = nil, 0
 	if h.cluster.Phase == "idle" {
 		h.mu.Unlock()
 		return

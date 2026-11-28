@@ -22,3 +22,19 @@ func TestClipOutputKeepsStartAndEnd(t *testing.T) {
 		t.Fatal("a short output must be kept whole")
 	}
 }
+
+// A result already cut to the smallest size is not cut again: otherwise a refused step was
+// retried for ever (review of 1.13).
+func TestShrinkLatestStopsAtTheFloor(t *testing.T) {
+	st := &sessionStore{}
+	s := &Session{Messages: []SMsg{{Role: "assistant"}, {Role: "tool", Content: strings.Repeat("x", 9000)}}}
+	s.lastPrompt = 20000
+	if !st.shrinkLatest(s, 16384, true) {
+		t.Fatal("a long result was not cut")
+	}
+	for i := 0; i < 3; i++ {
+		if st.shrinkLatest(s, 16384, true) && len(s.Messages[1].Content) <= 1500+len(cutNote)+10 {
+			t.Fatalf("cut again at the floor (%d characters)", len(s.Messages[1].Content))
+		}
+	}
+}
