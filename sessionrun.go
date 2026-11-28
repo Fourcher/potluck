@@ -326,6 +326,7 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 		if proj != nil {
 			p = append(p, "Your crew (other models on the user's other computers) can explore the project for you with the delegate tool: each searches and reads the code itself and reports back briefly with file and line evidence, so the reading does not fill your own memory. "+
 				"Send them the finding-out (how something works, where it is, what calls it, what a change would touch), several at once on different questions, and keep the deciding and editing yourself. "+
+				"Your own memory fills after a few reads, and each time it fills the work so far is cut down to a short summary: whenever a question needs more than a read or two, delegate it rather than reading yourself. "+
 				"In your first step, before reading files yourself, call delegate once for each crew member with a different question this task needs answered; while they work, read only what you must:\n"+strings.Join(crew, "\n"))
 		} else {
 			p = append(p, "Your crew (other models on the user's other computers) can work on sub-tasks in parallel with the delegate tool. Split big work (reviewing many files, drafting several parts, checking several options) into self-contained pieces and hand them out at once, then check and combine what comes back:\n"+strings.Join(crew, "\n"))
@@ -526,6 +527,31 @@ func mcpTools(ctx context.Context, data, root string, servers []string) []MCPToo
 // took about 20 minutes. A longer part is read on in further reads.
 func readLimit(ctxTok int) int {
 	return min(max(ctxTok/100, 60), 400)
+}
+
+// commandLimit is the most characters of a command's output a step gets back: about a sixth
+// of the model's memory (2,700 tokens at 16,384). A long test run or grep filled a small
+// model's memory in one step and forced a summary (Monolith, 2026-11-28).
+func commandLimit(ctxTok int) int {
+	return max(4000, ctxTok/2)
+}
+
+// clipOutput keeps the start and the end of a long output (errors and test results are
+// usually at the end) and says how much was left out.
+func clipOutput(out string, limit int) string {
+	if len(out) <= limit {
+		return out
+	}
+	head, tail := limit*2/3, limit/3
+	for head > 0 && !utf8.RuneStart(out[head]) {
+		head--
+	}
+	start := len(out) - tail
+	for start < len(out) && !utf8.RuneStart(out[start]) {
+		start++
+	}
+	cut := strings.Count(out[head:start], "\n")
+	return out[:head] + fmt.Sprintf("\n\n[… %d lines left out to fit the model's memory: narrow the command (grep, head, tail, -run) to see them …]\n\n", cut) + out[start:]
 }
 
 // readStart: a task asking for a whole long file gets its start and an outline of the rest,
@@ -969,9 +995,19 @@ func fitKept(ms []SMsg, ctxTok int) {
 }
 
 const summaryAsk = "Before carrying on: summarise the work so far for the assistant that continues it, " +
-	"because the earlier part of this conversation is about to be replaced by your summary. Include the task, " +
-	"what was done, what was found, files changed, decisions, and what is left. Be complete and specific. " +
-	"Do not call any tool; answer with the summary only."
+	"because the earlier part of this conversation is about to be replaced by your summary. In at most 400 words: " +
+	"the task, what you found (facts with file names, function names and line numbers), files changed, " +
+	"decisions, and what is left. No preamble and no repetition. Do not call any tool; answer with the summary only."
+
+// summaryThink and summaryWords bound a summary. Writing is the slow part (4.5 tokens a
+// second on Monolith): seen 2026-11-28, a 3-hour task summarised six times, each summary
+// thinking up to 4,096 tokens and writing up to 4,951 in all (8 to 18 minutes each), so two
+// thirds of the task went on summaries and the re-reads after them. A summary needs facts,
+// not deep thought: it thinks at most 256 tokens and writes at most about 400 words.
+const (
+	summaryThink  = 256
+	summaryTokens = 900
+)
 
 // summarise writes the summary that replaces the older part of a task. It is asked as one
 // more turn of the task's own conversation, with the same instructions, tools and thinking
@@ -993,10 +1029,17 @@ func (st *sessionStore) summarise(ctx context.Context, s *Session, model string,
 	msgs = append(msgs, map[string]any{"role": "user", "content": summaryAsk})
 	body := map[string]any{"model": model, "messages": msgs, "tools": st.tools(ctx, s),
 		"thinking": thinkingFor(s, thinking)}
+	body["max_tokens"] = summaryTokens
 	if lvl := thinkingFor(s, thinking); lvl != "off" {
-		body["reasoning_budget_tokens"] = stepThinkBudget(ctxTok, used+200, lvl)
+		body["reasoning_budget_tokens"] = min(summaryThink, stepThinkBudget(ctxTok, used+200, lvl))
+		body["max_tokens"] = summaryTokens + summaryThink
 	}
-	if text, err := st.askOnce(ctx, body); err == nil && strings.TrimSpace(text) != "" {
+	text, err := st.askOnce(ctx, body)
+	var cut errCutOff
+	if errors.As(err, &cut) && strings.TrimSpace(cut.text) != "" {
+		return cut.text + "\n(The summary was cut off here.)", nil
+	}
+	if err == nil && strings.TrimSpace(text) != "" {
 		return text, nil
 	} else if ctx.Err() != nil {
 		return "", ctx.Err()
@@ -1007,7 +1050,7 @@ func (st *sessionStore) summarise(ctx context.Context, s *Session, model string,
 // summariseLog summarises the older part of a task as a conversation of its own.
 func (st *sessionStore) summariseLog(ctx context.Context, model string, old []SMsg, ctxTok int) (string, error) {
 	body := map[string]any{"model": model, "messages": []map[string]string{
-		{"role": "system", "content": "Summarise this work log for the assistant that continues it: the task, what was done, what was found, files changed, decisions, and what is left. Be complete and specific; it replaces the log."},
+		{"role": "system", "content": "Summarise this work log for the assistant that continues it, in at most 400 words: the task, what was found (facts with file names, function names and line numbers), files changed, decisions, and what is left. No preamble; it replaces the log."},
 		{"role": "user", "content": compactLog(old, ctxTok*3/2)},
 	}, "thinking": "off", "max_tokens": summaryMaxTokens}
 	text, err := st.askOnce(ctx, body)
@@ -1023,9 +1066,8 @@ func (st *sessionStore) summariseLog(ctx context.Context, model string, old []SM
 	return text, nil
 }
 
-// summaryMaxTokens bounds a summary written on its own: the log it reads is at most about
-// three quarters of the model's memory (compactLog at 3 characters a token), leaving room.
-const summaryMaxTokens = 2048
+// summaryMaxTokens bounds a summary written on its own (about 400 words, as summaryTokens).
+const summaryMaxTokens = summaryTokens
 
 // errCutOff is an answer the engine ended at its length limit, with what it wrote so far.
 type errCutOff struct{ text string }
@@ -1142,7 +1184,8 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 			if r.TimedOut {
 				t += " (stopped: it ran past its time limit)"
 			}
-			return t + "\n" + r.Output, nil
+			_, ctxTok := st.taskModel(s)
+			return t + "\n" + clipOutput(r.Output, commandLimit(ctxTok)), nil
 		case "list_files", "read_file", "search_files", "edit_file", "write_file":
 			op := strings.TrimSuffix(strings.TrimSuffix(call.Name, "_files"), "_file")
 			if out, ok, err := st.readTaskOutput(s, op, args); ok {
