@@ -1651,7 +1651,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 			}
 		}
 		f := fitStart(h.measureOn, plan.Head, req, auto, visionMiB, allExperts, budget)
-		req.Ctx, req.UBatch, req.VisionCPU, req.ExpertCPU, req.OutputCPU, req.OpOffload = f.Ctx, f.UBatch, f.VisionCPU, f.ExpertCPU, f.OutputCPU, f.OpOffload
+		req.Ctx, req.UBatch, req.VisionCPU, req.ExpertCPU, req.OutputCPU, req.OpOffload, req.KVValQ8 = f.Ctx, f.UBatch, f.VisionCPU, f.ExpertCPU, f.OutputCPU, f.OpOffload, f.KVValQ8
 		if f.Ctx != ctxSize {
 			ctxSize = f.Ctx
 			h.mu.Lock()

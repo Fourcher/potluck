@@ -306,10 +306,15 @@ func threadsFor(info NodeInfo, all bool) int {
 // placementArgs are the engine flags that say where a model's weights and cache go, shared
 // by every engine Potluck starts (the main model, the helper's model, crew members), so a
 // rule learned for one applies to all.
-func placementArgs(ngl int, expertCPU []int, kvKeyQ8, opOffload bool) []string {
+func placementArgs(ngl int, expertCPU []int, kvKeyQ8, kvValQ8, opOffload bool) []string {
 	args := []string{"-ngl", strconv.Itoa(ngl)}
-	if kvKeyQ8 {
+	if kvKeyQ8 || kvValQ8 {
 		args = append(args, "-ctk", "q8_0")
+	}
+	if kvValQ8 {
+		// Values in 8 bits need flash attention, which the CUDA, Metal and Vulkan builds turn on
+		// by default (-fa auto).
+		args = append(args, "-ctv", "q8_0")
 	}
 	if len(expertCPU) > 0 {
 		// Keep these layers' expert weights in memory; the rest of each layer goes to the card.
@@ -358,6 +363,7 @@ type (
 	}
 	StartHeadReq struct {
 		KVKeyQ8 bool       `json:"kvKeyQ8,omitempty"` // the cache's keys in 8 bits (-ctk q8_0): the plan needed the room
+		KVValQ8 bool       `json:"kvValQ8,omitempty"` // and its values (-ctv q8_0), to make room for op offload
 		File    string     `json:"file"`
 		Vision  *ModelPart `json:"vision,omitempty"` // the image add-on to fetch (if not here yet) and load
 		HFKey   string     `json:"hfKey,omitempty"`  // for fetching the add-on from a gated model
@@ -809,7 +815,7 @@ func (a *Agent) headArgs(in StartHeadReq, model, rt, gpuDev string, rpcList []st
 	if in.Split != "" && in.NGL > 0 {
 		args = append(args, "-ts", in.Split)
 	}
-	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8, in.OpOffload)...)
+	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8, in.KVValQ8, in.OpOffload)...)
 	if in.OutputCPU && in.NGL > 0 {
 		// Each -ot adds a rule and names are matched with regex_search (llama.cpp b12728
 		// common/arg.cpp:241, src/llama-model-loader.cpp:1333), hence the anchors.

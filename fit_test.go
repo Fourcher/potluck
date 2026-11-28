@@ -289,3 +289,23 @@ func TestFitStartAutoTradesSizeForOpOffload(t *testing.T) {
 		}
 	}
 }
+
+func TestFitStartOpOffloadWithCacheInEightBits(t *testing.T) {
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		self := int64(2000)
+		if r.OpOffload {
+			self += 1300
+			if r.KVValQ8 {
+				self -= 400
+			}
+		}
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: self}}, Host: DevMem{Name: "Host"}}, nil
+	}
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0}}, false, 0, nil, nil)
+	if !got.OpOffload || !got.KVValQ8 || got.UBatch != 1024 {
+		t.Fatalf("got %+v", got)
+	}
+	if a := strings.Join(placementArgs(999, []int{0}, false, true, true), " "); !strings.Contains(a, "-ctk q8_0") || !strings.Contains(a, "-ctv q8_0") {
+		t.Fatalf("args %s", a)
+	}
+}

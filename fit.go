@@ -47,6 +47,7 @@ type fitOutcome struct {
 	OutputCPU bool
 	ExpertCPU []int
 	OpOffload bool   // the card reads long prompts with the experts kept in memory
+	KVValQ8   bool   // the cache's keys and values in 8 bits, to make room for that
 	Measured  bool   // false: the engine could not be asked; the plan's estimate stands
 	Short     int64  // MiB missing at the closest size tried, when nothing fits
 	HostShort bool   // that miss was in the computer's own memory, not on a card
@@ -138,17 +139,28 @@ sizes:
 						// small experts that reads several times faster (see placementArgs); with
 						// large ones the room it reserves does not fit. A bigger batch first: the
 						// copy to the card is paid once per batch.
-						for _, oub := range []int{1024, ub} {
+						// The cache in 8 bits (keys and values) halves it, which can be what makes
+						// room: Qwen3.6 at 32k on Monolith ran with it at 3.65 of 4 GB on the card.
+						type try struct {
+							ub int
+							q8 bool
+						}
+						tries := []try{{1024, false}, {ub, false}, {1024, true}, {ub, true}}
+						if req.KVValQ8 {
+							tries = tries[2:]
+						}
+						for _, tr := range tries {
+							oub := tr.ub
 							o := r
-							o.UBatch, o.OpOffload = oub, true
+							o.UBatch, o.OpOffload, o.KVValQ8 = oub, true, tr.q8 || r.KVValQ8
 							ores, err := measure(node, o)
 							if err != nil {
 								break
 							}
 							oc, oh := shortParts(ores, visionMiB+cardExtra, budget)
-							log.Printf("fit on %s: with op offload at batch %d: card short %d MiB, memory short %d MiB", node, oub, oc, oh)
+							log.Printf("fit on %s: with op offload at batch %d, cache in 8 bits %v: card short %d MiB, memory short %d MiB", node, oub, o.KVValQ8, oc, oh)
 							if oc == 0 && oh == 0 {
-								out.UBatch, out.OpOffload, res = oub, true, ores
+								out.UBatch, out.OpOffload, out.KVValQ8, res = oub, true, o.KVValQ8, ores
 								break
 							}
 						}

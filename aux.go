@@ -98,7 +98,7 @@ func (a *Agent) startAux(in StartAuxReq) (any, error) {
 	args := []string{"-m", model, "-c", strconv.Itoa(in.Ctx), "-np", "1", "-t", strconv.Itoa(threads),
 		"--host", "127.0.0.1", "--port", strconv.Itoa(port), "-fit", "off", "-lv", "4", "--jinja", "--no-webui",
 		"--alias", name}
-	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8, false)...)
+	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8, false, false)...)
 	args = append(args, safeSampling(in.Sampling)...)
 	// Name the device, as the main model does (headArgs): with nothing planned on a card,
 	// none at all, on every build (a Mac's engine would otherwise still use the graphics
