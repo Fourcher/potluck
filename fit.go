@@ -29,6 +29,13 @@ const mtpCardMiB = 256
 // Each task step reads what the last one added, so reading speed is paid on every step.
 const opOffloadMinCtx = 65536
 
+// opOffloadSlackMiB: the engine's dry run reserves more card memory for op offload than a
+// start then uses. Qwen3.6-35B-A3B on Monolith (GTX 1050 Ti, 32k, batch 1024, cache in 8 bits,
+// MTP): the dry run put it 41 MiB past the card's free memory (after the margins), yet reading a
+// 29k-word prompt it peaked at 3655 of 4096 MiB, 441 MiB free (2026-11-28). Counted back for
+// op-offload starts only; the margin above still applies in full.
+const opOffloadSlackMiB = 400
+
 // measurer asks a computer's engine what a start would need (an interface so tests can
 // stand in for the engine).
 type measurer func(node string, req StartHeadReq) (MeasureRes, error)
@@ -157,7 +164,7 @@ sizes:
 							if err != nil {
 								break
 							}
-							oc, oh := shortParts(ores, visionMiB+cardExtra, budget)
+							oc, oh := shortParts(ores, visionMiB+cardExtra-opOffloadSlackMiB, budget)
 							log.Printf("fit on %s: with op offload at batch %d, cache in 8 bits %v: card short %d MiB, memory short %d MiB", node, oub, o.KVValQ8, oc, oh)
 							if oc == 0 && oh == 0 {
 								out.UBatch, out.OpOffload, out.KVValQ8, res = oub, true, o.KVValQ8, ores

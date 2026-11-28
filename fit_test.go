@@ -275,7 +275,7 @@ func TestFitStartAutoTradesSizeForOpOffload(t *testing.T) {
 		extra   int64
 		wantCtx int
 		wantOp  bool
-	}{{800, 65536, true}, {5000, 262144, false}} {
+	}{{800 + opOffloadSlackMiB, 65536, true}, {5000, 262144, false}} {
 		measure := func(node string, r StartHeadReq) (MeasureRes, error) {
 			self := 1900 + int64(r.Ctx/1024)*4
 			if r.OpOffload {
@@ -294,7 +294,7 @@ func TestFitStartOpOffloadWithCacheInEightBits(t *testing.T) {
 	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
 		self := int64(2000)
 		if r.OpOffload {
-			self += 1300
+			self += 1300 + opOffloadSlackMiB
 			if r.KVValQ8 {
 				self -= 400
 			}
