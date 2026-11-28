@@ -17,7 +17,7 @@ var ggmlTypes = map[uint32][2]uint64{
 	10: {256, 84}, 11: {256, 110}, 12: {256, 144}, 13: {256, 176}, 14: {256, 210}, 15: {256, 292},
 	16: {256, 66}, 17: {256, 74}, 18: {256, 98}, 19: {256, 50}, 20: {32, 18}, 21: {256, 110},
 	22: {256, 82}, 23: {256, 136}, 24: {1, 1}, 25: {1, 2}, 26: {1, 4}, 27: {1, 8}, 28: {1, 8},
-	29: {256, 56}, 30: {1, 2}, 34: {256, 54}, 35: {256, 66},
+	29: {256, 56}, 30: {1, 2}, 34: {256, 54}, 35: {256, 66}, 39: {32, 17},
 }
 
 // Tensor is one tensor's place in the model file.
@@ -420,6 +420,25 @@ func parseGGUFPart(buf []byte, fileSize int64, layersHint int) (*ModelInfo, erro
 	m.KVHeads = ints("attention.head_count_kv")
 	if len(m.KVHeads) == 0 {
 		m.KVHeads = ints("attention.head_count")
+	}
+	if m.Arch == "qwen35moe" || m.Arch == "qwen35" {
+		// Linear-attention layers keep a small fixed state, not a cache that grows with the
+		// conversation: only every n-th layer (4 unless the file says) has one
+		// (llama.cpp b12728 src/models/qwen35moe.cpp:19-25). Counting all 40 layers made the
+		// cache look four times its size.
+		every := one("full_attention_interval")
+		if every <= 0 {
+			every = 4
+		}
+		if layers := one("block_count"); layers > 0 && len(m.KVHeads) > 0 {
+			heads := make([]int, layers)
+			for i := range heads {
+				if (i+1)%every == 0 {
+					heads[i] = m.KVHeads[min(i, len(m.KVHeads)-1)]
+				}
+			}
+			m.KVHeads = heads
+		}
 	}
 	m.KeyLen, m.ValLen = one("attention.key_length"), one("attention.value_length")
 	if m.KeyLen == 0 {
