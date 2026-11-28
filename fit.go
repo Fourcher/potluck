@@ -78,8 +78,8 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 		outs = append(outs, true)
 	}
 	// Short only in the computer's own memory, the moves that put more there (the output head,
-	// every expert) cannot help: seen on Monolith (2026-11-27), 130 MB short in memory while its
-	// desktop apps were open, and those tries only made the miss larger.
+	// every expert) cannot help: seen on Monolith (2026-11-27), 130 MB short in memory, and those
+	// tries only made the miss larger.
 	hostOnly, leastHost := false, false
 	for _, c := range sizes {
 		for _, outCPU := range outs {

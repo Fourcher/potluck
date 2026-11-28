@@ -214,7 +214,7 @@ func TestFitStartMovesOutputHeadLast(t *testing.T) {
 }
 
 // Short only in the computer's own memory: no try that puts more there, and the outcome says
-// it was memory (seen: Monolith 130 MB short with its desktop apps open).
+// it was memory (seen: Monolith 130 MB short).
 func TestFitStartHostShortSkipsMovesToMemory(t *testing.T) {
 	var tries []StartHeadReq
 	measure := func(node string, r StartHeadReq) (MeasureRes, error) {

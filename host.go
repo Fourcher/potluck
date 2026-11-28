@@ -1644,7 +1644,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		}
 		h.setProgress(plan.Head, ProgressNote{Msg: f.Note})
 		if f.Measured && f.Short > 0 && f.HostShort {
-			err := fmt.Errorf("it does not fit in %s's memory: the AI engine needs %s more than Potluck may use there while other apps hold the rest. Close apps on %s, choose a smaller version of the model, or add a computer", h.nodeName(plan.Head), humanBytes(f.Short<<20), h.nodeName(plan.Head))
+			err := fmt.Errorf("it does not fit in %s's memory: the AI engine needs %s more than Potluck lends there (it keeps an eighth of the memory free for the system). Choose a smaller version of the model or add a computer", h.nodeName(plan.Head), humanBytes(f.Short<<20))
 			done(err)
 			return err
 		}
