@@ -238,6 +238,9 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 	if s.Kind == "verify" {
 		return verifyInstructions // the same for every check, so the engine reads it once
 	}
+	if s.Kind == "explore" {
+		return exploreInstructions
+	}
 	if s.Kind == "helper" {
 		osName := map[string]string{"darwin": "Mac", "windows": "Windows PC", "linux": "Linux computer"}[runtime.GOOS]
 		return helperSystem + "\n\nThe person is at their " + osName + ", the main computer of their Potluck."
@@ -348,6 +351,9 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 	if s.Kind == "verify" {
 		return verifyToolSpecs()
 	}
+	if s.Kind == "explore" {
+		return exploreToolSpecs()
+	}
 	s.mu.Lock()
 	proj, pol, review := s.Project, s.Policy, s.Mode == "review"
 	s.mu.Unlock()
@@ -400,7 +406,7 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 			spec("screen_scroll", "Scroll at a point: positive amount scrolls down, negative up.", `{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"amount":{"type":"integer"}},"required":["x","y"]}`))
 	}
 	if crew := st.host.CrewList(); len(crew) > 0 {
-		t = append(t, spec("delegate", "Hand a self-contained sub-task to a crew member: another model running on another of the user's computers. It gets only the text you give it (no tools, no files), so include everything it needs. Call delegate several times in one step to have several crew members work at the same time.",
+		t = append(t, spec("delegate", delegateHelp(proj != nil),
 			`{"type":"object","properties":{"member":{"type":"string","description":"The crew member's name"},"task":{"type":"string","description":"The complete sub-task, with all the material it needs"}},"required":["member","task"]}`))
 	}
 	if review {
@@ -819,7 +825,11 @@ func thinkingFor(s *Session, on bool) string {
 	}
 	s.mu.Lock()
 	r := s.Mode == "review" || s.Kind == "verify"
+	ex := s.Kind == "explore"
 	s.mu.Unlock()
+	if ex {
+		return "low" // a helper finds and reports; the main model does the deciding
+	}
 	if r {
 		return "medium"
 	}
@@ -830,6 +840,9 @@ func thinkingFor(s *Session, on bool) string {
 func (st *sessionStore) taskModel(s *Session) (string, int) {
 	if s.Kind == "helper" {
 		return "potluck-helper", helperCtx
+	}
+	if s.Kind == "explore" {
+		return "crew:" + s.crew, max(s.crewCtx, 4096)
 	}
 	st.host.mu.Lock()
 	c := st.host.lastCtx
@@ -863,9 +876,9 @@ func (s *Session) nextPrompt() int {
 // or 4,096 at high. The engine ends the thinking at the budget and lets the model answer
 // (llama.cpp b12728 common/reasoning-budget.cpp; per request: server-common.cpp:1674).
 func stepThinkBudget(ctxTok, used int, level string) int {
-	limit := 4096
-	if level == "medium" {
-		limit = 2048
+	limit := map[string]int{"minimal": 512, "low": 1024, "medium": 2048}[level]
+	if limit == 0 {
+		limit = 4096
 	}
 	return max(256, min(limit, (ctxTok-used-1536)/2))
 }
@@ -1052,9 +1065,9 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 		res.State, res.Content = "denied", "A review only reads the code; it does not run commands or change anything."
 		return res
 	}
-	if s.Kind == "verify" && call.Name != "read_file" && call.Name != "search_files" && call.Name != "outline_file" &&
+	if (s.Kind == "verify" || s.Kind == "explore") && call.Name != "read_file" && call.Name != "list_files" && call.Name != "code_map" && call.Name != "search_files" && call.Name != "outline_file" &&
 		call.Name != "find_definition" && call.Name != "find_references" {
-		res.State, res.Content = "denied", "Only reading the code is possible while checking a finding."
+		res.State, res.Content = "denied", "Only reading the code is possible here."
 		return res
 	}
 	no, err := st.allowed(ctx, s, call, args)
@@ -1154,6 +1167,12 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 		case "request_permissions":
 			return st.requestPermissions(ctx, s, args)
 		case "delegate":
+			s.mu.Lock()
+			proj, pol := s.Project, s.Policy
+			s.mu.Unlock()
+			if proj != nil {
+				return st.explore(ctx, proj, pol, str("member"), str("task"))
+			}
 			return st.delegate(ctx, str("member"), str("task"))
 		}
 		if strings.HasPrefix(call.Name, "mcp__") {

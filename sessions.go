@@ -165,6 +165,8 @@ type Session struct {
 	// back to disk.
 	saveMu  sync.Mutex
 	deleted bool
+	crew    string // an explore helper: the crew member it runs on, and that member's memory
+	crewCtx int
 }
 
 type ProjectRef struct {
