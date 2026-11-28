@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -310,7 +311,7 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 	}
 	if scheduled && !pol.All {
 		p = append(p, scheduledNote())
-	} else if !pol.All {
+	} else if !pol.All && !(proj != nil && pol.Files == "edit" && pol.Commands == "auto") {
 		p = append(p, "At the start of a task, call request_permissions once with everything this task is likely to need (running commands, changing files, which connectors, which apps you will control). "+
 			"The user approves it all at once now, so the work is not held up later while they are away. Ask for a little more rather than less.")
 	}
@@ -375,7 +376,15 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 		spec("request_permissions", "Ask the user once, up front, to approve what this task will need, so it is not held up later.",
 			`{"type":"object","properties":{"reason":{"type":"string","description":"One or two sentences: what you are about to do"},"commands":{"type":"boolean","description":"Run commands without asking"},"file_changes":{"type":"boolean","description":"Change and create files without asking"},"browser":{"type":"boolean","description":"Use the web browser without asking"},"screen":{"type":"boolean","description":"Look at the screen and use the mouse and keyboard without asking"},"connectors":{"type":"array","items":{"type":"string"},"description":"Connectors to use without asking"},"apps":{"type":"array","items":{"type":"string"},"description":"Apps you will control (macOS asks once per app; this asks now)"}},"required":["reason"]}`),
 	}
-	if runtime.GOOS == "darwin" {
+	// A project task gets no permissions tool when everything it can use is already
+	// allowed, and no Mac scripting or web browser unless its task asks for the web: on a
+	// home computer every tool's description is read with every request (21 tools were 7,200
+	// characters, about a fifth of a 16,384-token memory with the instructions).
+	if proj != nil && (pol.All || pol.Files == "edit" && pol.Commands == "auto") {
+		t = slices.DeleteFunc(t, func(x toolSpec) bool { return x.Function.Name == "request_permissions" })
+	}
+	webTask := proj == nil || st.mentionsWeb(s)
+	if runtime.GOOS == "darwin" && proj == nil {
 		t = append(t, spec("run_applescript", "Run an AppleScript to control apps on the user's Mac (Finder, Safari, Mail, Notes, System Events for clicks and keystrokes).",
 			`{"type":"object","properties":{"script":{"type":"string"},"timeout_seconds":{"type":"integer"}},"required":["script"]}`))
 	}
@@ -391,7 +400,7 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 			spec("edit_file", "Replace exact text in a file. old must match the file exactly (copied from read_file, without the line numbers) and be unique unless all is true.", `{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"all":{"type":"boolean"}},"required":["path","old","new"]}`),
 			spec("write_file", "Create a file in the project, or replace its whole content.", `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`))
 	}
-	if findBrowser() != "" {
+	if webTask && findBrowser() != "" {
 		t = append(t,
 			spec("browser_open", "Open a web page in Potluck's browser window and get it back as text, with every link, button and field numbered.", `{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}`),
 			spec("browser_read", "Read the page that is open now (after it changed), with the numbers of what you can use.", `{"type":"object","properties":{}}`),
@@ -424,9 +433,9 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 		}
 		return append(kept, reportFindingSpec())
 	}
-	t = append(t, spec("update_plan", "Keep your plan for this task: the whole list of steps, each marked done or not. It is kept outside the conversation and survives when the older part is summarised, so you never lose your place. Set it at the start of a task of several steps and update it as each step finishes.",
+	t = append(t, spec("update_plan", "Set or update your plan: the whole list of steps, each done or not. It survives summaries.",
 		`{"type":"object","properties":{"steps":{"type":"array","items":{"type":"object","properties":{"step":{"type":"string"},"done":{"type":"boolean"}},"required":["step"]}}},"required":["steps"]}`))
-	t = append(t, spec("remember", "Save a short note for your future tasks: a lesson learned, how this project builds or tests, a preference the user stated, where things are. Notes are read at the start of every later task (the project's notes in tasks on this project, global notes everywhere). Save only what will matter again; one fact per note.",
+	t = append(t, spec("remember", "Save one short note for later tasks (how this project builds, a lesson, a stated preference). Only what will matter again.",
 		`{"type":"object","properties":{"note":{"type":"string"},"scope":{"type":"string","enum":["project","global"],"description":"project (default in a project) or global"}},"required":["note"]}`))
 	if cx := loadContContext(st.host.a.dir); len(cx.Skills) > 0 {
 		t = append(t, spec("use_skill", "Load one of the user's skills (listed in your instructions) and get its full instructions.", `{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}`))
@@ -1740,4 +1749,25 @@ func (st *sessionStore) giveModel(s *Session) {
 		l.cond.Broadcast()
 	}
 	l.mu.Unlock()
+}
+
+// mentionsWeb says whether a task's request is about the web (so it needs the browser).
+// Only the first request counts: a later summary that mentions a page must not change the
+// tools half-way, which would make the engine read the whole conversation again.
+func (st *sessionStore) mentionsWeb(s *Session) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.Messages {
+		if m.Role != "user" || strings.HasPrefix(m.Content, "Summary of the work so far") {
+			continue
+		}
+		t := strings.ToLower(m.Content)
+		for _, w := range []string{"http", "www.", "web", "site", "browser", "online", "internet", "page", "url", "download", "look up", "search for"} {
+			if strings.Contains(t, w) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }

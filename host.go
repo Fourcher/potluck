@@ -1280,12 +1280,14 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 	h.cluster = ClusterState{Phase: "starting", Model: &model, Since: time.Now()}
 	h.mu.Unlock()
 	waitStart(prev)
+	// Stop any old model and wait until its engines have exited, then read every computer's
+	// free memory afresh: planning on the last report would count the old model as still
+	// there (seen: a 23.5 GB model planned to read 34 GB from disk on a computer with 27 GB
+	// free). Also when nothing is known to run: an engine from before this Potluck restarted
+	// can still be there (seen 2026-11-27: Monolith planned with nothing to lend, so the
+	// conversation memory fell from 16,384 to 8,192 tokens). Helpers' engines are left alone.
+	h.stopAll()
 	if running {
-		// Stop the old model and wait until its engines have exited, then read every
-		// computer's free memory afresh: planning on the last report would count the old
-		// model as still there (seen: a 23.5 GB model planned to read 34 GB from disk on a
-		// computer with 27 GB free).
-		h.stopAll()
 		h.mu.Lock()
 		h.vision = false
 		h.mu.Unlock()
