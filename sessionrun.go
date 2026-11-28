@@ -325,7 +325,8 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 	if len(crew) > 0 {
 		if proj != nil {
 			p = append(p, "Your crew (other models on the user's other computers) can explore the project for you with the delegate tool: each searches and reads the code itself and reports back briefly with file and line evidence, so the reading does not fill your own memory. "+
-				"Send them the finding-out (how something works, where it is, what calls it, what a change would touch), several at once on different questions, and keep the deciding and editing yourself:\n"+strings.Join(crew, "\n"))
+				"Send them the finding-out (how something works, where it is, what calls it, what a change would touch), several at once on different questions, and keep the deciding and editing yourself. "+
+				"In your first step, before reading files yourself, call delegate once for each crew member with a different question this task needs answered; while they work, read only what you must:\n"+strings.Join(crew, "\n"))
 		} else {
 			p = append(p, "Your crew (other models on the user's other computers) can work on sub-tasks in parallel with the delegate tool. Split big work (reviewing many files, drafting several parts, checking several options) into self-contained pieces and hand them out at once, then check and combine what comes back:\n"+strings.Join(crew, "\n"))
 		}
@@ -1007,14 +1008,29 @@ func (st *sessionStore) summarise(ctx context.Context, s *Session, model string,
 func (st *sessionStore) summariseLog(ctx context.Context, model string, old []SMsg, ctxTok int) (string, error) {
 	body := map[string]any{"model": model, "messages": []map[string]string{
 		{"role": "system", "content": "Summarise this work log for the assistant that continues it: the task, what was done, what was found, files changed, decisions, and what is left. Be complete and specific; it replaces the log."},
-		{"role": "user", "content": compactLog(old, ctxTok*2)},
-	}, "thinking": "off"}
+		{"role": "user", "content": compactLog(old, ctxTok*3/2)},
+	}, "thinking": "off", "max_tokens": summaryMaxTokens}
 	text, err := st.askOnce(ctx, body)
+	var cut errCutOff
+	if errors.As(err, &cut) && strings.TrimSpace(cut.text) != "" {
+		// Cut off at its limit: what it wrote is still the best account of the work there is
+		// (failing here ended a task on Monolith, 2026-11-28, 80 minutes in).
+		return cut.text + "\n(The summary was cut off here.)", nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("could not summarise the task to make room: %v", err)
 	}
 	return text, nil
 }
+
+// summaryMaxTokens bounds a summary written on its own: the log it reads is at most about
+// three quarters of the model's memory (compactLog at 3 characters a token), leaving room.
+const summaryMaxTokens = 2048
+
+// errCutOff is an answer the engine ended at its length limit, with what it wrote so far.
+type errCutOff struct{ text string }
+
+func (errCutOff) Error() string { return "the answer was cut off at the length limit" }
 
 // askOnce sends one request to the model and returns its answer's text.
 func (st *sessionStore) askOnce(ctx context.Context, body map[string]any) (string, error) {
@@ -1041,7 +1057,7 @@ func (st *sessionStore) askOnce(ctx context.Context, body map[string]any) (strin
 		return "", err
 	}
 	if len(out.Choices) > 0 && out.Choices[0].Finish == "length" {
-		return "", errors.New("the answer was cut off at the length limit")
+		return "", errCutOff{out.Choices[0].Message.Content}
 	}
 	if out.Error != nil {
 		return "", errors.New(out.Error.Message)

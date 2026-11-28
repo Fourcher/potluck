@@ -2,8 +2,11 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -213,5 +216,21 @@ func TestStepThinkBudgetLeavesRoom(t *testing.T) {
 		if got := stepThinkBudget(c.ctx, c.used, c.lvl); got != c.want {
 			t.Errorf("stepThinkBudget(%d, %d, %s) = %d, want %d", c.ctx, c.used, c.lvl, got, c.want)
 		}
+	}
+}
+
+// A summary written on its own that reaches its length limit is kept, not a failed task.
+func TestSummaryCutOffIsKept(t *testing.T) {
+	_, st := withFakeModel(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": "The task so far: read fit.go"}, "finish_reason": "length"}}})
+	}))
+	defer srv.Close()
+	old := portChat
+	portChat, _ = strconv.Atoi(strings.Split(srv.Listener.Addr().String(), ":")[1])
+	defer func() { portChat = old }()
+	text, err := st.summariseLog(t.Context(), "potluck", []SMsg{{Role: "user", Content: "Explain fit"}}, 16384)
+	if err != nil || !strings.Contains(text, "read fit.go") || !strings.Contains(text, "cut off") {
+		t.Fatalf("%q %v", text, err)
 	}
 }
