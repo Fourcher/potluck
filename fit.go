@@ -17,6 +17,18 @@ import (
 // is why a smaller size that fits always beats a larger one that does not.
 const cardMarginMiB = 384
 
+// mtpCardMiB is card room kept for the model's own next-word predictor (MTP), which the
+// engine's dry run cannot count: its measuring tool does not take --spec-type (llama.cpp
+// b12728 common/arg.cpp:4353). The predictor's weights are in the file and so are counted;
+// this is its small cache and working memory.
+const mtpCardMiB = 256
+
+// opOffloadMinCtx: when the size is chosen automatically, a smaller conversation memory down
+// to this size is preferred if it lets the card read prompts (op offload), which read three
+// times faster on Monolith (Qwen3.6, 2026-11-28: 125 vs about 44 tokens a second at 29k).
+// Each task step reads what the last one added, so reading speed is paid on every step.
+const opOffloadMinCtx = 65536
+
 // measurer asks a computer's engine what a start would need (an interface so tests can
 // stand in for the engine).
 type measurer func(node string, req StartHeadReq) (MeasureRes, error)
@@ -70,6 +82,11 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 		placements = append(placements, allExperts)
 	}
 	keep := fitOutcome{Ctx: req.Ctx, UBatch: req.UBatch, ExpertCPU: req.ExpertCPU}
+	var cardExtra int64
+	if req.MTP {
+		cardExtra = mtpCardMiB
+	}
+	var plain *fitOutcome // the largest start that fits without op offload, while smaller ones are tried with it
 	first := true
 	var least int64 // the smallest shortfall seen
 	// At each size, the output head goes to the processor only when nothing else fits there:
@@ -82,7 +99,11 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 	// every expert) cannot help: seen on Monolith (2026-11-27), 130 MB short in memory, and those
 	// tries only made the miss larger.
 	hostOnly, leastHost := false, false
+sizes:
 	for _, c := range sizes {
+		if plain != nil && c < opOffloadMinCtx {
+			break
+		}
 		for _, outCPU := range outs {
 			for _, experts := range placements {
 				for _, ub := range []int{0, 256, 128} {
@@ -100,7 +121,7 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 						continue
 					}
 					first = false
-					card, host := shortParts(res, 0, budget)
+					card, host := shortParts(res, cardExtra, budget)
 					short := max(card, host)
 					log.Printf("fit on %s: ctx %d, batch %d, output on processor %v, %d expert layers in memory: card short %d MiB, memory %d MiB of %d lent (short %d MiB)",
 						node, c, ub, outCPU, len(experts), card, res.Host.Self, budget[hostBudget], host)
@@ -124,7 +145,7 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 							if err != nil {
 								break
 							}
-							oc, oh := shortParts(ores, visionMiB, budget)
+							oc, oh := shortParts(ores, visionMiB+cardExtra, budget)
 							log.Printf("fit on %s: with op offload at batch %d: card short %d MiB, memory short %d MiB", node, oub, oc, oh)
 							if oc == 0 && oh == 0 {
 								out.UBatch, out.OpOffload, res = oub, true, ores
@@ -132,7 +153,7 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 							}
 						}
 					}
-					if visionMiB > 0 && cardShortMiB(res, visionMiB, budget) > 0 {
+					if visionMiB > 0 && cardShortMiB(res, visionMiB+cardExtra, budget) > 0 {
 						out.VisionCPU = true
 					}
 					var bits []string
@@ -161,10 +182,21 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 					if len(bits) > 0 {
 						out.Note += " with " + strings.Join(bits, ", ")
 					}
+					canTryOp := auto && len(experts) > 0 && len(req.Workers) == 0 && c/2 >= opOffloadMinCtx
+					if !out.OpOffload && plain == nil && canTryOp {
+						plain = &out
+						continue sizes
+					}
+					if !out.OpOffload && plain != nil {
+						continue sizes
+					}
 					return out
 				}
 			}
 		}
+	}
+	if plain != nil {
+		return *plain
 	}
 	keep.Measured = !first
 	keep.Short, keep.HostShort = least, leastHost

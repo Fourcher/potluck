@@ -269,3 +269,23 @@ func TestHeadArgsMTP(t *testing.T) {
 		t.Fatalf("no MTP in %s", args)
 	}
 }
+
+func TestFitStartAutoTradesSizeForOpOffload(t *testing.T) {
+	for _, tc := range []struct {
+		extra   int64
+		wantCtx int
+		wantOp  bool
+	}{{800, 65536, true}, {5000, 262144, false}} {
+		measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+			self := 1900 + int64(r.Ctx/1024)*4
+			if r.OpOffload {
+				self += tc.extra
+			}
+			return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: self}}, Host: DevMem{Name: "Host"}}, nil
+		}
+		got := fitStart(measure, "m", StartHeadReq{Ctx: 262144, NGL: 999, ExpertCPU: []int{0, 1}}, true, 0, nil, nil)
+		if got.Ctx != tc.wantCtx || got.OpOffload != tc.wantOp {
+			t.Fatalf("extra %d: got %+v", tc.extra, got)
+		}
+	}
+}
