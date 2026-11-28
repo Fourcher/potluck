@@ -122,6 +122,7 @@ type Session struct {
 	Kind     string      `json:"kind,omitempty"` // "" for a task, "helper" for the Potluck helper
 	Mode     string      `json:"mode,omitempty"` // "review": a code review, its findings checked (review.go)
 	Findings []Finding   `json:"findings,omitempty"`
+	Plan     []PlanStep  `json:"plan,omitempty"` // the task's own to-do list (update_plan), kept through summaries
 	Project  *ProjectRef `json:"project,omitempty"`
 	Created  time.Time   `json:"created"`
 	Updated  time.Time   `json:"updated"`

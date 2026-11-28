@@ -289,7 +289,8 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 			p = append(p, fmt.Sprintf("You are working in the user's project %q, the folder %s%s. "+
 				"Use list_files, read_file, search_files, edit_file and write_file with paths relative to that folder, and run_command for builds, tests, git and anything else (it starts in the project folder). "+
 				"To find your way in the code, code_map shows what each file defines, find_definition shows the code of a function or type, and find_references shows everything that uses it: follow these rather than reading whole files. "+
-				"Work like a careful senior engineer: read the files you change, make focused edits with edit_file, build or run the tests to check your work, and fix what fails.",
+				"Work like a careful senior engineer: read the files you change, make focused edits with edit_file, build or run the tests to check your work, and fix what fails. "+
+				"Your memory is small and reading is slow, so read only what you need (parts of files, not whole ones). For a task of several steps, set your plan with update_plan first and keep it up to date: it survives when older work is summarised.",
 				pi.Name, pi.Root, map[bool]string{true: " (a git repository)", false: ""}[pi.Git]))
 			if strings.TrimSpace(pi.Instructions) != "" {
 				p = append(p, "The project's own instructions ("+pi.InstrFile+"), which you follow:\n\n"+capText(pi.Instructions, 24000))
@@ -323,7 +324,12 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 		}
 	}
 	if len(crew) > 0 {
-		p = append(p, "Your crew (other models on the user's other computers) can work on sub-tasks in parallel with the delegate tool. Split big work (reviewing many files, drafting several parts, checking several options) into self-contained pieces and hand them out at once, then check and combine what comes back:\n"+strings.Join(crew, "\n"))
+		if proj != nil {
+			p = append(p, "Your crew (other models on the user's other computers) can explore the project for you with the delegate tool: each searches and reads the code itself and reports back briefly with file and line evidence, so the reading does not fill your own memory. "+
+				"Send them the finding-out (how something works, where it is, what calls it, what a change would touch), several at once on different questions, and keep the deciding and editing yourself:\n"+strings.Join(crew, "\n"))
+		} else {
+			p = append(p, "Your crew (other models on the user's other computers) can work on sub-tasks in parallel with the delegate tool. Split big work (reviewing many files, drafting several parts, checking several options) into self-contained pieces and hand them out at once, then check and combine what comes back:\n"+strings.Join(crew, "\n"))
+		}
 	}
 	return strings.Join(p, "\n\n")
 }
@@ -418,6 +424,8 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 		}
 		return append(kept, reportFindingSpec())
 	}
+	t = append(t, spec("update_plan", "Keep your plan for this task: the whole list of steps, each marked done or not. It is kept outside the conversation and survives when the older part is summarised, so you never lose your place. Set it at the start of a task of several steps and update it as each step finishes.",
+		`{"type":"object","properties":{"steps":{"type":"array","items":{"type":"object","properties":{"step":{"type":"string"},"done":{"type":"boolean"}},"required":["step"]}}},"required":["steps"]}`))
 	t = append(t, spec("remember", "Save a short note for your future tasks: a lesson learned, how this project builds or tests, a preference the user stated, where things are. Notes are read at the start of every later task (the project's notes in tasks on this project, global notes everywhere). Save only what will matter again; one fact per note.",
 		`{"type":"object","properties":{"note":{"type":"string"},"scope":{"type":"string","enum":["project","global"],"description":"project (default in a project) or global"}},"required":["note"]}`))
 	if cx := loadContContext(st.host.a.dir); len(cx.Skills) > 0 {
@@ -912,7 +920,7 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 	}
 	s.mu.Lock()
 	rest := s.Messages[cut:] // with anything added while the summary was written
-	s.Messages = append([]SMsg{{Role: "user", Content: "Summary of the work so far (it replaces the earlier log):\n\n" + text, At: time.Now()}}, rest...)
+	s.Messages = append([]SMsg{{Role: "user", Content: "Summary of the work so far (it replaces the earlier log):\n\n" + text + planText(s.Plan), At: time.Now()}}, rest...)
 	s.lastPrompt, s.lastPromptN = 0, 0
 	fitKept(s.Messages[1:], ctxTok)
 	s.mu.Unlock()
@@ -1139,6 +1147,8 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 				return codeDefinition(root, str("name"))
 			}
 			return codeReferences(root, str("name"))
+		case "update_plan":
+			return st.updatePlan(s, call.Args)
 		case "remember":
 			return remember(st.host.a.dir, root, str("scope"), str("note"))
 		case "use_skill":

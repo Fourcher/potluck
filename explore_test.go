@@ -62,3 +62,19 @@ func TestExploreToolsOnlyRead(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanSurvivesSummary(t *testing.T) {
+	p := []PlanStep{{Step: "read the config code", Done: true}, {Step: "add the setting"}}
+	got := planText(p)
+	if !strings.Contains(got, "[x] read the config code") || !strings.Contains(got, "[ ] add the setting") {
+		t.Fatalf("plan text: %q", got)
+	}
+	_, st := withFakeModel(t)
+	s := st.create(nil, Policy{})
+	if out, err := st.updatePlan(s, `{"steps":[{"step":"a","done":true},{"step":"b"}]}`); err != nil || !strings.Contains(out, "1 of 2") {
+		t.Fatalf("%q %v", out, err)
+	}
+	if _, err := st.updatePlan(s, `{"steps":[]}`); err == nil {
+		t.Fatal("an empty plan was taken")
+	}
+}
