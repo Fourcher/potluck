@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,6 +36,34 @@ const opOffloadMinCtx = 65536
 // 29k-word prompt it peaked at 3655 of 4096 MiB, 441 MiB free (2026-11-28). Counted back for
 // op-offload starts only; the margin above still applies in full.
 const opOffloadSlackMiB = 400
+
+// versionAtLeast compares dotted versions (1.13.0-dev2 counts as 1.13.0); an empty or
+// unreadable one is not at least anything.
+func versionAtLeast(v, want string) bool {
+	num := func(s string) (out [3]int, ok bool) {
+		s, _, _ = strings.Cut(s, "-")
+		parts := strings.Split(s, ".")
+		for i := 0; i < len(parts) && i < 3; i++ {
+			n, err := strconv.Atoi(parts[i])
+			if err != nil {
+				return out, false
+			}
+			out[i] = n
+		}
+		return out, s != ""
+	}
+	a, ok := num(v)
+	b, _ := num(want)
+	if !ok {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return a[i] > b[i]
+		}
+	}
+	return true
+}
 
 // measurer asks a computer's engine what a start would need (an interface so tests can
 // stand in for the engine).
@@ -90,9 +119,12 @@ func fitStart(measure measurer, node string, req StartHeadReq, auto bool, vision
 		placements = append(placements, allExperts)
 	}
 	keep := fitOutcome{Ctx: req.Ctx, UBatch: req.UBatch, ExpertCPU: req.ExpertCPU}
-	var cardExtra int64
+	var cardExtra, hostExtra int64
 	if req.MTP {
-		cardExtra = mtpCardMiB
+		// The predictor's own weights are not in the dry run either: without --spec-type the
+		// engine skips its layers (b12728 common/common.cpp:1725, common/fit.cpp:157).
+		cardExtra = mtpCardMiB + req.MTPCardMiB
+		hostExtra = req.MTPHostMiB
 	}
 	var plain *fitOutcome // the largest start that fits without op offload, while smaller ones are tried with it
 	first := true
@@ -112,6 +144,7 @@ sizes:
 		if plain != nil && c < opOffloadMinCtx {
 			break
 		}
+		hostOnly = false // decided again at each size, from that size's first try
 		for _, outCPU := range outs {
 			for _, experts := range placements {
 				for _, ub := range []int{0, 256, 128} {
@@ -129,19 +162,25 @@ sizes:
 						continue
 					}
 					first = false
+					res.Host.Self += hostExtra
 					card, host := shortParts(res, cardExtra, budget)
 					short := max(card, host)
 					log.Printf("fit on %s: ctx %d, batch %d, output on processor %v, %d expert layers in memory: card short %d MiB, memory %d MiB of %d lent (short %d MiB)",
 						node, c, ub, outCPU, len(experts), card, res.Host.Self, budget[hostBudget], host)
 					if short > 0 {
-						hostOnly = card == 0
+						if !outCPU && len(experts) == len(req.ExpertCPU) {
+							// Only the planned start says this: a try that moves every expert to
+							// memory is short there by its own doing, and must not rule out moving
+							// the output head (a review found a start that fits refused that way).
+							hostOnly = card == 0
+						}
 						if least == 0 || short < least {
 							least, leastHost = short, card == 0
 						}
 						continue
 					}
 					out := fitOutcome{Ctx: c, UBatch: ub, ExpertCPU: experts, OutputCPU: outCPU, Measured: true}
-					if len(experts) > 0 && len(req.Workers) == 0 {
+					if len(experts) > 0 && len(req.Workers) == 0 && req.OpOffloadOK {
 						// Can the card also read prompts with the experts kept in memory? With
 						// small experts that reads several times faster (see placementArgs); with
 						// large ones the room it reserves does not fit. A bigger batch first: the
@@ -164,6 +203,7 @@ sizes:
 							if err != nil {
 								break
 							}
+							ores.Host.Self += hostExtra
 							oc, oh := shortParts(ores, visionMiB+cardExtra-opOffloadSlackMiB, budget)
 							log.Printf("fit on %s: with op offload at batch %d, cache in 8 bits %v: card short %d MiB, memory short %d MiB", node, oub, o.KVValQ8, oc, oh)
 							if oc == 0 && oh == 0 {

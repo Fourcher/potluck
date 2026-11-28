@@ -60,9 +60,10 @@ type ModelInfo struct {
 	// MTP: the file carries the model's own next-word predictor (nextn layers, Qwen3.5/3.6),
 	// which the engine can use to guess a few words ahead and check them in one pass.
 	MTP      bool  `json:"mtp,omitempty"`
-	PlanCtx  int   `json:"-"` // the context size a plan is being made for
-	WorkSeen int64 `json:"-"` // the engine's own report of its working memory for this file and size, if known
-	KVKeyQ8  bool  `json:"-"` // plan with the cache's keys in 8 bits (llama.cpp -ctk q8_0), about a quarter smaller
+	NextN    int   `json:"nextN,omitempty"` // how many of the last layers are the predictor's
+	PlanCtx  int   `json:"-"`               // the context size a plan is being made for
+	WorkSeen int64 `json:"-"`               // the engine's own report of its working memory for this file and size, if known
+	KVKeyQ8  bool  `json:"-"`               // plan with the cache's keys in 8 bits (llama.cpp -ctk q8_0), about a quarter smaller
 	// FileSampling: the sampling settings the file itself carries (general.sampling.*), which
 	// the engine applies on its own (see sampling.go).
 	FileSampling map[string]bool `json:"-"`
@@ -420,7 +421,8 @@ func parseGGUFPart(buf []byte, fileSize int64, layersHint int) (*ModelInfo, erro
 		}
 		return 0
 	}
-	m.MTP = one("nextn_predict_layers") > 0
+	m.NextN = one("nextn_predict_layers")
+	m.MTP = m.NextN > 0
 	m.KVHeads = ints("attention.head_count_kv")
 	if len(m.KVHeads) == 0 {
 		m.KVHeads = ints("attention.head_count")

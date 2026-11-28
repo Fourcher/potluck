@@ -1624,6 +1624,34 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		// Every hardware thread except where it measured slower: the disk in play, or pooled with
 		// whole layers on the head's processor (see threadsFor).
 		AllThreads: plan.Overflow == 0 && !(!plan.Solo && len(plan.Shares) > 0 && plan.Shares[0].CPULayers > 0)}
+	if req.MTP && info.NextN > 0 && !plan.Stream {
+		// The predictor's layers (the file's last NextN): their experts stay in memory like the
+		// others' when the plan keeps experts there, and the rest goes where the layers go.
+		for l := max(0, info.Layers-info.NextN); l < info.Layers && l < len(info.LayerBytes); l++ {
+			eb := info.expertBytes(l)
+			trunk := info.LayerBytes[l] - eb
+			if eb > 0 && len(req.ExpertCPU) > 0 {
+				if !slices.Contains(req.ExpertCPU, l) {
+					req.ExpertCPU = append(slices.Clone(req.ExpertCPU), l)
+				}
+				req.MTPHostMiB += eb >> 20
+			} else if ngl > 0 {
+				req.MTPCardMiB += eb >> 20
+			} else {
+				req.MTPHostMiB += eb >> 20
+			}
+			if ngl > 0 {
+				req.MTPCardMiB += trunk >> 20
+			} else {
+				req.MTPHostMiB += trunk >> 20
+			}
+		}
+	}
+	h.mu.Lock()
+	if n := h.nodes[plan.Head]; n != nil {
+		req.OpOffloadOK = versionAtLeast(n.Info.Version, "1.13.0")
+	}
+	h.mu.Unlock()
 	// Check the start against the engine's own report of what it will allocate on each device
 	// (this computer's cards, and each helper's share through its engine), and shrink the
 	// prompt batch or the conversation memory until it truly fits.

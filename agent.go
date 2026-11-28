@@ -382,6 +382,12 @@ type (
 		OpOffload bool `json:"opOffload,omitempty"`
 		// MTP: guess words ahead with the model's own predictor (--spec-type draft-mtp).
 		MTP bool `json:"mtp,omitempty"`
+		// Main only, not sent: what the predictor's layers add on the card and in memory
+		// (the engine's dry run leaves them out, see fitStart), and whether the computer's
+		// Potluck knows op offload (1.13 and later; an older one would ignore it but still
+		// take the larger prompt batch tried with it).
+		MTPCardMiB, MTPHostMiB int64 `json:"-"`
+		OpOffloadOK            bool  `json:"-"`
 		// Stream: run the model with InferSSD, streaming experts from this computer's disk,
 		// instead of llama.cpp.
 		Stream bool `json:"stream,omitempty"`

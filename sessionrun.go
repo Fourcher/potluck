@@ -105,9 +105,10 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 	surveyCtx, endSurvey := context.WithCancel(ctx)
 	defer endSurvey()
 	found := st.startSurvey(surveyCtx, s)
-	cuts := 0    // answers in a row cut off at the length limit
-	retries := 0 // model failures in a row (waitForModel)
-	shrinks := 0 // retries of one step with its newest results cut to fit
+	surveyLeft := cap(found) // reports still on their way (each crew member sends one)
+	cuts := 0                // answers in a row cut off at the length limit
+	retries := 0             // model failures in a row (waitForModel)
+	shrinks := 0             // retries of one step with its newest results cut to fit
 	for steps := 0; ; steps++ {
 		if ctx.Err() != nil {
 			return
@@ -117,7 +118,7 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			return
 		}
 		st.takeInbox(s)
-		takeFound(st, s, found)
+		surveyLeft -= takeFound(st, s, found)
 		if err := st.takeModel(ctx, s); err != nil {
 			return
 		}
@@ -159,6 +160,12 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 		if len(msg.Calls) == 0 {
 			if st.hasInbox(s) {
 				continue // the person wrote meanwhile: answer that too
+			}
+			if surveyLeft > 0 {
+				surveyLeft-- // whether it came or the wait ended, stop waiting for this one
+				if awaitFound(ctx, st, s, found) {
+					continue
+				}
 			}
 			s.mu.Lock()
 			review := s.Mode == "review"

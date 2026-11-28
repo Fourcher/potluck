@@ -85,17 +85,39 @@ func (st *sessionStore) startSurvey(ctx context.Context, s *Session) chan survey
 	return out
 }
 
-// takeFound adds the reports that have arrived to the conversation.
-func takeFound(st *sessionStore, s *Session, found chan surveyReport) {
+// takeFound adds the reports that have arrived to the conversation, and says how many.
+func takeFound(st *sessionStore, s *Session, found chan surveyReport) int {
 	if found == nil {
-		return
+		return 0
 	}
+	n := 0
 	for {
 		select {
 		case r := <-found:
 			st.addMsg(s, SMsg{Role: "user", Content: r.text})
+			n++
 		default:
-			return
+			return n
 		}
 	}
+}
+
+// surveyLateWait is how long a task that ends its turn waits for a crew report still on its
+// way: the model may stop to wait for them (it was told they would come), and ending the run
+// would cancel the crew's work and leave the task with no answer.
+var surveyLateWait = 20 * time.Minute
+
+// awaitFound waits for one more report (or the wait's end) and adds it, with a note asking
+// for the answer again, corrected if the report changes it.
+func awaitFound(ctx context.Context, st *sessionStore, s *Session, found chan surveyReport) bool {
+	t := time.NewTimer(surveyLateWait)
+	defer t.Stop()
+	select {
+	case r := <-found:
+		st.addMsg(s, SMsg{Role: "user", Content: r.text + "\n\n(This report arrived after your last message. Use it to finish the task: if you had already answered, give the full answer again, corrected where the report changes it.)"})
+		return true
+	case <-t.C:
+	case <-ctx.Done():
+	}
+	return false
 }

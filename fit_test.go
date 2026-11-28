@@ -255,7 +255,7 @@ func TestFitStartOpOffloadOnlyWhenItFits(t *testing.T) {
 			}
 			return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: self}}, Host: DevMem{Name: "Host"}}, nil
 		}
-		got := fitStart(measure, "m", StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0, 1}}, false, 0, nil, nil)
+		got := fitStart(measure, "m", StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0, 1}, OpOffloadOK: true}, false, 0, nil, nil)
 		if got.OpOffload != tc.want || (tc.want && got.UBatch != 1024) || (!tc.want && got.UBatch != 0) {
 			t.Fatalf("extra %d: got %+v", tc.extra, got)
 		}
@@ -283,7 +283,7 @@ func TestFitStartAutoTradesSizeForOpOffload(t *testing.T) {
 			}
 			return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: self}}, Host: DevMem{Name: "Host"}}, nil
 		}
-		got := fitStart(measure, "m", StartHeadReq{Ctx: 262144, NGL: 999, ExpertCPU: []int{0, 1}}, true, 0, nil, nil)
+		got := fitStart(measure, "m", StartHeadReq{Ctx: 262144, NGL: 999, ExpertCPU: []int{0, 1}, OpOffloadOK: true}, true, 0, nil, nil)
 		if got.Ctx != tc.wantCtx || got.OpOffload != tc.wantOp {
 			t.Fatalf("extra %d: got %+v", tc.extra, got)
 		}
@@ -301,11 +301,56 @@ func TestFitStartOpOffloadWithCacheInEightBits(t *testing.T) {
 		}
 		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: self}}, Host: DevMem{Name: "Host"}}, nil
 	}
-	got := fitStart(measure, "m", StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0}}, false, 0, nil, nil)
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0}, OpOffloadOK: true}, false, 0, nil, nil)
 	if !got.OpOffload || !got.KVValQ8 || got.UBatch != 1024 {
 		t.Fatalf("got %+v", got)
 	}
 	if a := strings.Join(placementArgs(999, []int{0}, false, true, true), " "); !strings.Contains(a, "-ctk q8_0") || !strings.Contains(a, "-ctv q8_0") {
 		t.Fatalf("args %s", a)
+	}
+}
+
+func TestFitStartEveryExpertShortInMemoryDoesNotBlockOutputHead(t *testing.T) {
+	// The planned start is 125 MiB short on the card; every expert in memory frees the card but
+	// is 740 MiB short in memory; the output head on the processor fits both (review, 2026-11-28).
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		card, host := int64(3100), int64(20000)
+		if len(r.ExpertCPU) > 1 {
+			card, host = 2000, 22000
+		}
+		if r.OutputCPU {
+			card, host = card-400, host+362
+		}
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3359, Self: card}}, Host: DevMem{Name: "Host", Self: host}}, nil
+	}
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 16384, NGL: 999, ExpertCPU: []int{0}}, true, 0, []int{0, 1, 2}, map[string]int64{hostBudget: 21260})
+	if !got.Measured || got.Short > 0 || !got.OutputCPU || got.Ctx != 16384 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestFitStartNoOpOffloadForOlderComputer(t *testing.T) {
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: 2000}}, Host: DevMem{Name: "Host"}}, nil
+	}
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0}}, false, 0, nil, nil)
+	if got.OpOffload || got.UBatch != 0 {
+		t.Fatalf("a computer before 1.13 ignores op offload but would take the batch: %+v", got)
+	}
+	for v, want := range map[string]bool{"1.13.0": true, "1.13.0-dev22": true, "1.12.0": false, "": false, "2.0": true, "1.9.9": false} {
+		if versionAtLeast(v, "1.13.0") != want {
+			t.Fatalf("versionAtLeast(%q)", v)
+		}
+	}
+}
+
+func TestFitStartCountsPredictorLayers(t *testing.T) {
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: 2400}}, Host: DevMem{Name: "Host", Self: 20000}}, nil
+	}
+	req := StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0}, MTP: true, MTPCardMiB: 300, MTPHostMiB: 500}
+	got := fitStart(measure, "m", req, false, 0, nil, map[string]int64{hostBudget: 20300})
+	if got.Short <= 0 || !got.HostShort {
+		t.Fatalf("the predictor's experts in memory should not fit: %+v", got)
 	}
 }
