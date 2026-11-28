@@ -988,12 +988,12 @@ func (h *Host) runtimeSpec(info NodeInfo, isHead bool) (RuntimeSpec, error) {
 
 // ---------- planning ----------
 
-// offer is how much memory a computer lends, after its pedal and a safety reserve.
+// offer is how much memory a computer lends, after its pedal and a safety reserve: an
+// eighth of its memory, at least 1.5 GB and at most 3 GB. Past 24 GB an eighth is more than
+// the system needs: Monolith (32 GB) was refused Inkling 2 Q6_K 130 MB short with 4 GB kept
+// free, yet ran it for hours that morning with about 3 GB free and no low-memory warning.
 func offer(info NodeInfo, held int64) (cpu, gpu int64, unified bool) {
-	reserve := int64(info.RAMTotal / 8)
-	if reserve < 1536<<20 {
-		reserve = 1536 << 20
-	}
+	reserve := min(max(int64(info.RAMTotal/8), 1536<<20), 3<<30)
 	avail := int64(info.RAMAvail) + held
 	if avail > int64(info.RAMTotal) {
 		avail = int64(info.RAMTotal)
