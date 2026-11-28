@@ -81,6 +81,11 @@ func (h *Host) CrewList() []CrewMember {
 	for _, c := range h.crew {
 		out = append(out, *c)
 	}
+	for name, r := range h.crew {
+		if !slices.ContainsFunc(out, func(c CrewMember) bool { return c.Name == name }) {
+			out = append(out, *r)
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
@@ -111,6 +116,10 @@ func (h *Host) StartCrew(name, node string, model ModelRef, ctxSize int) (string
 	if n.Role != "" && h.cluster.Phase != "idle" {
 		h.mu.Unlock()
 		return "", fmt.Errorf("%s is busy with the main model; pick another computer or stop the main model first", n.Info.Name)
+	}
+	if why := n.Info.throttled(); why != "" {
+		h.mu.Unlock()
+		return "", errors.New(why)
 	}
 	if name == "" {
 		name = n.Info.Name + "-" + strings.TrimSuffix(model.File, ".gguf")
@@ -178,6 +187,29 @@ func (h *Host) startCrew(ctx context.Context, c *CrewMember) error {
 		return fmt.Errorf("could not read the model: %w", err)
 	}
 	info.PlanCtx = c.Ctx
+	// An engine of this name may still be running on that computer from before Potluck
+	// restarted here (extra engines outlive the main computer's Potluck). The same model at
+	// the same size is taken over as it is; anything else is stopped first, so its memory is
+	// not counted against the new one (seen 2026-11-27: both crew members refused on restore,
+	// 1.7 and 2.2 GB short, while their old engines held that memory).
+	var old AuxStatus
+	if h.call(c.Node, "aux_status", map[string]string{"name": c.Name}, &old, 20*time.Second) == nil && old.Running {
+		if old.Ready && old.File == model.File && (old.Ctx == c.Ctx || old.Ctx == 0) && current() {
+			h.mu.Lock()
+			var kv int64
+			for _, b := range info.ContextBytes(c.Ctx) {
+				kv += b
+			}
+			c.Model, c.bytes = model, info.FileSize+kv
+			h.mu.Unlock()
+			return nil
+		}
+		h.crewNote(c, "Stopping the engine left from before")
+		_ = h.call(c.Node, "stop_aux", map[string]string{"name": c.Name}, nil, 30*time.Second)
+		if !h.waitFreed(ctx, c.Node, old.Name) {
+			return errCrewStopped
+		}
+	}
 	var pn *PlanNode
 	for _, x := range h.planNodes() {
 		if x.ID == c.Node {
@@ -288,7 +320,29 @@ func (h *Host) StopCrew(name string) error {
 	if c == nil {
 		return errors.New("no crew member by that name")
 	}
-	return h.call(c.Node, "stop_aux", map[string]string{"name": c.Name}, nil, 30*time.Second)
+	if err := h.call(c.Node, "stop_aux", map[string]string{"name": c.Name}, nil, 30*time.Second); err != nil {
+		// Seen 2026-11-28: a stop that met a dropped connection was forgotten here while the
+		// engine kept running on the computer, holding 4 GB. Keep asking until it answers.
+		go h.retryStopAux(c.Node, c.Name)
+	}
+	return nil
+}
+
+// retryStopAux keeps asking a computer to stop a crew engine, every 20 seconds for up to an
+// hour, unless a member of that name is started again meanwhile.
+func (h *Host) retryStopAux(node, name string) {
+	for i := 0; i < 180; i++ {
+		time.Sleep(20 * time.Second)
+		h.mu.Lock()
+		_, again := h.crew[name]
+		h.mu.Unlock()
+		if again {
+			return
+		}
+		if h.call(node, "stop_aux", map[string]string{"name": name}, nil, 30*time.Second) == nil {
+			return
+		}
+	}
 }
 
 // crewChatModels lists running crew members for the chat's model menu and /v1/models.
@@ -400,4 +454,61 @@ func (h *Host) crewKeep() {
 		}
 		time.Sleep(30 * time.Second)
 	}
+}
+
+// waitFreed waits (up to a minute) until a stopped engine is gone and the computer has
+// reported its memory since, so the next plan sees that memory as free.
+func (h *Host) waitFreed(ctx context.Context, node, name string) bool {
+	gone := time.Time{}
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(2 * time.Second):
+		}
+		if gone.IsZero() {
+			var st AuxStatus
+			if h.call(node, "aux_status", map[string]string{"name": name}, &st, 20*time.Second) == nil && !st.Running {
+				gone = time.Now()
+			}
+			continue
+		}
+		h.mu.Lock()
+		n := h.nodes[node]
+		fresh := n != nil && n.LastSeen.After(gone.Add(time.Second))
+		h.mu.Unlock()
+		if fresh {
+			return true
+		}
+	}
+	return true
+}
+
+// crewRoster is the crew as the person set it up (the saved members), whether or not each is
+// running this minute. A task's instructions and tools list it: built from who happened to
+// be running, they changed when a member finished loading part-way through a task, and the
+// engine then had to read the whole conversation again (its saved reading starts with them).
+func (h *Host) crewRoster() []CrewMember {
+	if h.cfg == nil {
+		return h.CrewList()
+	}
+	saved := h.cfg.Get().Crew
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []CrewMember
+	for _, s := range saved {
+		c := CrewMember{Name: s.Name, Node: s.Node, Model: s.Model, Ctx: s.Ctx}
+		if n := h.nodes[s.Node]; n != nil {
+			c.NodeName = n.Info.Name
+		}
+		if r := h.crew[s.Name]; r != nil {
+			c.NodeName, c.Phase = r.NodeName, r.Phase
+		}
+		if c.NodeName == "" {
+			c.NodeName = "another computer"
+		}
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }

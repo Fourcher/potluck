@@ -126,7 +126,11 @@ func TestGitUndoKeepsThePersonsWork(t *testing.T) {
 	}
 	_, st := withFakeModel(t)
 	dir := t.TempDir()
-	git := func(a ...string) { c := exec.Command("git", append([]string{"-C", dir}, a...)...); c.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t"); _ = c.Run() }
+	git := func(a ...string) {
+		c := exec.Command("git", append([]string{"-C", dir}, a...)...)
+		c.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		_ = c.Run()
+	}
 	git("init", "-q", "-b", "main")
 	_ = os.MkdirAll(filepath.Join(dir, "config"), 0o755)
 	_ = os.WriteFile(filepath.Join(dir, "config", "app.json"), []byte("{}\n"), 0o644)

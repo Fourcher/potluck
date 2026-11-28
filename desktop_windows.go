@@ -129,6 +129,7 @@ func winUninstall() {
 	_ = os.Remove(filepath.Join(os.Getenv("APPDATA"), `Microsoft\Windows\Start Menu\Programs\Potluck.lnk`))
 	_ = os.Remove(filepath.Join(os.Getenv("USERPROFILE"), `Desktop\Potluck.lnk`))
 	_ = registry.DeleteKey(registry.CURRENT_USER, uninstallKey)
+	_ = setAutostart(false, "") // no start at login for a program that is gone
 	// The program can't delete itself while it runs: a moment after it quits, cmd does it.
 	// cmd.exe reads its command line itself, so it is passed exactly as written: Go's usual
 	// argument quoting would garble the quoted folder name.
@@ -185,6 +186,12 @@ func winRun(ui string) {
 			}()
 		}, nil)
 	}()
+	// Started at login (autostart_windows.go adds --no-browser): just the icon by the clock.
+	for _, a := range os.Args[1:] {
+		if a == "--no-browser" || a == "-no-browser" {
+			return
+		}
+	}
 	time.Sleep(700 * time.Millisecond)
 	winShow(ui)
 }

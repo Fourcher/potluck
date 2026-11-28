@@ -80,9 +80,7 @@ func (h *Host) EnsureHelper() {
 	gen := h.helperGen
 	h.helperMu.Unlock()
 	go func() {
-		if old != "" {
-			_ = h.call(old, "stop_aux", nil, nil, 20*time.Second) // before a new start, maybe there
-		}
+		h.stopHelperEngines(old) // before a new start: any helper engine left anywhere
 		err := h.startHelper(gen)
 		h.helperMu.Lock()
 		if err != nil && h.helperGen == gen {
@@ -118,13 +116,13 @@ func (h *Host) pickHelperNode(need int64) (string, string, error) {
 		free     int64
 		head     bool
 	}
-	headChoice := ""
+	headChoice, lastHead := "", ""
 	if h.cfg != nil {
-		headChoice = h.cfg.Get().HeadChoice
+		headChoice, lastHead = h.cfg.Get().HeadChoice, h.cfg.Get().LastHead
 	}
 	var cs []cand
 	for id, n := range h.nodes {
-		if !n.Online || !n.Info.Limits.ActiveNow(now) {
+		if !n.Online || !n.Info.Limits.ActiveNow(now) || n.Info.throttled() != "" {
 			continue
 		}
 		free := int64(n.Info.RAMAvail)
@@ -133,7 +131,10 @@ func (h *Host) pickHelperNode(need int64) (string, string, error) {
 		}
 		// "busy": anything to do with the main model (running it, holding part of it, or chosen
 		// to run it) or a crew member, so the helper never crowds them.
-		busy := (id == h.cluster.Head && h.cluster.Phase != "idle") || n.Role != "" || n.Held > 0 || id == headChoice || h.crewReserveLocked(id) > 0
+		// The computer the main model last ran on counts too, running or not: the helper put
+		// there while the model was stopped took the 1.4 GB its next start needed (seen on
+		// Monolith 2026-11-27: the conversation memory fell from 16,384 to 8,192 tokens).
+		busy := id == h.cluster.Head || id == h.lastSolo || id == lastHead || n.Role != "" || n.Held > 0 || id == headChoice || h.crewReserveLocked(id) > 0
 		cs = append(cs, cand{id, n.Info.Name, free, busy})
 	}
 	if len(cs) == 0 {
@@ -264,8 +265,27 @@ func (h *Host) StopHelper() {
 	h.helper = helperState{Phase: "off"}
 	h.helperGen++ // a setup still running stops at its next step
 	h.helperMu.Unlock()
-	if node != "" {
-		_ = h.call(node, "stop_aux", nil, nil, 20*time.Second)
+	h.stopHelperEngines(node)
+}
+
+// stopHelperEngines stops the helper's engine on every connected computer except keep. An
+// engine started by an earlier run of Potluck here is not known to this one, and outlives
+// it: seen 2026-11-27 on Monolith, a helper from before a restart held 1.4 GB that the main
+// model's start needed, while this Potluck said the helper was off.
+func (h *Host) stopHelperEngines(keep string) {
+	h.mu.Lock()
+	var ids []string
+	for id, n := range h.nodes {
+		if n.Online && id != keep {
+			ids = append(ids, id)
+		}
+	}
+	h.mu.Unlock()
+	for _, id := range ids {
+		_ = h.call(id, "stop_aux", nil, nil, 20*time.Second)
+	}
+	if keep != "" {
+		_ = h.call(keep, "stop_aux", nil, nil, 20*time.Second)
 	}
 }
 

@@ -37,6 +37,25 @@ var (
 // faster, DSpark drafts supported. Measured on LLMOS: same writing speed (5.9 words/s).
 const engineTag = "b12728"
 
+// engineDigests are the SHA-256 sums of the engine files Potluck installs, for engineTag.
+// Each was checked on 2026-11-26 against llama.cpp's signed build record (GitHub artifact
+// attestation from its own release-publish workflow, `gh attestation verify --repo
+// ggml-org/llama.cpp`), so they are the files llama.cpp's own build made. Kept here, a file
+// changed on GitHub later is refused rather than trusted because GitHub lists its new sum.
+// Update them with engineTag.
+var engineDigests = map[string]string{
+	"llama-b12728-bin-macos-arm64.tar.gz":       "001140842db7fa5253e57f891c14db5377937faf07d955a2646b471df0e7d9bd",
+	"llama-b12728-bin-macos-x64.tar.gz":         "817b0faa91432ff32ccd6895a7b11a19f0d6ee57d3800c75e93c7d78265c1a9d",
+	"llama-b12728-bin-ubuntu-arm64.tar.gz":      "fd00c6490374e11509e22feebfeb3e576662736a18c1ce56b190e388c2e7b003",
+	"llama-b12728-bin-ubuntu-x64.tar.gz":        "7c8d787ff15384423d6742a42fad8e7e453d61b94a9c4cd85296e800d538b178",
+	"llama-b12728-bin-ubuntu-vulkan-x64.tar.gz": "99b1a7a54829fa53964c5db6ab34c5f9a7734fb8029506e55bf3d04e24ba4979",
+	"llama-b12728-bin-win-cpu-arm64.zip":        "c4babfa1a8ba38b7a86f3719c7254cf15b918eca81179b1a0c76a23779d3985a",
+	"llama-b12728-bin-win-cpu-x64.zip":          "a8ace09d44bb10e2617268c55c3f2db0e0adeedd9c1ba722969920665a3ae698",
+	"llama-b12728-bin-win-vulkan-x64.zip":       "d95e91824e3efc5a0de2746ba09a99700e9b81e741573e0b7ffbe404e500257d",
+	"llama-b12728-bin-win-cuda-12.4-x64.zip":    "85b6e332ed7b40fd7a240ac7f32c4f1a29e9ddf6b52853925a215fda23ef24b3",
+	"cudart-llama-bin-win-cuda-12.4-x64.zip":    "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+}
+
 // For trying a build next to a Potluck that is already running: POTLUCK_PORT_OFFSET=100
 // moves every port up by 100. Computers only find each other with the same offset.
 func init() {
@@ -140,7 +159,18 @@ type Host struct {
 	pausedInfo *ModelInfo
 	pausedCtx  int
 	pauseWhy   string
-	stale      bool // limits changed on a computer that is part of the running model
+	// retry: a model the watcher restarted whose start failed for a passing reason (seen: the
+	// main computer's name lookups failing for a minute, which left a 12-hour task run with no
+	// model). It is tried again, waiting longer each time, until it runs or someone starts or
+	// stops a model. The guard's out-of-memory stops are never retried.
+	retry     *ModelRef
+	retryCtx  int
+	retryAt   time.Time
+	retryWait time.Duration
+	// infoCache: each model's blueprint as first read, by address and checksum, so a restart
+	// does not need the internet.
+	infoCache map[string]ModelInfo
+	stale     bool // limits changed on a computer that is part of the running model
 
 	lastUse    time.Time // the last request to the model
 	asleep     *ModelRef // let go after being unused for a while; the next request loads it
@@ -544,11 +574,18 @@ func (h *Host) inventoryLoop() {
 				ids = append(ids, id)
 			}
 		}
+		running := h.cluster.Phase == "running"
 		h.mu.Unlock()
 		for _, id := range ids {
 			go h.refreshNode(id)
 		}
-		time.Sleep(6 * time.Second)
+		// While a model runs, every check reads each computer's hardware (nvidia-smi and the
+		// like) on processors busy writing the answer: half a minute is fresh enough then.
+		if running {
+			time.Sleep(30 * time.Second)
+		} else {
+			time.Sleep(6 * time.Second)
+		}
 	}
 }
 
@@ -753,6 +790,12 @@ func (h *Host) watchLoop() {
 		h.mu.Lock()
 		phase, model, ctxSize, info := h.cluster.Phase, h.cluster.Model, h.lastCtx, h.lastInfo
 		paused, pInfo, pCtx := h.paused, h.pausedInfo, h.pausedCtx
+		if phase == "running" {
+			h.retry, h.retryWait = nil, 0
+		}
+		retry, retryCtx := h.retry, h.retryCtx
+		retryNow := retry != nil && phase == "error" && h.guardWhy == "" && !now.Before(h.retryAt) &&
+			!lastingFailure(h.cluster.Error)
 		var gone []string
 		if phase == "running" {
 			for _, n := range h.nodes {
@@ -768,7 +811,7 @@ func (h *Host) watchLoop() {
 			why := strings.Join(gone, " and ") + " stopped lending"
 			h.Stop()
 			if info != nil && h.planFor(info, h.soloChoice(), model.Node).Fits {
-				_ = h.Start(*model, ctxSize, h.soloChoice())
+				h.autoStart(*model, ctxSize)
 			} else {
 				h.mu.Lock()
 				h.paused, h.pauseWhy = model, why+". The model no longer fits on the computers that are left; it will start again by itself when they are back."
@@ -777,10 +820,35 @@ func (h *Host) watchLoop() {
 			}
 		case paused != nil && phase == "idle" && pInfo != nil:
 			if h.planFor(pInfo, h.soloChoice(), paused.Node).Fits {
-				_ = h.Start(*paused, pCtx, h.soloChoice())
+				h.autoStart(*paused, pCtx)
 			}
+		case retryNow:
+			h.autoStart(*retry, retryCtx)
 		}
 	}
+}
+
+// autoStart is a start the watcher makes on its own: if it fails for a passing reason it is
+// tried again by itself, after 30 seconds, then twice as long each time, up to 10 minutes.
+func (h *Host) autoStart(m ModelRef, ctxSize int) {
+	h.mu.Lock()
+	wait := h.retryWait // Start resets it (a person's start begins afresh); the watcher's own carry on
+	h.mu.Unlock()
+	if h.Start(m, ctxSize, h.soloChoice()) != nil { // clears any earlier retry
+		return // refused (another start is under way, say): nothing of the watcher's to retry
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.retryWait = min(max(wait*2, 30*time.Second), 10*time.Minute)
+	h.retry, h.retryCtx, h.retryAt = &m, ctxSize, time.Now().Add(h.retryWait)
+}
+
+// lastingFailure says whether a start failed for a reason that trying again will not change:
+// the model does not fit (in memory, or at all), so restarting every 10 minutes would only stop
+// and re-measure every computer each time.
+func lastingFailure(err string) bool {
+	e := strings.ToLower(err)
+	return strings.Contains(e, "memory") || strings.Contains(e, "does not fit")
 }
 
 func (h *Host) soloChoice() string {
@@ -849,7 +917,13 @@ func (h *Host) engineAssets(tag string) (map[string]Asset, error) {
 	}
 	m := map[string]Asset{}
 	for _, a := range rel.Assets {
-		m[a.Name] = Asset{Name: a.Name, URL: a.URL, SHA256: strings.TrimPrefix(a.Digest, "sha256:"), Size: a.Size}
+		sum := strings.TrimPrefix(a.Digest, "sha256:")
+		if want, ok := engineDigests[a.Name]; ok && tag == engineTag && sum != want {
+			// The file on GitHub is not the one this Potluck was made and checked with.
+			_ = os.Remove(cache)
+			return nil, fmt.Errorf("the AI engine file %s on GitHub has changed since this version of Potluck was made, so it is not used. Update Potluck", a.Name)
+		}
+		m[a.Name] = Asset{Name: a.Name, URL: a.URL, SHA256: sum, Size: a.Size}
 	}
 	h.mu.Lock()
 	h.release = m
@@ -927,12 +1001,12 @@ func (h *Host) runtimeSpec(info NodeInfo, isHead bool) (RuntimeSpec, error) {
 
 // ---------- planning ----------
 
-// offer is how much memory a computer lends, after its pedal and a safety reserve.
+// offer is how much memory a computer lends, after its pedal and a safety reserve: an
+// eighth of its memory, at least 1.5 GB and at most 3 GB. Past 24 GB an eighth is more than
+// the system needs: Monolith (32 GB) was refused Inkling 2 Q6_K 130 MB short with 4 GB kept
+// free, yet ran it for hours that morning with about 3 GB free and no low-memory warning.
 func offer(info NodeInfo, held int64) (cpu, gpu int64, unified bool) {
-	reserve := int64(info.RAMTotal / 8)
-	if reserve < 1536<<20 {
-		reserve = 1536 << 20
-	}
+	reserve := min(max(int64(info.RAMTotal/8), 1536<<20), 3<<30)
 	avail := int64(info.RAMAvail) + held
 	if avail > int64(info.RAMTotal) {
 		avail = int64(info.RAMTotal)
@@ -1021,7 +1095,24 @@ func (h *Host) planNodes() []PlanNode {
 // already has the file.
 func (h *Host) modelInfo(ctx context.Context, m *ModelRef) (*ModelInfo, error) {
 	if m.Source != "local" {
-		return fetchModelHeaders(ctx, m)
+		key := m.URL + "|" + m.SHA256 + "|" + strconv.Itoa(len(m.Parts))
+		h.mu.Lock()
+		c, ok := h.infoCache[key]
+		h.mu.Unlock()
+		if ok {
+			return &c, nil // a copy: start adds this run's sizes to what it is given
+		}
+		info, err := fetchModelHeaders(ctx, m)
+		if err != nil {
+			return nil, err
+		}
+		h.mu.Lock()
+		if h.infoCache == nil {
+			h.infoCache = map[string]ModelInfo{}
+		}
+		h.infoCache[key] = *info
+		h.mu.Unlock()
+		return info, nil
 	}
 	var info ModelInfo
 	if err := h.call(m.Node, "read_header", map[string]string{"file": m.File}, &info, 2*time.Minute); err != nil {
@@ -1184,6 +1275,7 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 	// Claim the start before letting go of the lock, so a second start (a click, the
 	// watcher, a phone) is turned away instead of running alongside this one.
 	running := h.cluster.Phase == "running"
+	h.retry, h.retryWait = nil, 0 // what runs now was chosen; the watcher sets it again for its own restarts
 	if h.cancel != nil {
 		h.cancel()
 	}
@@ -1201,12 +1293,14 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 	h.cluster = ClusterState{Phase: "starting", Model: &model, Since: time.Now()}
 	h.mu.Unlock()
 	waitStart(prev)
+	// Stop any old model and wait until its engines have exited, then read every computer's
+	// free memory afresh: planning on the last report would count the old model as still
+	// there (seen: a 23.5 GB model planned to read 34 GB from disk on a computer with 27 GB
+	// free). Also when nothing is known to run: an engine from before this Potluck restarted
+	// can still be there (seen 2026-11-27: Monolith planned with nothing to lend, so the
+	// conversation memory fell from 16,384 to 8,192 tokens). Helpers' engines are left alone.
+	h.stopAll()
 	if running {
-		// Stop the old model and wait until its engines have exited, then read every
-		// computer's free memory afresh: planning on the last report would count the old
-		// model as still there (seen: a 23.5 GB model planned to read 34 GB from disk on a
-		// computer with 27 GB free).
-		h.stopAll()
 		h.mu.Lock()
 		h.vision = false
 		h.mu.Unlock()
@@ -1235,7 +1329,9 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 		}
 		if err == nil {
 			h.cluster.Phase = "running"
+			head := h.cluster.Head
 			h.mu.Unlock()
+			h.cfg.Update(func(c *Config) { c.LastHead = head })
 			return
 		}
 		// Clean up while still busy, so no new start runs into this one's stopAll.
@@ -1524,10 +1620,38 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 	}
 	h.mu.Unlock()
 	req := StartHeadReq{File: model.File, Vision: model.Vision, HFKey: currentHFKey(), Workers: plan.WorkerOrder, NGL: ngl, Split: plan.TensorSplit, Ctx: ctxSize, RPCDevices: rpcDevs, Stream: plan.Stream, DenseBytes: info.denseBytes(), KVKeyQ8: plan.KVKeyQ8,
-		ExpertCPU: plan.ExpertCPU, Sampling: samplingArgs(info),
+		ExpertCPU: plan.ExpertCPU, Sampling: samplingArgs(info), MTP: info.MTP && !plan.Stream,
 		// Every hardware thread except where it measured slower: the disk in play, or pooled with
 		// whole layers on the head's processor (see threadsFor).
 		AllThreads: plan.Overflow == 0 && !(!plan.Solo && len(plan.Shares) > 0 && plan.Shares[0].CPULayers > 0)}
+	if req.MTP && info.NextN > 0 && !plan.Stream {
+		// The predictor's layers (the file's last NextN): their experts stay in memory like the
+		// others' when the plan keeps experts there, and the rest goes where the layers go.
+		for l := max(0, info.Layers-info.NextN); l < info.Layers && l < len(info.LayerBytes); l++ {
+			eb := info.expertBytes(l)
+			trunk := info.LayerBytes[l] - eb
+			if eb > 0 && len(req.ExpertCPU) > 0 {
+				if !slices.Contains(req.ExpertCPU, l) {
+					req.ExpertCPU = append(slices.Clone(req.ExpertCPU), l)
+				}
+				req.MTPHostMiB += eb >> 20
+			} else if ngl > 0 {
+				req.MTPCardMiB += eb >> 20
+			} else {
+				req.MTPHostMiB += eb >> 20
+			}
+			if ngl > 0 {
+				req.MTPCardMiB += trunk >> 20
+			} else {
+				req.MTPHostMiB += trunk >> 20
+			}
+		}
+	}
+	h.mu.Lock()
+	if n := h.nodes[plan.Head]; n != nil {
+		req.OpOffloadOK = versionAtLeast(n.Info.Version, "1.13.0")
+	}
+	h.mu.Unlock()
 	// Check the start against the engine's own report of what it will allocate on each device
 	// (this computer's cards, and each helper's share through its engine), and shrink the
 	// prompt batch or the conversation memory until it truly fits.
@@ -1555,7 +1679,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 			}
 		}
 		f := fitStart(h.measureOn, plan.Head, req, auto, visionMiB, allExperts, budget)
-		req.Ctx, req.UBatch, req.VisionCPU, req.ExpertCPU = f.Ctx, f.UBatch, f.VisionCPU, f.ExpertCPU
+		req.Ctx, req.UBatch, req.VisionCPU, req.ExpertCPU, req.OutputCPU, req.OpOffload, req.KVValQ8 = f.Ctx, f.UBatch, f.VisionCPU, f.ExpertCPU, f.OutputCPU, f.OpOffload, f.KVValQ8
 		if f.Ctx != ctxSize {
 			ctxSize = f.Ctx
 			h.mu.Lock()
@@ -1564,6 +1688,11 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 			h.mu.Unlock()
 		}
 		h.setProgress(plan.Head, ProgressNote{Msg: f.Note})
+		if f.Measured && f.Short > 0 && f.HostShort {
+			err := fmt.Errorf("it does not fit in %s's memory: the AI engine needs %s more than Potluck lends there (it keeps an eighth of the memory, at most 3 GB, free for the system). Choose a smaller version of the model or add a computer", h.nodeName(plan.Head), humanBytes(f.Short<<20))
+			done(err)
+			return err
+		}
 		if f.Measured && f.Short > 0 {
 			err := fmt.Errorf("it does not fit: the AI engine needs %s more than there is at the smallest size tried. Choose a smaller conversation size (or Auto), a smaller version of the model, or add a computer", humanBytes(f.Short<<20))
 			done(err)
@@ -1727,6 +1856,7 @@ func (h *Host) Stop() {
 		h.cancel = nil
 	}
 	h.paused, h.pausedInfo, h.pauseWhy = nil, nil, "" // a stop also ends a pause
+	h.retry, h.retryWait = nil, 0
 	if h.cluster.Phase == "idle" {
 		h.mu.Unlock()
 		return

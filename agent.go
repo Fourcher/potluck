@@ -38,6 +38,7 @@ type Config struct {
 	Connections []AIConnection    `json:"connections,omitempty"` // the person's other AI setups (connections.go)
 	HelperOff   bool              `json:"helperOff,omitempty"`   // do not run the Potluck helper's model
 	HeadChoice  string            `json:"headChoice,omitempty"`  // "" = automatic
+	LastHead    string            `json:"lastHead,omitempty"`    // the computer the main model last ran on (the helper keeps off it)
 	LastModel   *ModelRef         `json:"lastModel,omitempty"`
 	// Known remembers where each model that Potluck downloaded came from, by file name, so
 	// it can be started again the same way from the chat page.
@@ -305,10 +306,15 @@ func threadsFor(info NodeInfo, all bool) int {
 // placementArgs are the engine flags that say where a model's weights and cache go, shared
 // by every engine Potluck starts (the main model, the helper's model, crew members), so a
 // rule learned for one applies to all.
-func placementArgs(ngl int, expertCPU []int, kvKeyQ8 bool) []string {
+func placementArgs(ngl int, expertCPU []int, kvKeyQ8, kvValQ8, opOffload bool) []string {
 	args := []string{"-ngl", strconv.Itoa(ngl)}
-	if kvKeyQ8 {
+	if kvKeyQ8 || kvValQ8 {
 		args = append(args, "-ctk", "q8_0")
+	}
+	if kvValQ8 {
+		// Values in 8 bits need flash attention, which the CUDA, Metal and Vulkan builds turn on
+		// by default (-fa auto).
+		args = append(args, "-ctv", "q8_0")
 	}
 	if len(expertCPU) > 0 {
 		// Keep these layers' expert weights in memory; the rest of each layer goes to the card.
@@ -326,7 +332,11 @@ func placementArgs(ngl int, expertCPU []int, kvKeyQ8 bool) []string {
 		// quietly spills it into system memory, which filled a 30 GB computer and had it
 		// reading 6,500 pages a second from disk, the card idle. Short benchmarks hide this
 		// (22.8 vs 15.1 tokens/s reading at an 8k depth, where it still fits).
-		args = append(args, "--no-op-offload")
+		// Qwen3.6-35B-A3B (small experts) on the same card: 165 vs 44 tokens/s reading, the card
+		// 2.2 of 4 GB used (2026-11-28). So it is allowed when the dry run says it fits (fitStart).
+		if !opOffload {
+			args = append(args, "--no-op-offload")
+		}
 	}
 	return args
 }
@@ -353,6 +363,7 @@ type (
 	}
 	StartHeadReq struct {
 		KVKeyQ8 bool       `json:"kvKeyQ8,omitempty"` // the cache's keys in 8 bits (-ctk q8_0): the plan needed the room
+		KVValQ8 bool       `json:"kvValQ8,omitempty"` // and its values (-ctv q8_0), to make room for op offload
 		File    string     `json:"file"`
 		Vision  *ModelPart `json:"vision,omitempty"` // the image add-on to fetch (if not here yet) and load
 		HFKey   string     `json:"hfKey,omitempty"`  // for fetching the add-on from a gated model
@@ -366,6 +377,17 @@ type (
 		// ExpertCPU lists layers whose expert weights stay in memory while the rest of the
 		// layer sits on the graphics card.
 		ExpertCPU []int `json:"expertCPU,omitempty"`
+		// OpOffload lets the engine copy experts kept in memory to the card to read long
+		// prompts (see placementArgs). Set only when the engine's dry run says it fits.
+		OpOffload bool `json:"opOffload,omitempty"`
+		// MTP: guess words ahead with the model's own predictor (--spec-type draft-mtp).
+		MTP bool `json:"mtp,omitempty"`
+		// Main only, not sent: what the predictor's layers add on the card and in memory
+		// (the engine's dry run leaves them out, see fitStart), and whether the computer's
+		// Potluck knows op offload (1.13 and later; an older one would ignore it but still
+		// take the larger prompt batch tried with it).
+		MTPCardMiB, MTPHostMiB int64 `json:"-"`
+		OpOffloadOK            bool  `json:"-"`
 		// Stream: run the model with InferSSD, streaming experts from this computer's disk,
 		// instead of llama.cpp.
 		Stream bool `json:"stream,omitempty"`
@@ -381,6 +403,10 @@ type (
 		// VisionCPU keeps the image add-on off the card, which is too small for it and the
 		// conversation both.
 		VisionCPU bool `json:"visionCPU,omitempty"`
+		// OutputCPU keeps the output head (output.weight, 380 MB for Inkling 2) in memory: the
+		// fitter's last resort when a small card is just short (seen: Monolith's 4 GB card
+		// 183 MB short once the desktop's apps held more of it).
+		OutputCPU bool `json:"outputCPU,omitempty"`
 		// Sampling: the maker's settings the model file leaves out, as engine flags (sampling.go).
 		Sampling []string `json:"sampling,omitempty"`
 	}
@@ -567,6 +593,7 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 				a.note("Model file: "+s, before+d, in.Size)
 			})
 			if err != nil {
+				a.note("The model file did not download: "+err.Error(), 0, 0) // not still downloading
 				return nil, err
 			}
 			before += part.Size
@@ -575,6 +602,7 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 			if err := downloadFile(ctx, v.URL, filepath.Join(a.dir, "models", filepath.Base(v.File)), v.Size, v.SHA256, 8, func(d, t int64, s string) {
 				a.note("Image add-on: "+s, d, t)
 			}); err != nil {
+				a.note("The image add-on did not download: "+err.Error(), 0, 0)
 				return nil, fmt.Errorf("the model's image add-on: %w", err)
 			}
 		}
@@ -590,6 +618,7 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 			a.note("Its share of the model: downloading", d, t)
 		})
 		if err != nil {
+			a.note("Its share of the model did not download: "+err.Error(), 0, 0)
 			return nil, err
 		}
 		a.note("Its share of the model is ready", 0, 0)
@@ -792,8 +821,20 @@ func (a *Agent) headArgs(in StartHeadReq, model, rt, gpuDev string, rpcList []st
 	if in.Split != "" && in.NGL > 0 {
 		args = append(args, "-ts", in.Split)
 	}
-	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8)...)
+	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8, in.KVValQ8, in.OpOffload)...)
+	if in.OutputCPU && in.NGL > 0 {
+		// Each -ot adds a rule and names are matched with regex_search (llama.cpp b12728
+		// common/arg.cpp:241, src/llama-model-loader.cpp:1333), hence the anchors.
+		args = append(args, "-ot", `^output\.weight$=CPU`)
+	}
 	args = append(args, safeSampling(in.Sampling)...)
+	if in.MTP {
+		// The model's own predictor guesses words ahead; a guess costs one more pass of a small
+		// layer, unlike guessing from earlier text (see startHead). Qwen3.6 on Monolith
+		// (2026-11-28): 22.2 instead of 12.5 words a second where the text follows what came
+		// before, 11.7 instead of 12.3 on new text, 42 to 99 in 100 guesses kept.
+		args = append(args, "--spec-type", "draft-mtp")
+	}
 	// The helpers must be named before the device list: the engine only knows the names
 	// RPC0, RPC1, ... once it has read --rpc.
 	if len(rpcList) > 0 {
@@ -888,6 +929,22 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 		// follow-up that cannot continue from where the last answer ended is read again
 		// from the start, which is far cheaper here.
 		args = append(args, "-ctxcp", "0", "-cram", "0")
+	} else {
+		args = append(args, "-cram", strconv.Itoa(cacheRAMMiB(info.RAMTotal)))
+		// Snapshots of the conversation the engine keeps so a follow-up can start part-way
+		// (models with sliding-window attention, like Inkling 2, cannot be rolled back
+		// otherwise). The engine keeps up to 32 per conversation, limited by count only and
+		// counted neither by -cram nor by the memory plan (llama.cpp b12728,
+		// server-context.cpp:4464-4556, common.h:661). Each was 164 MiB on Monolith at a long
+		// task's length: 32 is 5.2 GB on a computer with 3.4 GB to spare. A task's next step
+		// continues from the end, so the newest few are what it uses.
+		args = append(args, "-ctxcp", "4")
+		// Not used: guessing the next words from earlier text (--spec-type ngram-mod). On a
+		// file rewrite it wrote 11.4 words a second instead of 4.7 (Monolith, 2026-11-26), but
+		// in real task steps only 29 of 640 guessed words were kept, and steps with a guess
+		// wrote at 2.7 to 3.6 words a second instead of 4.6: checking a wrong guess reads the
+		// experts of every guessed word from system memory. Worth it only where the experts
+		// sit on the graphics card.
 	}
 	p, err := a.startProc("head", rt, findBin(rt, "llama-server"), args, false, info.Limits.Pedal < 100)
 	if err != nil {
@@ -1207,4 +1264,15 @@ func (a *Agent) foundVision(name string) (string, int64) {
 		}
 	}
 	return "", 0
+}
+
+// cacheRAMMiB is how much memory the engine may keep earlier conversations in, so that going
+// back to one (a task after a chat message, say) does not mean reading it all again. The
+// engine's own default is 8 GiB, which the memory plan does not count: on a 32 GB computer
+// holding a 23.5 GB model with 3.4 GB to spare (Monolith, measured), it would push the
+// computer into paging. A thirty-second of the memory, between 512 MiB and 2 GiB, holds
+// about one full conversation and stays inside the eighth the plan keeps in reserve.
+func cacheRAMMiB(ramTotal uint64) int {
+	mib := int(ramTotal / 32 >> 20)
+	return max(512, min(2048, mib))
 }

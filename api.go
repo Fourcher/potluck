@@ -36,8 +36,14 @@ type App struct {
 
 // setRole turns this computer into the main computer or a helper. It can be called once.
 func (app *App) setRole(role string) error {
+	if role == "reset" {
+		// Changing this computer's job: forget the one chosen, so the next start asks again.
+		// The running job cannot be swapped in place (its servers and model are in use).
+		app.cfg.Update(func(c *Config) { c.Role, c.Single = "", false })
+		return nil
+	}
 	if app.host != nil || app.helper != nil {
-		return errors.New("this computer already has a role; restart Potluck to change it")
+		return errors.New("this computer already has a job. To change it, use Change this computer's job, then quit Potluck and open it again")
 	}
 	switch role {
 	case "single":
@@ -824,6 +830,8 @@ func (app *App) serveUI() error {
 		}()
 		return nil, nil
 	})
+
+	api("/api/autostart", app.autostartAPI)
 
 	api("/api/firewall", func(r *http.Request) (any, error) {
 		if _, err := needMain(); err != nil {

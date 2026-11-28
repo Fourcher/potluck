@@ -97,6 +97,7 @@ func (a *Agent) measureHead(in StartHeadReq) (any, error) {
 			l.Close()
 		}
 	}()
+	in.MTP = false // the measuring tool does not take --spec-type; fitStart keeps room for it (mtpCardMiB)
 	args := a.headArgs(in, model, rt, gpuDev, rpcList, threadsFor(a.Info(), in.AllThreads))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()

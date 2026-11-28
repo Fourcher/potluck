@@ -79,7 +79,21 @@ type SMsg struct {
 	State     string      `json:"state,omitempty"`  // tool messages: ok | error | denied
 	Images    []string    `json:"images,omitempty"` // user messages: pictures for a model that can see (file paths)
 	At        time.Time   `json:"at"`
+	Stats     *StepStats  `json:"stats,omitempty"` // assistant messages: what the step cost
 	cut       bool        // the engine ended this answer at its length limit, not because it was done
+}
+
+// StepStats is the engine's own account of one step: how much of the conversation it read
+// fresh, how much it took from what it already held, and how long reading and writing took.
+// It is what shows whether something keeps making the model read the whole task again.
+type StepStats struct {
+	Read    int     `json:"read"`              // tokens read fresh
+	Cached  int     `json:"cached"`            // tokens reused from the engine's memory
+	Wrote   int     `json:"wrote"`             // tokens written (thinking included)
+	ReadMs  float64 `json:"readMs"`            // time spent reading
+	WriteMs float64 `json:"writeMs"`           // time spent writing
+	Guessed int     `json:"guessed,omitempty"` // words guessed from earlier text (ngram-mod)
+	Kept    int     `json:"kept,omitempty"`    // of those, the ones the model wrote too
 }
 
 type SToolCall struct {
@@ -106,6 +120,9 @@ type Session struct {
 	ID       string      `json:"id"`
 	Title    string      `json:"title"`
 	Kind     string      `json:"kind,omitempty"` // "" for a task, "helper" for the Potluck helper
+	Mode     string      `json:"mode,omitempty"` // "review": a code review, its findings checked (review.go)
+	Findings []Finding   `json:"findings,omitempty"`
+	Plan     []PlanStep  `json:"plan,omitempty"` // the task's own to-do list (update_plan), kept through summaries
 	Project  *ProjectRef `json:"project,omitempty"`
 	Created  time.Time   `json:"created"`
 	Updated  time.Time   `json:"updated"`
@@ -149,6 +166,9 @@ type Session struct {
 	// back to disk.
 	saveMu  sync.Mutex
 	deleted bool
+	web     int8   // whether the task is about the web: 0 not yet decided, 1 yes, 2 no (mentionsWeb)
+	crew    string // an explore helper: the crew member it runs on, and that member's memory
+	crewCtx int
 }
 
 type ProjectRef struct {
@@ -482,7 +502,8 @@ func (st *sessionStore) allowed(ctx context.Context, s *Session, call SToolCall,
 		} else {
 			title, detail = "Write "+str("path")+"?", trimTo(str("content"), 3000)
 		}
-	case call.Name == "read_file" || call.Name == "list_files" || call.Name == "search_files":
+	case call.Name == "read_file" || call.Name == "list_files" || call.Name == "search_files" ||
+		call.Name == "code_map" || call.Name == "outline_file" || call.Name == "find_definition" || call.Name == "find_references":
 		if p, _ := args["path"].(string); strings.HasPrefix(p, taskOutputPrefix) && call.Name != "list_files" {
 			return "", nil // the task's own saved results
 		}
@@ -618,6 +639,28 @@ func (st *sessionStore) keepGrants(root string, g *Grants) {
 		all[root] = *g
 	}
 	_ = writeJSONFile(filepath.Join(st.dir, "project-grants.json"), all)
+}
+
+// busy says whether any task is working or waiting for an answer.
+func (st *sessionStore) busy() bool {
+	st.mu.Lock()
+	all := make([]*Session, 0, len(st.sessions))
+	for _, s := range st.sessions {
+		all = append(all, s)
+	}
+	st.mu.Unlock()
+	for _, s := range all {
+		s.mu.Lock()
+		// A task waiting for an answer counts only if it carries on by itself after a while
+		// (the away answer); one set to wait for ever should not keep the model loaded for
+		// ever. The Potluck helper runs on its own small model.
+		b := s.Kind != "helper" && (s.Status == "working" || s.Status == "waiting" && s.Policy.awayAfter() > 0)
+		s.mu.Unlock()
+		if b {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Host) sessionStore() *sessionStore {

@@ -288,7 +288,7 @@ func (h *Host) helperStatusText() string {
 	switch {
 	case c.Model != nil && c.Phase == "running":
 		if c.TPS > 0 {
-			fmt.Fprintf(&b, "Running: %s, %.1f tokens a second.\n", c.Model.Title, c.TPS)
+			fmt.Fprintf(&b, "Running: %s, %.1f words a second.\n", c.Model.Title, c.TPS)
 		} else {
 			fmt.Fprintf(&b, "Running: %s (its speed hasn't been measured yet).\n", c.Model.Title)
 		}

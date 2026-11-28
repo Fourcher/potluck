@@ -37,6 +37,7 @@ type AuxStatus struct {
 	Running bool   `json:"running"`
 	Ready   bool   `json:"ready"`
 	File    string `json:"file"`
+	Ctx     int    `json:"ctx,omitempty"` // its conversation memory (0 from helpers before 1.13)
 	Log     string `json:"log,omitempty"`
 	Guarded bool   `json:"guarded,omitempty"` // the memory guard stopped it (guard.go)
 }
@@ -45,6 +46,7 @@ type auxEngine struct {
 	proc    *proc
 	port    int
 	file    string
+	ctx     int
 	guarded bool // the memory guard stopped it: never started again by itself
 }
 
@@ -96,7 +98,7 @@ func (a *Agent) startAux(in StartAuxReq) (any, error) {
 	args := []string{"-m", model, "-c", strconv.Itoa(in.Ctx), "-np", "1", "-t", strconv.Itoa(threads),
 		"--host", "127.0.0.1", "--port", strconv.Itoa(port), "-fit", "off", "-lv", "4", "--jinja", "--no-webui",
 		"--alias", name}
-	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8)...)
+	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8, false, false)...)
 	args = append(args, safeSampling(in.Sampling)...)
 	// Name the device, as the main model does (headArgs): with nothing planned on a card,
 	// none at all, on every build (a Mac's engine would otherwise still use the graphics
@@ -115,7 +117,7 @@ func (a *Agent) startAux(in StartAuxReq) (any, error) {
 	if a.aux == nil {
 		a.aux = map[string]*auxEngine{}
 	}
-	a.aux[name] = &auxEngine{proc: p, port: port, file: in.File}
+	a.aux[name] = &auxEngine{proc: p, port: port, file: in.File, ctx: in.Ctx}
 	a.mu.Unlock()
 	return map[string]int{"port": port}, nil
 }
@@ -161,7 +163,7 @@ func (a *Agent) auxStatus(name string) AuxStatus {
 	a.mu.Lock()
 	st.Guarded = e.guarded
 	a.mu.Unlock()
-	st.Running, st.File = e.proc.Running(), e.file
+	st.Running, st.File, st.Ctx = e.proc.Running(), e.file, e.ctx
 	if st.Running {
 		res, err := (&http.Client{Timeout: 2 * time.Second}).Get("http://127.0.0.1:" + strconv.Itoa(e.port) + "/health")
 		if err == nil {

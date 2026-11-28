@@ -69,6 +69,7 @@ Open `http://127.0.0.1:7720` on the main computer (or "Open chat" in the control
 - **Versions:** trying again or editing a message keeps the earlier answers; flip between them with ‹ ›.
 - **Write before the model is ready:** a message sent while a model is still downloading or loading is kept and goes out by itself as soon as it is ready. The model answers one conversation at a time; a reply waiting behind another one says so.
 - **Long chats:** when a chat no longer fits the model's memory, the page says so and offers to summarize it and carry on in a fresh chat, with your last message.
+- **Nothing is lost:** an answer is saved every few seconds while it is written, so a reload or a closed tab keeps it (marked cut off, with Continue), and what you typed but did not send stays with its chat. When a reply or a task finishes while the page is in the background, the tab shows a dot and, if you allow it, a notification.
 - **Also:** thinking on or off, writing styles, your own standing instructions, stop, a preview panel for HTML and SVG the model writes, light and dark, keyboard shortcuts, and a phone-sized layout.
 
 Two things make it quick on slow hardware. Follow-up messages read only what is new: for Qwen-style models the page sends the conversation back exactly as it was written, where the standard route made the engine read every earlier token again on every turn (measured: 23 new tokens instead of 78). And there are no hidden extra requests, such as asking the model for a title.
@@ -86,6 +87,9 @@ Local models are slow, so long work runs as a **task**: started from the chat pa
 - **It holds on.** A dropped connection or a model being reloaded is waited out and the step tried again; a model that was stopped is waited for (never started by the task). A task cut off by Potluck restarting carries on by itself. Tasks take turns for the model run by run, not step by step, so the engine never re-reads one task's conversation because of another's.
 - **Memory:** a task can save short notes (`remember`), for its project or everywhere, read at the start of every later task.
 - **Long results** (a whole file, a long build log) are cut to fit the model's memory and saved whole; the task reads the rest in parts.
+- **Finding its way in big projects.** A local model reads about 15 words a second, too slow to read a codebase whole. So Potluck maps the code itself: `code_map` shows what each file defines, `find_definition` shows a function's or type's code, and `find_references` lists everything that uses it, each with the function it is in. The model follows a call from one file to another instead of reading everything (Go read exactly, other languages by their usual definitions).
+- **Code review that checks itself** (`/review`, or "Review this project for bugs" in a project). The model reviews by following leads and notes each bug it finds; it changes nothing. Then every finding is checked on its own in a fresh conversation that must quote the exact lines that decide it, the cause for a real bug or the guard for a false alarm, and Potluck compares each quote with the file. The result lists the bugs confirmed with proof, those judged not real and those that could not be proven. Asked to review pieces of code, a local model reported about three false findings for every real one; the check is what removes them.
+- **Each step's cost is recorded:** how much of the task the model read fresh, how much it reused, and how long reading and writing took.
 
 ## Ask Potluck
 
@@ -161,6 +165,10 @@ The estimate is checked against every speed measured on the test computers (`ben
 | Qwen3.5-122B IQ2_XXS, streamed from a SATA SSD (443 MB/s) | 0.6–1.4 | 1.0 |
 
 Words per second, writing. The ranges are wide on purpose: they rest on two measurements per computer, not on running the model. A graphics card's help is counted for mixture-of-experts models, where Potluck puts the part every word uses on the card (measured: about 24% less time per word with a 4 GB GTX 1050 Ti). For ordinary (dense) models no measurement backs a factor yet, so their estimates leave the card out and are on the low side where a card does much of the work.
+
+**Memory the engine uses beyond the model.** The engine keeps earlier conversations, and snapshots within a conversation, so going back to one does not mean reading it again. Left at its own settings that can take 8 GB plus 32 snapshots of up to 164 MB each (measured with Inkling 2 at a long task's length), none of which the memory plan counted. On one computer Potluck now sizes the first to the computer (a thirty-second of its memory, 0.5 to 2 GB) and keeps 4 snapshots.
+
+**Tried and left out:** guessing the next words from earlier text (`ngram-mod`) rewrote a file 2.4 times faster, but in real task steps almost every guess was wrong and those steps wrote about 30% slower; a graphics-card cache for the experts made writing 2.6 times slower on a 4 GB card.
 
 Measured drive speeds (uncached random 4 MB reads): about 3,400 MB/s for an NVMe drive in a laptop, 2,500 MB/s for a MacBook Pro's SSD, 750 MB/s for an external USB SSD, 515 MB/s for a SATA SSD.
 

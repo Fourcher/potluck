@@ -24,3 +24,14 @@ func TestOfferMetalLimit(t *testing.T) {
 		t.Fatalf("card offer %d MiB", gpu>>20)
 	}
 }
+
+func TestOfferReserveIsCapped(t *testing.T) {
+	info := NodeInfo{RAMTotal: 32134111232, RAMAvail: 26307268608, Limits: Limits{Pedal: 100, Enabled: true}}
+	cpu, _, _ := offer(info, 0)
+	if want := int64(26307268608) - 3<<30; cpu != want {
+		t.Fatalf("lends %d MiB, want %d MiB", cpu>>20, want>>20)
+	}
+	if cpu>>20 < 21390 {
+		t.Fatalf("Monolith's Q6_K start (21,390 MiB) still does not fit: %d MiB", cpu>>20)
+	}
+}

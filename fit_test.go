@@ -185,3 +185,172 @@ func TestCardShortCountsHostMemory(t *testing.T) {
 		t.Fatalf("no host budget given, short %d", s)
 	}
 }
+
+// A card just short at every size and batch gets the output head moved to the processor,
+// before the conversation memory is halved (seen: Monolith 183 MB short while its desktop apps held more of the card).
+func TestFitStartMovesOutputHeadLast(t *testing.T) {
+	var tries []bool
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		tries = append(tries, r.OutputCPU)
+		self := int64(3100) // with the 384 margin, 125 MiB over 3359 free
+		if r.OutputCPU {
+			self -= 362
+		}
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3359, Self: self}}}, nil
+	}
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 16384, NGL: 999}, true, 0, nil, nil)
+	if !got.OutputCPU || got.Ctx != 16384 || !strings.Contains(got.Note, "output layer") {
+		t.Fatalf("got %+v", got)
+	}
+	// At 16k: every batch without moving it first (3 tries), then with it.
+	if len(tries) != 4 || tries[0] || !tries[3] {
+		t.Fatalf("the output head moved before the batch sizes were tried: %v", tries)
+	}
+	a := &Agent{}
+	args := a.headArgs(StartHeadReq{Ctx: 16384, NGL: 999, OutputCPU: true}, "m.gguf", "/rt/b1-win-cuda-12.4-x64", "CUDA0", nil, 8)
+	if !slices.Contains(args, `^output\.weight$=CPU`) {
+		t.Fatalf("no output override in %v", args)
+	}
+}
+
+// Short only in the computer's own memory: no try that puts more there, and the outcome says
+// it was memory (seen: Monolith 130 MB short).
+func TestFitStartHostShortSkipsMovesToMemory(t *testing.T) {
+	var tries []StartHeadReq
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		tries = append(tries, r)
+		self := int64(21390)
+		if r.OutputCPU {
+			self += 362
+		}
+		self += int64(len(r.ExpertCPU)-22) * 1000
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3866, Self: 3000}}, Host: DevMem{Name: "Host", Self: self}}, nil
+	}
+	plan := make([]int, 22)
+	all := make([]int, 24)
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 16384, NGL: 49, ExpertCPU: plan}, false, 0, all, map[string]int64{hostBudget: 21260})
+	if !got.Measured || got.Short != 130 || !got.HostShort {
+		t.Fatalf("got %+v", got)
+	}
+	for _, r := range tries[1:] {
+		if r.OutputCPU || len(r.ExpertCPU) > 22 {
+			t.Fatalf("tried a move that only adds to memory: %+v", r)
+		}
+	}
+	if len(tries) != 3 {
+		t.Fatalf("%d tries, want the three batch sizes", len(tries))
+	}
+}
+
+func TestFitStartOpOffloadOnlyWhenItFits(t *testing.T) {
+	// A card with 4095 MiB, 3400 free; the start needs 2000 MiB, op offload adds `extra`.
+	for _, tc := range []struct {
+		extra int64
+		want  bool
+	}{{500, true}, {14000, false}} {
+		measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+			self := int64(2000)
+			if r.OpOffload {
+				self += tc.extra
+			}
+			return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: self}}, Host: DevMem{Name: "Host"}}, nil
+		}
+		got := fitStart(measure, "m", StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0, 1}, OpOffloadOK: true}, false, 0, nil, nil)
+		if got.OpOffload != tc.want || (tc.want && got.UBatch != 1024) || (!tc.want && got.UBatch != 0) {
+			t.Fatalf("extra %d: got %+v", tc.extra, got)
+		}
+	}
+}
+
+func TestHeadArgsMTP(t *testing.T) {
+	a := &Agent{}
+	args := strings.Join(a.headArgs(StartHeadReq{Ctx: 8192, MTP: true}, "m.gguf", "/rt/b1-win-cuda-12.4-x64", "", nil, 8), " ")
+	if !strings.Contains(args, "--spec-type draft-mtp") {
+		t.Fatalf("no MTP in %s", args)
+	}
+}
+
+func TestFitStartAutoTradesSizeForOpOffload(t *testing.T) {
+	for _, tc := range []struct {
+		extra   int64
+		wantCtx int
+		wantOp  bool
+	}{{800 + opOffloadSlackMiB, 65536, true}, {5000, 262144, false}} {
+		measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+			self := 1900 + int64(r.Ctx/1024)*4
+			if r.OpOffload {
+				self += tc.extra
+			}
+			return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: self}}, Host: DevMem{Name: "Host"}}, nil
+		}
+		got := fitStart(measure, "m", StartHeadReq{Ctx: 262144, NGL: 999, ExpertCPU: []int{0, 1}, OpOffloadOK: true}, true, 0, nil, nil)
+		if got.Ctx != tc.wantCtx || got.OpOffload != tc.wantOp {
+			t.Fatalf("extra %d: got %+v", tc.extra, got)
+		}
+	}
+}
+
+func TestFitStartOpOffloadWithCacheInEightBits(t *testing.T) {
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		self := int64(2000)
+		if r.OpOffload {
+			self += 1300 + opOffloadSlackMiB
+			if r.KVValQ8 {
+				self -= 400
+			}
+		}
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: self}}, Host: DevMem{Name: "Host"}}, nil
+	}
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0}, OpOffloadOK: true}, false, 0, nil, nil)
+	if !got.OpOffload || !got.KVValQ8 || got.UBatch != 1024 {
+		t.Fatalf("got %+v", got)
+	}
+	if a := strings.Join(placementArgs(999, []int{0}, false, true, true), " "); !strings.Contains(a, "-ctk q8_0") || !strings.Contains(a, "-ctv q8_0") {
+		t.Fatalf("args %s", a)
+	}
+}
+
+func TestFitStartEveryExpertShortInMemoryDoesNotBlockOutputHead(t *testing.T) {
+	// The planned start is 125 MiB short on the card; every expert in memory frees the card but
+	// is 740 MiB short in memory; the output head on the processor fits both (review, 2026-11-28).
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		card, host := int64(3100), int64(20000)
+		if len(r.ExpertCPU) > 1 {
+			card, host = 2000, 22000
+		}
+		if r.OutputCPU {
+			card, host = card-400, host+362
+		}
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3359, Self: card}}, Host: DevMem{Name: "Host", Self: host}}, nil
+	}
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 16384, NGL: 999, ExpertCPU: []int{0}}, true, 0, []int{0, 1, 2}, map[string]int64{hostBudget: 21260})
+	if !got.Measured || got.Short > 0 || !got.OutputCPU || got.Ctx != 16384 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestFitStartNoOpOffloadForOlderComputer(t *testing.T) {
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: 2000}}, Host: DevMem{Name: "Host"}}, nil
+	}
+	got := fitStart(measure, "m", StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0}}, false, 0, nil, nil)
+	if got.OpOffload || got.UBatch != 0 {
+		t.Fatalf("a computer before 1.13 ignores op offload but would take the batch: %+v", got)
+	}
+	for v, want := range map[string]bool{"1.13.0": true, "1.13.0-dev22": true, "1.12.0": false, "": false, "2.0": true, "1.9.9": false} {
+		if versionAtLeast(v, "1.13.0") != want {
+			t.Fatalf("versionAtLeast(%q)", v)
+		}
+	}
+}
+
+func TestFitStartCountsPredictorLayers(t *testing.T) {
+	measure := func(node string, r StartHeadReq) (MeasureRes, error) {
+		return MeasureRes{Devices: []DevMem{{Name: "CUDA0", Total: 4095, Free: 3400, Self: 2400}}, Host: DevMem{Name: "Host", Self: 20000}}, nil
+	}
+	req := StartHeadReq{Ctx: 32768, NGL: 999, ExpertCPU: []int{0}, MTP: true, MTPCardMiB: 300, MTPHostMiB: 500}
+	got := fitStart(measure, "m", req, false, 0, nil, map[string]int64{hostBudget: 20300})
+	if got.Short <= 0 || !got.HostShort {
+		t.Fatalf("the predictor's experts in memory should not fit: %+v", got)
+	}
+}

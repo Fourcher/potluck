@@ -38,6 +38,10 @@ type Helper struct {
 	manual string // address typed by hand
 	peer   *Peer
 	quiet  map[string]time.Time // addresses whose link went silent, and when
+	// lastErr: why the last try to reach the main computer failed, in plain words, and
+	// failSince when the tries started failing (zero while connected). set() leaves them be.
+	lastErr   string
+	failSince time.Time
 }
 
 // HelperState is shown on the helper's own page.
@@ -47,7 +51,12 @@ type HelperState struct {
 	Note     string `json:"note"`
 	MainName string `json:"mainName"`
 	MainAddr string `json:"mainAddr"`
+	LastErr  string `json:"lastErr,omitempty"` // why the last try to connect failed
+	Hint     string `json:"hint,omitempty"`    // what to check after a few minutes of failing
 }
+
+// failHintAfter: the hint is shown once the helper has failed to reach its main computer for this long.
+const failHintAfter = 3 * time.Minute
 
 func newHelper(a *Agent, id *Identity, cfg *ConfigStore, token *JoinToken) *Helper {
 	return &Helper{a: a, id: id, cfg: cfg, token: token, phase: "searching"}
@@ -57,7 +66,90 @@ func (w *Helper) State() HelperState {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	c := w.cfg.Get()
-	return HelperState{Phase: w.phase, Code: w.code, Note: w.note, MainName: c.MainName, MainAddr: c.MainAddr}
+	st := HelperState{Phase: w.phase, Code: w.code, Note: w.note, MainName: c.MainName, MainAddr: c.MainAddr}
+	if w.phase != "connected" && w.phase != "pairing" {
+		st.LastErr = w.lastErr
+		if !w.failSince.IsZero() && time.Since(w.failSince) > failHintAfter {
+			st.Hint = "Still no luck after a few minutes. Check that both computers are on the same Wi-Fi or wired network (a guest network keeps them apart), that no VPN is switched on, and that the main computer is awake with Potluck open."
+		}
+	}
+	return st
+}
+
+// failed remembers why reaching addr did not work, for the helper's page.
+func (w *Helper) failed(addr string, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// With a typed address, that one's error is the one worth showing.
+	if w.manual != "" && addr != w.manual {
+		return
+	}
+	w.lastErr = "Could not reach " + addr + ": " + plainJoinErr(err)
+	if w.failSince.IsZero() {
+		w.failSince = time.Now()
+	}
+}
+
+// plainJoinErr says in plain words why connecting to the main computer failed.
+func plainJoinErr(err error) string {
+	if errors.Is(err, errDeclined) {
+		return "the main computer declined this computer."
+	}
+	m := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(m, "not the main computer this one is paired with"):
+		return err.Error() + "."
+	case strings.Contains(m, "connection refused"):
+		return "nothing answered there. Is Potluck open on the main computer, and is the address right?"
+	case strings.Contains(m, "timeout") || strings.Contains(m, "timed out"):
+		return "no answer. The main computer may be asleep, on another network, or behind a firewall."
+	case strings.Contains(m, "no route to host") || strings.Contains(m, "unreachable") || strings.Contains(m, "host is down"):
+		return "this computer has no way to that address from its network."
+	case strings.Contains(m, "no such host") || strings.Contains(m, "server misbehaving"):
+		return "that name was not found. Try the number address shown on the main computer."
+	case strings.Contains(m, "tls") || strings.Contains(m, "eof") || strings.Contains(m, "reset by peer") || strings.Contains(m, "certificate"):
+		return "something answered, but not Potluck's connection point. Use the address shown on the main computer under \"Add a computer\"."
+	}
+	return "it did not answer as expected."
+}
+
+// parseMainAddr turns what a person types for the main computer's address into the
+// address helpers connect to. People paste the join page's address (http://192.168.1.20:7715),
+// the control panel's or chat's, a bare number or name, sometimes with a path: all of these
+// mean that computer, reached on the helpers' port.
+func parseMainAddr(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.LastIndex(s, "@"); i >= 0 {
+		s = s[i+1:]
+	}
+	if s == "" {
+		return ""
+	}
+	link := strconv.Itoa(portLink)
+	if net.ParseIP(s) != nil { // a bare address, IPv6 ones included
+		return net.JoinHostPort(s, link)
+	}
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		return net.JoinHostPort(s[1:len(s)-1], link)
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		return net.JoinHostPort(strings.Trim(s, "[]"), link)
+	}
+	if host == "" {
+		return ""
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p <= 0 || p > 65535 || p == portJoin || p == portUI || p == portChat || p == portPhone || p == portShare {
+		port = link
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func (w *Helper) set(phase, code, note string) {
@@ -68,10 +160,7 @@ func (w *Helper) set(phase, code, note string) {
 
 // SetManual lets the person type the main computer's address when discovery cannot find it.
 func (w *Helper) SetManual(addr string) {
-	addr = strings.TrimSpace(addr)
-	if addr != "" && !strings.Contains(addr, ":") {
-		addr += ":" + strconv.Itoa(portLink)
-	}
+	addr = parseMainAddr(addr)
 	// Typing a different main computer's address means "join that one instead": drop the old
 	// pairing, or the helper would keep refusing the new main as "not the one I'm paired with".
 	if addr != "" {
@@ -89,6 +178,7 @@ func (w *Helper) SetManual(addr string) {
 	}
 	w.mu.Lock()
 	w.manual = addr
+	w.lastErr, w.failSince = "", time.Time{}
 	w.mu.Unlock()
 }
 
@@ -106,6 +196,8 @@ func (w *Helper) Forget() {
 
 // Run keeps this computer connected to its main computer, forever.
 func (w *Helper) Run() {
+	go w.stayAwake()
+	go applyAutostartDefault(w.a.dir)
 	for round := 0; ; round++ {
 		// First the places we already know about. Only when none of them answers do we go
 		// looking on the network.
@@ -122,6 +214,11 @@ func (w *Helper) Run() {
 			connected = w.try(found, wantFP, secret)
 		}
 		if !connected {
+			w.mu.Lock()
+			if w.failSince.IsZero() {
+				w.failSince = time.Now()
+			}
+			w.mu.Unlock()
 			if w.cfg.Get().MainFP != "" {
 				w.set("waiting", "", "Looking for your main computer. Is Potluck open on it?")
 			} else {
@@ -140,6 +237,7 @@ func (w *Helper) try(addrs []string, wantFP, secret string) bool {
 			return true
 		}
 		fmt.Printf("%s could not join %s: %v\n", time.Now().Format("15:04:05"), addr, err)
+		w.failed(addr, err)
 		if runtime.GOOS == "darwin" && strings.Contains(err.Error(), "no route to host") {
 			// macOS answers "no route to host" when its Local Network privacy rule blocks an app.
 			w.set("waiting", "", "macOS is keeping Potluck off your home network. Open System Settings, Privacy & Security, Local Network, and switch on Potluck (or Terminal, if you started it from there).")
@@ -443,6 +541,7 @@ func (w *Helper) session(addr, wantFP, secret string) error {
 	}
 	w.mu.Lock()
 	w.peer = peer
+	w.lastErr, w.failSince = "", time.Time{}
 	w.mu.Unlock()
 	w.set("connected", "", "")
 	peer.Run()
@@ -469,4 +568,38 @@ func nonEmpty(s, alt string) string {
 		return alt
 	}
 	return s
+}
+
+// stayAwake keeps this computer from going to sleep by itself while it does work for the
+// main computer: holding part of a model, running an engine, or downloading. The screen may
+// still turn off. Checked every 30 seconds.
+func (w *Helper) stayAwake() {
+	for {
+		keepAwake(w.busy())
+		time.Sleep(30 * time.Second)
+	}
+}
+
+// busy says whether this computer is doing work that sleep would break.
+func (w *Helper) busy() bool {
+	a := w.a
+	a.mu.Lock()
+	rpc, head := a.rpc, a.head
+	downloading := a.total > 0 && a.done < a.total
+	var aux []*proc
+	for _, e := range a.aux {
+		if e != nil {
+			aux = append(aux, e.proc)
+		}
+	}
+	a.mu.Unlock()
+	if downloading || rpc.Running() || head.Running() {
+		return true
+	}
+	for _, p := range aux {
+		if p.Running() {
+			return true
+		}
+	}
+	return false
 }

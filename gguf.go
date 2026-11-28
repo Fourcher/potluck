@@ -17,7 +17,7 @@ var ggmlTypes = map[uint32][2]uint64{
 	10: {256, 84}, 11: {256, 110}, 12: {256, 144}, 13: {256, 176}, 14: {256, 210}, 15: {256, 292},
 	16: {256, 66}, 17: {256, 74}, 18: {256, 98}, 19: {256, 50}, 20: {32, 18}, 21: {256, 110},
 	22: {256, 82}, 23: {256, 136}, 24: {1, 1}, 25: {1, 2}, 26: {1, 4}, 27: {1, 8}, 28: {1, 8},
-	29: {256, 56}, 30: {1, 2}, 34: {256, 54}, 35: {256, 66},
+	29: {256, 56}, 30: {1, 2}, 34: {256, 54}, 35: {256, 66}, 39: {32, 17},
 }
 
 // Tensor is one tensor's place in the model file.
@@ -57,9 +57,13 @@ type ModelInfo struct {
 	LoopEnd   int    `json:"loopEnd,omitempty"`   // LoopCount times, and keep a cache for every pass
 	LoopCount int    `json:"loopCount,omitempty"`
 	Vocab     int    `json:"vocab,omitempty"`
-	PlanCtx   int    `json:"-"` // the context size a plan is being made for
-	WorkSeen  int64  `json:"-"` // the engine's own report of its working memory for this file and size, if known
-	KVKeyQ8   bool   `json:"-"` // plan with the cache's keys in 8 bits (llama.cpp -ctk q8_0), about a quarter smaller
+	// MTP: the file carries the model's own next-word predictor (nextn layers, Qwen3.5/3.6),
+	// which the engine can use to guess a few words ahead and check them in one pass.
+	MTP      bool  `json:"mtp,omitempty"`
+	NextN    int   `json:"nextN,omitempty"` // how many of the last layers are the predictor's
+	PlanCtx  int   `json:"-"`               // the context size a plan is being made for
+	WorkSeen int64 `json:"-"`               // the engine's own report of its working memory for this file and size, if known
+	KVKeyQ8  bool  `json:"-"`               // plan with the cache's keys in 8 bits (llama.cpp -ctk q8_0), about a quarter smaller
 	// FileSampling: the sampling settings the file itself carries (general.sampling.*), which
 	// the engine applies on its own (see sampling.go).
 	FileSampling map[string]bool `json:"-"`
@@ -417,9 +421,30 @@ func parseGGUFPart(buf []byte, fileSize int64, layersHint int) (*ModelInfo, erro
 		}
 		return 0
 	}
+	m.NextN = one("nextn_predict_layers")
+	m.MTP = m.NextN > 0
 	m.KVHeads = ints("attention.head_count_kv")
 	if len(m.KVHeads) == 0 {
 		m.KVHeads = ints("attention.head_count")
+	}
+	if m.Arch == "qwen35moe" || m.Arch == "qwen35" {
+		// Linear-attention layers keep a small fixed state, not a cache that grows with the
+		// conversation: only every n-th layer (4 unless the file says) has one
+		// (llama.cpp b12728 src/models/qwen35moe.cpp:19-25). Counting all 40 layers made the
+		// cache look four times its size.
+		every := one("full_attention_interval")
+		if every <= 0 {
+			every = 4
+		}
+		if layers := one("block_count"); layers > 0 && len(m.KVHeads) > 0 {
+			heads := make([]int, layers)
+			for i := range heads {
+				if (i+1)%every == 0 {
+					heads[i] = m.KVHeads[min(i, len(m.KVHeads)-1)]
+				}
+			}
+			m.KVHeads = heads
+		}
 	}
 	m.KeyLen, m.ValLen = one("attention.key_length"), one("attention.value_length")
 	if m.KeyLen == 0 {
