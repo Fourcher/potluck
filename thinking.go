@@ -80,6 +80,14 @@ func applyThinking(body map[string]any) bool {
 	if _, set := kw["reasoning_effort"]; !set {
 		kw["reasoning_effort"] = effort
 	}
+	if _, set := kw["preserve_thinking"]; !set {
+		// Qwen3.5/3.6 templates show a turn's thinking block only after the latest message
+		// from the person, so each new message (a crew report, a reminder) changed how every
+		// earlier turn was written and the engine re-read the whole conversation. Potluck
+		// sends no earlier thinking back, so keeping the block shows the same empty block
+		// every time. Templates without the setting ignore it.
+		kw["preserve_thinking"] = true
+	}
 	body["chat_template_kwargs"] = kw
 	if _, set := body["reasoning_budget_tokens"]; !set {
 		if lvl == "off" {
