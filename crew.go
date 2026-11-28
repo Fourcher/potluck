@@ -178,6 +178,29 @@ func (h *Host) startCrew(ctx context.Context, c *CrewMember) error {
 		return fmt.Errorf("could not read the model: %w", err)
 	}
 	info.PlanCtx = c.Ctx
+	// An engine of this name may still be running on that computer from before Potluck
+	// restarted here (extra engines outlive the main computer's Potluck). The same model at
+	// the same size is taken over as it is; anything else is stopped first, so its memory is
+	// not counted against the new one (seen 2026-11-27: both crew members refused on restore,
+	// 1.7 and 2.2 GB short, while their old engines held that memory).
+	var old AuxStatus
+	if h.call(c.Node, "aux_status", map[string]string{"name": c.Name}, &old, 20*time.Second) == nil && old.Running {
+		if old.Ready && old.File == model.File && (old.Ctx == c.Ctx || old.Ctx == 0) && current() {
+			h.mu.Lock()
+			var kv int64
+			for _, b := range info.ContextBytes(c.Ctx) {
+				kv += b
+			}
+			c.Model, c.bytes = model, info.FileSize+kv
+			h.mu.Unlock()
+			return nil
+		}
+		h.crewNote(c, "Stopping the engine left from before")
+		_ = h.call(c.Node, "stop_aux", map[string]string{"name": c.Name}, nil, 30*time.Second)
+		if !h.waitFreed(ctx, c.Node, old.Name) {
+			return errCrewStopped
+		}
+	}
 	var pn *PlanNode
 	for _, x := range h.planNodes() {
 		if x.ID == c.Node {
@@ -400,4 +423,32 @@ func (h *Host) crewKeep() {
 		}
 		time.Sleep(30 * time.Second)
 	}
+}
+
+// waitFreed waits (up to a minute) until a stopped engine is gone and the computer has
+// reported its memory since, so the next plan sees that memory as free.
+func (h *Host) waitFreed(ctx context.Context, node, name string) bool {
+	gone := time.Time{}
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(2 * time.Second):
+		}
+		if gone.IsZero() {
+			var st AuxStatus
+			if h.call(node, "aux_status", map[string]string{"name": name}, &st, 20*time.Second) == nil && !st.Running {
+				gone = time.Now()
+			}
+			continue
+		}
+		h.mu.Lock()
+		n := h.nodes[node]
+		fresh := n != nil && n.LastSeen.After(gone.Add(time.Second))
+		h.mu.Unlock()
+		if fresh {
+			return true
+		}
+	}
+	return true
 }
