@@ -38,6 +38,7 @@ type Config struct {
 	Connections []AIConnection    `json:"connections,omitempty"` // the person's other AI setups (connections.go)
 	HelperOff   bool              `json:"helperOff,omitempty"`   // do not run the Potluck helper's model
 	HeadChoice  string            `json:"headChoice,omitempty"`  // "" = automatic
+	LastHead    string            `json:"lastHead,omitempty"`    // the computer the main model last ran on (the helper keeps off it)
 	LastModel   *ModelRef         `json:"lastModel,omitempty"`
 	// Known remembers where each model that Potluck downloaded came from, by file name, so
 	// it can be started again the same way from the chat page.

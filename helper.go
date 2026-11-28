@@ -118,9 +118,9 @@ func (h *Host) pickHelperNode(need int64) (string, string, error) {
 		free     int64
 		head     bool
 	}
-	headChoice := ""
+	headChoice, lastHead := "", ""
 	if h.cfg != nil {
-		headChoice = h.cfg.Get().HeadChoice
+		headChoice, lastHead = h.cfg.Get().HeadChoice, h.cfg.Get().LastHead
 	}
 	var cs []cand
 	for id, n := range h.nodes {
@@ -133,7 +133,10 @@ func (h *Host) pickHelperNode(need int64) (string, string, error) {
 		}
 		// "busy": anything to do with the main model (running it, holding part of it, or chosen
 		// to run it) or a crew member, so the helper never crowds them.
-		busy := (id == h.cluster.Head && h.cluster.Phase != "idle") || n.Role != "" || n.Held > 0 || id == headChoice || h.crewReserveLocked(id) > 0
+		// The computer the main model last ran on counts too, running or not: the helper put
+		// there while the model was stopped took the 1.4 GB its next start needed (seen on
+		// Monolith 2026-11-27: the conversation memory fell from 16,384 to 8,192 tokens).
+		busy := id == h.cluster.Head || id == h.lastSolo || id == lastHead || n.Role != "" || n.Held > 0 || id == headChoice || h.crewReserveLocked(id) > 0
 		cs = append(cs, cand{id, n.Info.Name, free, busy})
 	}
 	if len(cs) == 0 {

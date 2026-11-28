@@ -1316,7 +1316,9 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 		}
 		if err == nil {
 			h.cluster.Phase = "running"
+			head := h.cluster.Head
 			h.mu.Unlock()
+			h.cfg.Update(func(c *Config) { c.LastHead = head })
 			return
 		}
 		// Clean up while still busy, so no new start runs into this one's stopAll.
