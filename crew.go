@@ -117,6 +117,10 @@ func (h *Host) StartCrew(name, node string, model ModelRef, ctxSize int) (string
 		h.mu.Unlock()
 		return "", fmt.Errorf("%s is busy with the main model; pick another computer or stop the main model first", n.Info.Name)
 	}
+	if why := n.Info.throttled(); why != "" {
+		h.mu.Unlock()
+		return "", errors.New(why)
+	}
 	if name == "" {
 		name = n.Info.Name + "-" + strings.TrimSuffix(model.File, ".gguf")
 	}
@@ -316,7 +320,29 @@ func (h *Host) StopCrew(name string) error {
 	if c == nil {
 		return errors.New("no crew member by that name")
 	}
-	return h.call(c.Node, "stop_aux", map[string]string{"name": c.Name}, nil, 30*time.Second)
+	if err := h.call(c.Node, "stop_aux", map[string]string{"name": c.Name}, nil, 30*time.Second); err != nil {
+		// Seen 2026-11-28: a stop that met a dropped connection was forgotten here while the
+		// engine kept running on the computer, holding 4 GB. Keep asking until it answers.
+		go h.retryStopAux(c.Node, c.Name)
+	}
+	return nil
+}
+
+// retryStopAux keeps asking a computer to stop a crew engine, every 20 seconds for up to an
+// hour, unless a member of that name is started again meanwhile.
+func (h *Host) retryStopAux(node, name string) {
+	for i := 0; i < 180; i++ {
+		time.Sleep(20 * time.Second)
+		h.mu.Lock()
+		_, again := h.crew[name]
+		h.mu.Unlock()
+		if again {
+			return
+		}
+		if h.call(node, "stop_aux", map[string]string{"name": name}, nil, 30*time.Second) == nil {
+			return
+		}
+	}
 }
 
 // crewChatModels lists running crew members for the chat's model menu and /v1/models.

@@ -51,3 +51,19 @@ func TestAnswerNudgeSteps(t *testing.T) {
 		t.Fatalf("nudges at %v, want [20 35 50]", got)
 	}
 }
+
+func TestSpeedLimitAndThrottled(t *testing.T) {
+	out := "Note: No thermal warning level has been recorded\n\tCPU_Scheduler_Limit \t= 100\n\tCPU_Available_CPUs \t= 12\n\tCPU_Speed_Limit \t= 20\n"
+	if v := speedLimit(out); v != 20 {
+		t.Fatalf("speedLimit = %d, want 20", v)
+	}
+	if speedLimit("no such line") != 0 {
+		t.Fatal("want 0 when pmset says nothing")
+	}
+	if (NodeInfo{Name: "mb", SpeedLimit: 20}).throttled() == "" {
+		t.Fatal("20% should count as throttled")
+	}
+	if (NodeInfo{Name: "mb", SpeedLimit: 100}).throttled() != "" || (NodeInfo{}).throttled() != "" {
+		t.Fatal("full speed or unknown should not count")
+	}
+}

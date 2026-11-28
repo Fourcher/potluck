@@ -100,6 +100,29 @@ type NodeInfo struct {
 	// HeldBytes is model memory this app's own processes hold right now, so that planning a
 	// restart does not count it as "in use by something else".
 	HeldBytes uint64 `json:"heldBytes"`
+	// SpeedLimit is the share of its full processor speed the system lets this computer run
+	// at, in percent (0 when not known). macOS lowers it after the computer overheats: seen
+	// 2026-11-28 on an Intel MacBook Pro after three "Dark Wake Thermal Emergency" sleeps, held
+	// at 20%, where a crew model read 3.3 words a second against 13 to 15 on a like laptop.
+	SpeedLimit int `json:"speedLimit,omitempty"`
+}
+
+// throttled says why a computer is too slowed down to be given work now, or "" when it is not.
+func (n NodeInfo) throttled() string {
+	if n.SpeedLimit > 0 && n.SpeedLimit < 60 {
+		return fmt.Sprintf("%s is held at %d%% of its processor speed by the system, usually after it overheated; "+
+			"give it air (lid open, on a hard surface) and it recovers", n.Name, n.SpeedLimit)
+	}
+	return ""
+}
+
+// speedLimit reads macOS's processor speed cap from "pmset -g therm" (CPU_Speed_Limit = 20).
+func speedLimit(out string) int {
+	if m := regexp.MustCompile(`CPU_Speed_Limit\s*=\s*(\d+)`).FindStringSubmatch(out); m != nil {
+		v, _ := strconv.Atoi(m[1])
+		return v
+	}
+	return 0
 }
 
 func run(timeout time.Duration, name string, args ...string) string {
@@ -425,6 +448,7 @@ func (n *NodeInfo) refresh(dataDir string) {
 			}
 		}
 		n.RAMAvail = pages * page
+		n.SpeedLimit = speedLimit(run(3*time.Second, "pmset", "-g", "therm"))
 		// macOS can reclaim far more than those page counts suggest (compressed and cached
 		// memory); its own "free percentage" is the better guide when it is higher.
 		if m := regexp.MustCompile(`free percentage: (\d+)%`).FindStringSubmatch(run(3*time.Second, "memory_pressure")); m != nil {

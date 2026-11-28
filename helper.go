@@ -122,7 +122,7 @@ func (h *Host) pickHelperNode(need int64) (string, string, error) {
 	}
 	var cs []cand
 	for id, n := range h.nodes {
-		if !n.Online || !n.Info.Limits.ActiveNow(now) {
+		if !n.Online || !n.Info.Limits.ActiveNow(now) || n.Info.throttled() != "" {
 			continue
 		}
 		free := int64(n.Info.RAMAvail)
