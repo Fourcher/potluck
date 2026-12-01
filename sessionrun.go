@@ -1890,7 +1890,7 @@ func (st *sessionStore) slotCacheActive() bool {
 		return false
 	}
 	st.host.mu.Lock()
-	active := st.host.cluster.Phase == "running" && (st.host.cluster.Plan == nil || !st.host.cluster.Plan.Stream)
+	active := st.host.cluster.Phase == "running" && (st.host.cluster.Plan == nil || (!st.host.cluster.Plan.Stream && !st.host.cluster.Plan.Magnitude))
 	st.host.mu.Unlock()
 	return active
 }

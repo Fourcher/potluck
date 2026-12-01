@@ -61,7 +61,51 @@ mv "$TMP/$FILE" "$BIN_DIR/potluck"
 chmod 755 "$BIN_DIR/potluck"
 say "Installed $("$BIN_DIR/potluck" version 2>/dev/null || echo Potluck) to $BIN_DIR/potluck"
 
-# A menu entry on desktops.
+# A native-window desktop launcher + menu entry on Linux desktops (matches macOS/Windows app windows).
+cat > "$BIN_DIR/potluck-desktop" <<'LAUNCH'
+#!/bin/sh
+set -e
+BIN_DIR="$(dirname "$0")"
+DATA_DIR="${POTLUCK_DATA:-$HOME/.local/share/potluck}"
+URL="${POTLUCK_URL:-http://127.0.0.1:7716}"
+mkdir -p "$DATA_DIR/logs"
+if ! curl -fsS "$URL/api/state" >/dev/null 2>&1; then
+  nohup "$BIN_DIR/potluck" --data "$DATA_DIR" --no-browser >> "$DATA_DIR/logs/potluck.log" 2>&1 < /dev/null &
+  i=0
+  while [ "$i" -lt 30 ]; do
+    curl -fsS "$URL/api/state" >/dev/null 2>&1 && break
+    sleep 0.2
+    i=$((i + 1))
+  done
+fi
+if command -v python3 >/dev/null 2>&1 && python3 -c "import gi; gi.require_version('WebKit2', '4.1')" 2>/dev/null; then
+  exec python3 - "$URL" <<'PY'
+import sys, gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('WebKit2', '4.1')
+from gi.repository import Gtk, WebKit2
+w = Gtk.Window(title="Potluck")
+w.set_default_size(1180, 820)
+v = WebKit2.WebView()
+v.load_uri(sys.argv[1])
+w.add(v)
+w.connect("destroy", Gtk.main_quit)
+w.show_all()
+Gtk.main()
+PY
+fi
+for br in chromium chromium-browser google-chrome brave-browser microsoft-edge epiphany; do
+  if command -v "$br" >/dev/null 2>&1; then
+    case "$br" in
+      epiphany) exec "$br" --application-mode "$URL" ;;
+      *) exec "$br" --app="$URL" ;;
+    esac
+  fi
+done
+exec xdg-open "$URL"
+LAUNCH
+chmod 755 "$BIN_DIR/potluck-desktop"
+
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ -d "$APPS" ]; then
   mkdir -p "$APPS"
@@ -70,11 +114,11 @@ if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ -d "$APPS" ]; then
 Type=Application
 Name=Potluck
 Comment=Private AI on the computers you already own
-Exec=$BIN_DIR/potluck --data $DATA_DIR
+Exec=$BIN_DIR/potluck-desktop
 Terminal=false
 Categories=Utility;Network;
 EOF
-  say "Added Potluck to your applications menu."
+  say "Added Potluck desktop app to your applications menu."
 fi
 
 case ":$PATH:" in

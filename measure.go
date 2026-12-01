@@ -69,7 +69,7 @@ func parseMemReport(log string) (MeasureRes, bool) {
 
 // measureHead runs the engine's dry run for a start on this computer alone.
 func (a *Agent) measureHead(in StartHeadReq) (any, error) {
-	if in.Stream {
+	if in.Stream || in.Magnitude {
 		return nil, errors.New("a model read from disk as it runs cannot be measured")
 	}
 	a.mu.Lock()

@@ -60,6 +60,8 @@ type Config struct {
 	// EnginePath: "" = use an engine found on this computer when it is new enough and the
 	// model runs here alone; "potluck" = always Potluck's own; else that llama-server.
 	EnginePath string `json:"enginePath,omitempty"`
+	// MagnitudePath: optional explicit path to the Magnitude single-device MoE engine binary.
+	MagnitudePath string `json:"magnitudePath,omitempty"`
 	// Crew: the crew members the person started (crew.go), brought back after a restart.
 	Crew []CrewSaved `json:"crew,omitempty"`
 	// HFKey: the person's own Hugging Face key, for gated models (hfkey.go). Main only.
@@ -230,6 +232,7 @@ func (a *Agent) Info() NodeInfo {
 		a.info.Name = c.Name
 	}
 	a.info.Limits = c.Limits
+	a.info.MagnitudePath = magnitudeBin(c.MagnitudePath, a.dir)
 	return a.info
 }
 
@@ -398,6 +401,8 @@ type (
 		// Stream: run the model with InferSSD, streaming experts from this computer's disk,
 		// instead of llama.cpp.
 		Stream bool `json:"stream,omitempty"`
+		// Magnitude: run an MoE model on this computer alone using the optional Magnitude backend.
+		Magnitude bool `json:"magnitude,omitempty"`
 		// DenseBytes is the size of the part of the model every word uses. InferSSD puts it on
 		// the graphics card; when the card is too small for it, the card is left out.
 		DenseBytes int64 `json:"denseBytes,omitempty"`
@@ -566,6 +571,14 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 		a.mu.Unlock()
 		a.note("Disk-streaming engine ready", 0, 0)
 		return map[string]string{"dir": dir}, nil
+
+	case "ensure_magnitude":
+		bin := magnitudeBin(a.cfg.Get().MagnitudePath, a.dir)
+		if bin == "" {
+			return nil, errors.New("Magnitude is not installed on this computer (install magnitude or set its path in settings)")
+		}
+		a.note("Magnitude engine ready", 0, 0)
+		return map[string]string{"bin": bin}, nil
 
 	case "fetch_model":
 		var in FetchModelReq
@@ -871,6 +884,9 @@ func (a *Agent) headArgs(in StartHeadReq, model, rt, gpuDev string, rpcList []st
 }
 
 func (a *Agent) startHead(in StartHeadReq) (any, error) {
+	if in.Magnitude {
+		return a.startMagnitude(in)
+	}
 	if in.Stream {
 		return a.startStream(in)
 	}

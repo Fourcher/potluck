@@ -47,6 +47,8 @@ function specs(i) {
 
 function limitsUI(id, L, isMain) {
   const p = L.pedal ?? 100;
+  const fullMem = !!L.fullMemory;
+  const reserve = L.reserveMiB > 0 ? L.reserveMiB : 0;
   return `<div class="limits" data-id="${esc(id)}">
     <label class="sw"><input type="checkbox" data-c="enabled" ${L.enabled ? "checked" : ""}> ${isMain ? "Let this computer help run models too" : "Use this computer"}</label>
     <input type="range" min="0" max="100" step="5" value="${p}" data-c="pedal" aria-label="How hard this computer may work" ${L.enabled ? "" : "disabled"}>
@@ -56,12 +58,31 @@ function limitsUI(id, L, isMain) {
       <input type="time" data-c="schedStart" value="${esc(L.schedStart || "22:00")}" aria-label="Start time">
       <span>and</span>
       <input type="time" data-c="schedEnd" value="${esc(L.schedEnd || "07:00")}" aria-label="End time">
+    </div>
+    <div class="adv-limits">
+      <label class="sw small"><input type="checkbox" data-c="fullMemory" ${fullMem ? "checked" : ""}> Use full memory (skip reserve; rely on crash guard)</label>
+      <div class="row small" style="margin-top:6px">
+        <label>RAM reserve (MiB) <input type="number" min="0" step="128" data-c="reserveMiB" value="${reserve}" style="width:92px" aria-label="RAM reserve in MiB" ${fullMem ? "disabled" : ""}></label>
+        <span class="muted">0 = auto</span>
+      </div>
+      <label class="sw small" style="margin-top:6px"><input type="checkbox" data-c="ignoreThermal" ${L.ignoreThermal ? "checked" : ""}> Override thermal speed lockout</label>
     </div></div>`;
 }
 
 function readLimits(box) {
   const v = n => $(`[data-c=${n}]`, box);
-  return { enabled: v("enabled").checked, pedal: +v("pedal").value, schedOn: v("schedOn").checked, schedStart: v("schedStart").value, schedEnd: v("schedEnd").value };
+  const reserveEl = v("reserveMiB");
+  const reserveMiB = reserveEl ? Math.max(0, parseInt(reserveEl.value, 10) || 0) : 0;
+  return {
+    enabled: v("enabled").checked,
+    pedal: +v("pedal").value,
+    schedOn: v("schedOn").checked,
+    schedStart: v("schedStart").value,
+    schedEnd: v("schedEnd").value,
+    fullMemory: !!(v("fullMemory") && v("fullMemory").checked),
+    reserveMiB,
+    ignoreThermal: !!(v("ignoreThermal") && v("ignoreThermal").checked),
+  };
 }
 
 // rateOf follows a download's bytes between polls to say how fast it goes and how long is left
@@ -170,6 +191,11 @@ function profileLine(n) {
 }
 const benching = {};
 
+function activeCeilings() {
+  const cs = (S && S.main && S.main.ceilings) || {}, now = Date.now();
+  return Object.entries(cs).filter(([, c]) => c && Date.parse(c.until) > now);
+}
+
 function nodeCard(n) {
   const i = n.info, L = i.limits || {};
   const badge = n.role === "head" ? `<span class="badge ok">Runs the model</span>` : n.role === "worker" ? `<span class="badge ok">Holds part of the model</span>` : "";
@@ -177,11 +203,14 @@ function nodeCard(n) {
   const ver = i.version ? `<div class="small muted" style="margin-top:4px">Potluck ${esc(i.version)}</div>` : "";
   const old = !n.isMain && i.version && S.version && i.version !== S.version ? `<div class="note small">This computer has Potluck ${esc(i.version)} and the main computer has ${esc(S.version)}. Update Potluck on ${esc(i.name)} so the two work well together.</div>` : "";
   const slow = !n.isMain && n.online && n.linkMs > 30 ? `<div class="note small">Slow connection to this computer: about ${Math.round(n.linkMs)} ms per round trip. A network cable, or a spot nearer the router, would speed it up.</div>` : "";
+  const therm = i.speedLimit > 0 && i.speedLimit < 60 ? `<div class="note small">System thermal speed limit: ${i.speedLimit}%${L.ignoreThermal || S.main.ignoreThermal ? " (override active)" : " (work paused unless overridden)"}</div>` : "";
+  const ceil = (S.main.ceilings || {})[i.id];
+  const ceilNote = ceil && Date.parse(ceil.until) > Date.now() ? `<div class="note small">Memory guard ceiling: capped at ${gb(ceil.bytes)} until ${new Date(ceil.until).toLocaleTimeString()}. <button class="link" data-a="clearceilings" data-id="${esc(i.id)}">Clear</button></div>` : "";
   return `<div class="card ${n.online ? "" : "off"}" data-node="${esc(i.id)}">
     <div class="row spread"><div class="row"><span class="dot ${n.online ? "on" : ""}" title="${n.online ? "Connected" : "Not connected"}"></span><h3>${esc(i.name)}</h3></div>
       <div class="row">${n.isMain ? `<span class="badge main">Main computer</span>` : ""}${badge}</div></div>
     ${specs(i)}
-    ${ver}<div class="lend">${lend}</div>${old}${slow}${profileLine(n)}
+    ${ver}<div class="lend">${lend}</div>${old}${slow}${therm}${ceilNote}${profileLine(n)}
     ${limitsUI(i.id, L, n.isMain)}
     ${progress(n.status, n.done, n.total, n.info.id)}
     ${n.prepareErr ? `<div class="err small">Its AI engine could not be set up: ${esc(n.prepareErr)}. Potluck tries again by itself, waiting longer each time.</div>` : ""}
@@ -214,7 +243,9 @@ function viewComputers() {
     : fwCmd && !fwHidden() ? `<div class="banner"><div><b>This computer's firewall may keep your other computers out.</b><br><span class="small">If they can't connect, type this in a terminal on this computer (it asks for your password):</span>
       <p class="addr" style="font-size:13px;margin-top:6px;user-select:all;overflow-wrap:anywhere">${esc(fwCmd)}</p>
       <div class="row small" style="margin-top:6px"><button class="link" data-a="copytext" data-text="${esc(fwCmd)}">Copy</button><button class="link" data-a="fwhide">They connect fine, hide this</button></div></div></div>` : "";
-  return `${fw}${pend}
+  const ceils = activeCeilings();
+  const ceilBar = ceils.length ? `<div class="banner"><div class="row spread"><div><b>${ceils.length} memory ${ceils.length === 1 ? "ceiling is" : "ceilings are"} active</b> after an earlier out-of-memory stop. Clear them after closing apps or changing models.</div><button class="btn sm" data-a="clearceilings" data-id="">Clear Memory Ceilings</button></div></div>` : "";
+  return `${fw}${pend}${ceilBar}
     <h1>Your computers</h1>
     <div class="summary">
       <div><b>${ready}</b><span>${ready === 1 ? "computer" : "computers"} ready to work</span></div>
@@ -222,9 +253,12 @@ function viewComputers() {
       <div><b>${gb(m.biggestOffer)}</b><span>the most any one of them has alone</span></div>
     </div>
     <div class="grid">${m.nodes.map(nodeCard).join("")}</div>
-    <p class="small muted" style="margin-top:14px"><label>The model file lives on
-      <select id="headchoice" data-head><option value="">whichever computer lends the most (automatic)</option>${m.nodes.map(n => `<option value="${esc(n.info.id)}" ${m.headChoice === n.info.id ? "selected" : ""}>${esc(n.info.name)}</option>`).join("")}</select></label>
-      That computer downloads the whole model and runs it; the others hold their share in memory.</p>
+    <div class="row spread small muted" style="margin-top:14px">
+      <p style="margin:0"><label>The model file lives on
+        <select id="headchoice" data-head><option value="">whichever computer lends the most (automatic)</option>${m.nodes.map(n => `<option value="${esc(n.info.id)}" ${m.headChoice === n.info.id ? "selected" : ""}>${esc(n.info.name)}</option>`).join("")}</select></label>
+        That computer downloads the whole model and runs it; the others hold their share in memory.</p>
+      <button class="btn sm quiet" data-a="clearceilings" data-id="">Clear Memory Ceilings</button>
+    </div>
     <h2>Add a computer</h2>
     <div class="how">
       <div class="card"><h3>On the same network</h3>
@@ -248,7 +282,9 @@ function phonesView() {
   if (!phones.list || Date.now() - (phones.at || 0) > 15000) { phones.at = Date.now(); phones.list = phones.list || []; loadPhones(); }
   const paired = phones.list.filter(p => !p.pairing);
   const ago = t => { if (!t) return "not connected yet"; const s = (Date.now() - new Date(t)) / 1000; return s < 90 ? "connected just now" : s < 3600 ? `last connected ${Math.round(s / 60)} minutes ago` : `last connected ${new Date(t).toLocaleString()}`; };
-  const rows = paired.map(p => `<div class="file"><span class="q">${esc(p.name)}</span><span></span><span class="n muted small">Paired ${new Date(p.added).toLocaleDateString()} · ${ago(p.seen)}</span>
+  const rows = paired.map(p => `<div class="file"><span class="q">${esc(p.name)}${p.fullOwner ? ` <span class="badge ok">Full owner</span>` : ""}</span>
+    <span><label class="sw small" title="Allow this paired phone to start tasks, use external AI connections, and use the Potluck helper"><input type="checkbox" data-phoneowner="${esc(p.id)}" ${p.fullOwner ? "checked" : ""}> Full owner</label></span>
+    <span class="n muted small">Paired ${new Date(p.added).toLocaleDateString()} · ${ago(p.seen)}</span>
     <span class="row"><button class="btn sm quiet" data-a="phoneforget" data-id="${esc(p.id)}">Remove</button></span></div>`).join("");
   // One QR at a time: first the app's App Store page, then (once they have the app) the pairing code.
   const c = phones.code;
@@ -264,7 +300,7 @@ function phonesView() {
       <p><input type="text" readonly value="${esc(c.link)}" style="width:100%;min-width:260px" onclick="this.select()" aria-label="Pairing link"></p>
       <p style="margin-top:8px">${c.appQR ? `<button class="btn sm quiet" data-a="phonestep" data-step="app">Don't have the app yet?</button> ` : ""}<button class="btn sm quiet" data-a="phonestop">Hide the code</button></p></div></div>`;
   return `<h2>Your iPhone</h2><div class="card">
-    <p class="muted small">Chat with your model from the Potluck iPhone app, at home or, with Tailscale, anywhere. The phone can chat, see what is running and switch models. It cannot run commands on this computer or change settings. The connection is encrypted and only phones you pair here get in.</p>
+    <p class="muted small">Chat with your model from the Potluck iPhone app, at home or, with Tailscale, anywhere. By default a paired phone can chat, see what is running and switch models; turn on <b>Full owner</b> for your own phone to let it start new tasks, use external AI connections, and use the Potluck helper. The connection is encrypted and only phones you pair here get in.</p>
     ${phones.error ? `<div class="err">${esc(phones.error)}</div>` : ""}
     ${rows ? `<div class="files" style="margin-top:8px">${rows}</div>` : ""}
     ${code || `<p style="margin-top:10px"><button class="btn sm" data-a="phonepair">${paired.length ? "Pair another phone" : "Pair a phone"}</button></p>`}

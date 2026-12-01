@@ -315,7 +315,7 @@ func (app *App) serveUI() error {
 		// to big enough) on that computer alone with its disk covering the difference.
 		// A third, for the model families InferSSD knows: one computer streaming the experts
 		// from its disk, which reaches much bigger models than either of the others.
-		return map[string]any{"model": m, "info": info, "plan": h.planFor(info, "", m.Node), "solo": h.bestSolo(info, m.Node), "stream": h.bestStream(info, m.Node)}, nil
+		return map[string]any{"model": m, "info": info, "plan": h.planFor(info, "", m.Node), "solo": h.bestSolo(info, m.Node), "stream": h.bestStream(info, m.Node), "magnitude": h.bestMagnitude(info, m.Node)}, nil
 	})
 
 	api("/api/start", func(r *http.Request) (any, error) {
@@ -669,6 +669,7 @@ func (app *App) serveUI() error {
 		// one-computer mode, and where agent commands start.
 		var in struct {
 			EnginePath      *string   `json:"enginePath"`
+			MagnitudePath   *string   `json:"magnitudePath"`
 			ModelDirs       *[]string `json:"modelDirs"`
 			IdleUnload      *int      `json:"idleUnload"`
 			Single          *bool     `json:"single"`
@@ -687,6 +688,11 @@ func (app *App) serveUI() error {
 				return nil, errors.New("there is no program at " + *in.EnginePath)
 			}
 		}
+		if in.MagnitudePath != nil && strings.TrimSpace(*in.MagnitudePath) != "" {
+			if st, err := os.Stat(strings.TrimSpace(*in.MagnitudePath)); err != nil || st.IsDir() {
+				return nil, errors.New("there is no Magnitude program at " + strings.TrimSpace(*in.MagnitudePath))
+			}
+		}
 		if in.AgentDir != nil && *in.AgentDir != "" {
 			if st, err := os.Stat(*in.AgentDir); err != nil || !st.IsDir() {
 				return nil, errors.New("there is no folder at " + *in.AgentDir)
@@ -695,6 +701,9 @@ func (app *App) serveUI() error {
 		app.cfg.Update(func(c *Config) {
 			if in.EnginePath != nil {
 				c.EnginePath = *in.EnginePath
+			}
+			if in.MagnitudePath != nil {
+				c.MagnitudePath = strings.TrimSpace(*in.MagnitudePath)
 			}
 			if in.ModelDirs != nil {
 				c.ModelDirs = *in.ModelDirs
@@ -731,7 +740,7 @@ func (app *App) serveUI() error {
 				}
 			}
 		})
-		if app.host != nil && in.Single != nil {
+		if app.host != nil && (in.Single != nil || in.MagnitudePath != nil) {
 			app.host.refreshNode(app.id.FP)
 		}
 		app.agent.mu.Lock()
@@ -1067,8 +1076,8 @@ func (app *App) state() map[string]any {
 			"headChoice": c.HeadChoice, "chatURL": "http://127.0.0.1:" + strconv.Itoa(portChat),
 			"totalOffer": total, "biggestOffer": biggest, "lastModel": c.LastModel, "firewall": app.firewall(), "profiles": c.Profiles, "measured": c.Measured,
 			"shareChat": c.ShareChat, "sharedURL": shared, "shareURLs": shareURLs, "shareKey": shareKey, "dataDir": app.dir, "pauseWhy": pauseWhy, "stale": stale,
-			"lastCtx": lastCtx, "single": c.Single, "idleUnload": c.IdleUnload, "asleep": asleep, "enginePath": c.EnginePath, "modelDirs": c.ModelDirs, "agentDir": app.agentDir(), "hasHFKey": c.HFKey != "",
-			"hfOAuthConfigured": h.hfOAuthClientID("") != "", "ceilings": c.Ceilings, "maxSteps": c.MaxSteps, "thinkBudget": c.ThinkBudget, "ignoreThermal": c.IgnoreThermal,
+			"lastCtx": lastCtx, "single": c.Single, "idleUnload": c.IdleUnload, "asleep": asleep, "enginePath": c.EnginePath, "magnitudePath": c.MagnitudePath, "modelDirs": c.ModelDirs, "agentDir": app.agentDir(), "hasHFKey": c.HFKey != "",
+			"hfOAuthConfigured": h.hfOAuthClientID("") != "", "hfOAuthClientID": c.HFOAuthClientID, "ceilings": c.Ceilings, "maxSteps": c.MaxSteps, "thinkBudget": c.ThinkBudget, "ignoreThermal": c.IgnoreThermal,
 		}
 	}
 	if app.helper != nil {

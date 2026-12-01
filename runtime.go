@@ -486,6 +486,9 @@ func (a *Agent) engineCmd(bin string, args ...string) *exec.Cmd {
 	if strings.HasPrefix(strings.ToLower(filepath.Base(bin)), "inferssd") {
 		cmd.Env = append(cmd.Env, a.streamEnv()...)
 	}
+	if strings.HasPrefix(strings.ToLower(filepath.Base(bin)), "magnitude") {
+		cmd.Env = append(cmd.Env, a.magnitudeEnv()...)
+	}
 	if runtime.GOOS == "linux" && !a.info.Musl {
 		cmd.Env = append(cmd.Env, "LD_LIBRARY_PATH="+binDir)
 	}

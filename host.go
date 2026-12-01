@@ -1096,6 +1096,10 @@ func (h *Host) planNodes() []PlanNode {
 			TwoDev: twoDev(n.Info), HasGPU: n.Info.usableGPU() != nil, RAMTotal: int64(n.Info.RAMTotal), LinkMs: n.LinkMs,
 			DiskFree: int64(n.Info.DiskFree)}
 		pn.StreamVariant, pn.StreamWhy = streamVariant(n.Info)
+		pn.MagnitudeOK = n.Info.MagnitudePath != ""
+		if !pn.MagnitudeOK {
+			pn.MagnitudeWhy = "not installed (install magnitude or set its path in settings)"
+		}
 		if n.NoGPU && !uni {
 			pn.GPUBytes, pn.TwoDev, pn.HasGPU = 0, false, false
 		}
@@ -1196,7 +1200,7 @@ func (h *Host) planFor(info *ModelInfo, solo, head string) *Plan {
 	// Too big as it is: try again with the conversation memory's keys stored in 8 bits
 	// (about a quarter less memory, close to no loss in quality, and it works on every
 	// device, unlike 8-bit values, which need flash attention).
-	if !p.Fits && !info.KVKeyQ8 && !p.Stream && info.ContextTotal(max(info.PlanCtx, 1)) > 0 {
+	if !p.Fits && !info.KVKeyQ8 && !p.Stream && !p.Magnitude && info.ContextTotal(max(info.PlanCtx, 1)) > 0 {
 		sq := *info
 		sq.KVKeyQ8 = true
 		if q := h.planForKV(&sq, solo, head); q.Fits {
@@ -1230,6 +1234,17 @@ func (h *Host) planForKV(info *ModelInfo, solo, head string) *Plan {
 		for _, n := range nodes {
 			if n.ID == id {
 				return planStream(info, n, head == id)
+			}
+		}
+		return &Plan{Reason: "That computer is not available right now."}
+	}
+	if id, ok := magnitudeChoice(solo); ok {
+		if head != "" && head != id {
+			return &Plan{Reason: "The model file is on another computer; Magnitude can only run on the computer that holds it."}
+		}
+		for _, n := range nodes {
+			if n.ID == id {
+				return planMagnitude(info, n, head == id)
 			}
 		}
 		return &Plan{Reason: "That computer is not available right now."}
@@ -1492,6 +1507,9 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 					ni.GPUs[i].Usable = false // install the plain build
 				}
 			}
+			if plan.Magnitude {
+				return h.call(p.id, "ensure_magnitude", nil, nil, time.Minute)
+			}
 			if plan.Stream {
 				variant, why := streamVariant(ni)
 				if variant == "" {
@@ -1633,12 +1651,12 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		}
 	}
 	h.mu.Unlock()
-	req := StartHeadReq{File: model.File, Vision: model.Vision, HFKey: currentHFKey(), Workers: plan.WorkerOrder, NGL: ngl, Split: plan.TensorSplit, Ctx: ctxSize, RPCDevices: rpcDevs, Stream: plan.Stream, DenseBytes: info.denseBytes(), KVKeyQ8: plan.KVKeyQ8,
-		ExpertCPU: plan.ExpertCPU, Sampling: samplingArgs(info), MTP: info.MTP && !plan.Stream,
+	req := StartHeadReq{File: model.File, Vision: model.Vision, HFKey: currentHFKey(), Workers: plan.WorkerOrder, NGL: ngl, Split: plan.TensorSplit, Ctx: ctxSize, RPCDevices: rpcDevs, Stream: plan.Stream, Magnitude: plan.Magnitude, DenseBytes: info.denseBytes(), KVKeyQ8: plan.KVKeyQ8,
+		ExpertCPU: plan.ExpertCPU, Sampling: samplingArgs(info), MTP: info.MTP && !plan.Stream && !plan.Magnitude,
 		// Every hardware thread except where it measured slower: the disk in play, or pooled with
 		// whole layers on the head's processor (see threadsFor).
 		AllThreads: plan.Overflow == 0 && !(!plan.Solo && len(plan.Shares) > 0 && plan.Shares[0].CPULayers > 0)}
-	if req.MTP && info.NextN > 0 && !plan.Stream {
+	if req.MTP && info.NextN > 0 && !plan.Stream && !plan.Magnitude {
 		// The predictor's layers (the file's last NextN): their experts stay in memory like the
 		// others' when the plan keeps experts there, and the rest goes where the layers go.
 		for l := max(0, info.Layers-info.NextN); l < info.Layers && l < len(info.LayerBytes); l++ {
@@ -1669,7 +1687,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 	// Check the start against the engine's own report of what it will allocate on each device
 	// (this computer's cards, and each helper's share through its engine), and shrink the
 	// prompt batch or the conversation memory until it truly fits.
-	if !plan.Stream && (ngl > 0 || len(plan.WorkerOrder) > 0) {
+	if !plan.Stream && !plan.Magnitude && (ngl > 0 || len(plan.WorkerOrder) > 0) {
 		if len(plan.WorkerOrder) == 0 {
 			done = h.step("Checking that it fits on the graphics card")
 		} else {
@@ -1937,6 +1955,8 @@ func layoutName(p *Plan) string {
 		}
 	}
 	switch {
+	case p.Magnitude:
+		return names[0] + ", with Magnitude"
 	case p.Stream:
 		return names[0] + ", streaming from disk"
 	case len(names) == 1:

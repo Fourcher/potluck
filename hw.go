@@ -108,6 +108,8 @@ type NodeInfo struct {
 	// 2026-11-28 on an Intel MacBook Pro after three "Dark Wake Thermal Emergency" sleeps, held
 	// at 20%, where a crew model read 3.3 words a second against 13 to 15 on a like laptop.
 	SpeedLimit int `json:"speedLimit,omitempty"`
+	// MagnitudePath is non-empty when the optional Magnitude MoE backend binary is available on this node.
+	MagnitudePath string `json:"magnitudePath,omitempty"`
 }
 
 // throttled says why a computer is too slowed down to be given work now, or "" when it is not

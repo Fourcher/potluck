@@ -543,6 +543,9 @@ type PlanNode struct {
 	DiskFree      int64  `json:"diskFree"`
 	StreamVariant string `json:"streamVariant,omitempty"`
 	StreamWhy     string `json:"streamWhy,omitempty"`
+	// Optional Magnitude single-device MoE engine availability (magnitude.go).
+	MagnitudeOK  bool   `json:"magnitudeOK,omitempty"`
+	MagnitudeWhy string `json:"magnitudeWhy,omitempty"`
 }
 
 // PlanShare is what one computer ends up holding.
@@ -574,9 +577,10 @@ type Plan struct {
 	// those layers.
 	CardTrunk  bool  `json:"cardTrunk,omitempty"`
 	ExpertCPU  []int `json:"expertCPU,omitempty"`
-	Solo       bool  `json:"solo"`     // one computer alone, letting its disk stand in for missing memory
-	Stream     bool  `json:"stream"`   // that computer runs InferSSD, streaming experts from its disk
-	Overflow   int64 `json:"overflow"` // bytes of the model that do not fit in that computer's memory
+	Solo       bool  `json:"solo"`                // one computer alone, letting its disk stand in for missing memory
+	Stream     bool  `json:"stream"`              // that computer runs InferSSD, streaming experts from its disk
+	Magnitude  bool  `json:"magnitude,omitempty"` // that computer runs Magnitude, streaming MoE experts on one device
+	Overflow   int64 `json:"overflow"`            // bytes of the model that do not fit in that computer's memory
 	ModelBytes int64 `json:"modelBytes"`
 	OfferedSum int64 `json:"offeredSum"`
 	BiggestOne int64 `json:"biggestOne"` // most any single computer offers
