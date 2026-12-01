@@ -26,9 +26,12 @@ import (
 
 const (
 	thinkBackstopOff = 0
-	thinkBackstopOn  = 8192
 	thinkStopMessage = "Stop thinking now and give the answer."
 )
+
+// thinkBackstopOn optionally caps thinking tokens globally when > 0. By default (0), thinking
+// is uncapped so the model uses its native reasoning depth up to available context.
+var thinkBackstopOn = 0
 
 // thinkLevel reads the request's thinking field: "" when absent.
 func thinkLevel(v any) string {
@@ -92,11 +95,14 @@ func applyThinking(body map[string]any) bool {
 	if _, set := body["reasoning_budget_tokens"]; !set {
 		if lvl == "off" {
 			body["reasoning_budget_tokens"] = thinkBackstopOff
-		} else {
+			if _, set := body["reasoning_budget_message"]; !set {
+				body["reasoning_budget_message"] = thinkStopMessage
+			}
+		} else if thinkBackstopOn > 0 {
 			body["reasoning_budget_tokens"] = thinkBackstopOn
-		}
-		if _, set := body["reasoning_budget_message"]; !set {
-			body["reasoning_budget_message"] = thinkStopMessage
+			if _, set := body["reasoning_budget_message"]; !set {
+				body["reasoning_budget_message"] = thinkStopMessage
+			}
 		}
 	}
 	return true

@@ -1001,12 +1001,19 @@ func (h *Host) runtimeSpec(info NodeInfo, isHead bool) (RuntimeSpec, error) {
 
 // ---------- planning ----------
 
-// offer is how much memory a computer lends, after its pedal and a safety reserve: an
-// eighth of its memory, at least 1.5 GB and at most 3 GB. Past 24 GB an eighth is more than
-// the system needs: Monolith (32 GB) was refused Inkling 2 Q6_K 130 MB short with 4 GB kept
-// free, yet ran it for hours that morning with about 3 GB free and no low-memory warning.
+// offer is how much memory a computer lends, after its pedal and safety reserve.
+// By default the reserve is an eighth of RAM (clamped to 1.5–3 GiB), or overridden per node
+// via Limits.ReserveMiB / Limits.FullMemory (relying on the active guard.go watchdog).
 func offer(info NodeInfo, held int64) (cpu, gpu int64, unified bool) {
-	reserve := min(max(int64(info.RAMTotal/8), 1536<<20), 3<<30)
+	var reserve int64
+	switch {
+	case info.Limits.FullMemory || info.Limits.ReserveMiB < 0:
+		reserve = 0
+	case info.Limits.ReserveMiB > 0:
+		reserve = int64(info.Limits.ReserveMiB) << 20
+	default:
+		reserve = min(max(int64(info.RAMTotal/8), 1536<<20), 3<<30)
+	}
 	avail := int64(info.RAMAvail) + held
 	if avail > int64(info.RAMTotal) {
 		avail = int64(info.RAMTotal)
@@ -1020,14 +1027,21 @@ func offer(info NodeInfo, held int64) (cpu, gpu int64, unified bool) {
 	if g := info.usableGPU(); g != nil {
 		if g.Unified {
 			// Everything planned here goes on the graphics chip, which macOS lets hold only
-			// part of the RAM (metal.go; VRAMTotal is that limit). Past it the chip runs out
-			// of memory, as it did on the Mac mini on 2026-11-23.
-			if lim := int64(g.VRAMTotal) - (500 << 20); g.VRAMTotal > 0 && cpu > lim {
+			// part of the RAM (metal.go; VRAMTotal is that limit).
+			margin := int64(500 << 20)
+			if info.Limits.FullMemory {
+				margin = 0
+			}
+			if lim := int64(g.VRAMTotal) - margin; g.VRAMTotal > 0 && cpu > lim {
 				cpu = max(lim, 0)
 			}
 			return 0, cpu, true
 		}
-		v := int64(g.VRAMFree) - (500 << 20)
+		vmargin := int64(500 << 20)
+		if info.Limits.FullMemory {
+			vmargin = 0
+		}
+		v := int64(g.VRAMFree) - vmargin
 		if v > 0 {
 			gpu = v * pedal / 100
 		}
@@ -1161,7 +1175,7 @@ func (h *Host) autoCtx(info *ModelInfo, file, solo, head string) int {
 	if best < floor {
 		return best
 	}
-	for c := floor * 2; c <= limit && c <= 1<<18; c *= 2 {
+	for c := floor * 2; c <= limit; c *= 2 {
 		p := try(c)
 		if !good(p) || !samePlacement(p, bestPlan) {
 			break

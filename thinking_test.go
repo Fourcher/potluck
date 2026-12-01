@@ -23,4 +23,19 @@ func TestApplyThinking(t *testing.T) {
 	if applyThinking(map[string]any{"model": "potluck"}) {
 		t.Fatal("no thinking field: nothing to change")
 	}
+	// Default thinking on: uncapped (no hardcoded 8192 reasoning_budget_tokens injected).
+	b = map[string]any{"model": "potluck", "thinking": true}
+	applyThinking(b)
+	if _, capped := b["reasoning_budget_tokens"]; capped {
+		t.Fatalf("thinking on should be uncapped by default, got %v", b)
+	}
+	// thinkingFor should not downgrade review/verify/explore sessions to medium/low.
+	for _, s := range []*Session{{Mode: "review"}, {Kind: "verify"}, {Kind: "explore"}} {
+		if got := thinkingFor(s, true); got != "high" {
+			t.Fatalf("thinkingFor(%+v, true) = %q, want high", s, got)
+		}
+	}
+	if got := thinkingFor(&Session{Policy: Policy{ThinkLevel: "xhigh"}}, true); got != "xhigh" {
+		t.Fatalf("custom ThinkLevel: got %q, want xhigh", got)
+	}
 }

@@ -619,8 +619,9 @@ func (app *App) serveUI() error {
 			return map[string]any{"phones": h.Phones(), "push": push}, nil
 		}
 		var in struct {
-			Action string `json:"action"` // pair | stop | forget | push | test
-			ID     string `json:"id"`
+			Action    string `json:"action"` // pair | stop | forget | access | push | test
+			ID        string `json:"id"`
+			FullOwner bool   `json:"fullOwner"`
 			PushConfig
 		}
 		if err := body(r, &in); err != nil {
@@ -652,6 +653,11 @@ func (app *App) serveUI() error {
 			h.StopPairing()
 		case "forget":
 			h.ForgetPhone(in.ID)
+		case "access":
+			if err := h.SetPhoneAccess(in.ID, in.FullOwner); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "fullOwner": in.FullOwner}, nil
 		default:
 			return nil, errors.New("unknown action")
 		}
@@ -662,12 +668,16 @@ func (app *App) serveUI() error {
 		// Settings for using Potluck on this computer: engine, model folders, idle unload,
 		// one-computer mode, and where agent commands start.
 		var in struct {
-			EnginePath *string   `json:"enginePath"`
-			ModelDirs  *[]string `json:"modelDirs"`
-			IdleUnload *int      `json:"idleUnload"`
-			Single     *bool     `json:"single"`
-			AgentDir   *string   `json:"agentDir"`
-			HFKey      *string   `json:"hfKey"`
+			EnginePath      *string   `json:"enginePath"`
+			ModelDirs       *[]string `json:"modelDirs"`
+			IdleUnload      *int      `json:"idleUnload"`
+			Single          *bool     `json:"single"`
+			AgentDir        *string   `json:"agentDir"`
+			HFKey           *string   `json:"hfKey"`
+			HFOAuthClientID *string   `json:"hfOAuthClientID"`
+			MaxSteps        *int      `json:"maxSteps"`
+			ThinkBudget     *int      `json:"thinkBudget"`
+			IgnoreThermal   *bool     `json:"ignoreThermal"`
 		}
 		if err := body(r, &in); err != nil {
 			return nil, err
@@ -699,6 +709,18 @@ func (app *App) serveUI() error {
 				c.HFKey = strings.TrimSpace(*in.HFKey)
 				setHFKey(c.HFKey)
 			}
+			if in.HFOAuthClientID != nil {
+				c.HFOAuthClientID = strings.TrimSpace(*in.HFOAuthClientID)
+			}
+			if in.MaxSteps != nil {
+				c.MaxSteps = *in.MaxSteps
+			}
+			if in.ThinkBudget != nil && *in.ThinkBudget >= 0 {
+				c.ThinkBudget = *in.ThinkBudget
+			}
+			if in.IgnoreThermal != nil {
+				c.IgnoreThermal = *in.IgnoreThermal
+			}
 			if in.Single != nil {
 				c.Single = *in.Single
 				if c.Single {
@@ -716,6 +738,125 @@ func (app *App) serveUI() error {
 		app.agent.engineChoiceAt = time.Time{}
 		app.agent.mu.Unlock()
 		return nil, nil
+	})
+
+	// Clear or inspect memory guard ceilings (hostguard.go).
+	api("/api/ceilings", func(r *http.Request) (any, error) {
+		h, err := needMain()
+		if err != nil {
+			return nil, err
+		}
+		if r.Method == http.MethodGet {
+			return map[string]any{"ceilings": h.cfg.Get().Ceilings}, nil
+		}
+		var in struct {
+			Action string `json:"action"` // clear
+			ID     string `json:"id"`     // empty = clear all
+		}
+		if err := body(r, &in); err != nil {
+			return nil, err
+		}
+		if in.Action == "" || in.Action == "clear" {
+			h.ClearCeilings(in.ID)
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, errors.New("unknown action")
+	})
+
+	// PirateFace magnet / torrent download with optional SHA-256 verification (store.go).
+	api("/api/pirate/download", func(r *http.Request) (any, error) {
+		h, err := needMain()
+		if err != nil {
+			return nil, err
+		}
+		var in struct {
+			Magnet string `json:"magnet"`
+			Repo   string `json:"repo"`
+			SHA256 string `json:"sha256"`
+		}
+		if err := body(r, &in); err != nil {
+			return nil, err
+		}
+		return h.StartPirateDownload(r.Context(), in.Magnet, in.Repo, in.SHA256)
+	})
+
+	// Sign in with Hugging Face (OAuth 2.0 + PKCE S256, hfkey.go).
+	api("/api/hf/oauth/status", func(r *http.Request) (any, error) {
+		h, err := needMain()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"configured":  h.hfOAuthClientID("") != "",
+			"hasKey":      h.cfg.Get().HFKey != "",
+			"redirectURI": hfOAuthRedirectURI(),
+		}, nil
+	})
+
+	api("/api/hf/oauth/start", func(r *http.Request) (any, error) {
+		h, err := needMain()
+		if err != nil {
+			return nil, err
+		}
+		var in struct {
+			ClientID    string `json:"clientID"`
+			RedirectURI string `json:"redirectURI"`
+		}
+		_ = body(r, &in)
+		authURL, state, err := h.StartHFOAuth(in.ClientID, in.RedirectURI)
+		if err != nil {
+			return nil, err
+		}
+		redir := in.RedirectURI
+		if strings.TrimSpace(redir) == "" {
+			redir = hfOAuthRedirectURI()
+		}
+		return map[string]any{"authURL": authURL, "state": state, "redirectURI": redir}, nil
+	})
+
+	api("/api/hf/oauth/exchange", func(r *http.Request) (any, error) {
+		h, err := needMain()
+		if err != nil {
+			return nil, err
+		}
+		var in struct {
+			State string `json:"state"`
+			Code  string `json:"code"`
+		}
+		if err := body(r, &in); err != nil {
+			return nil, err
+		}
+		return h.CompleteHFOAuth(r.Context(), in.State, in.Code)
+	})
+
+	// Browser OAuth redirect target (loopback host + one-time cryptographic state check).
+	mux.HandleFunc("/api/hf/oauth/callback", func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.Host)
+		if host != "127.0.0.1" && host != "localhost" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if app.host == nil {
+			http.Error(w, "not the main computer", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if e := r.URL.Query().Get("error"); e != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("<!doctype html><html><body><h2>Hugging Face sign-in cancelled</h2><p>" + htmlEscape(firstNonEmpty(r.URL.Query().Get("error_description"), e)) + "</p></body></html>"))
+			return
+		}
+		res, err := app.host.CompleteHFOAuth(r.Context(), r.URL.Query().Get("state"), r.URL.Query().Get("code"))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("<!doctype html><html><body><h2>Hugging Face sign-in failed</h2><p>" + htmlEscape(err.Error()) + "</p></body></html>"))
+			return
+		}
+		who := ""
+		if res.User != "" {
+			who = " as " + htmlEscape(res.User)
+		}
+		_, _ = w.Write([]byte("<!doctype html><html><body><h2>Signed in to Hugging Face" + who + "</h2><p>You can close this window and return to Potluck.</p></body></html>"))
 	})
 
 	api("/api/stop", func(r *http.Request) (any, error) {
@@ -927,6 +1068,7 @@ func (app *App) state() map[string]any {
 			"totalOffer": total, "biggestOffer": biggest, "lastModel": c.LastModel, "firewall": app.firewall(), "profiles": c.Profiles, "measured": c.Measured,
 			"shareChat": c.ShareChat, "sharedURL": shared, "shareURLs": shareURLs, "shareKey": shareKey, "dataDir": app.dir, "pauseWhy": pauseWhy, "stale": stale,
 			"lastCtx": lastCtx, "single": c.Single, "idleUnload": c.IdleUnload, "asleep": asleep, "enginePath": c.EnginePath, "modelDirs": c.ModelDirs, "agentDir": app.agentDir(), "hasHFKey": c.HFKey != "",
+			"hfOAuthConfigured": h.hfOAuthClientID("") != "", "ceilings": c.Ceilings, "maxSteps": c.MaxSteps, "thinkBudget": c.ThinkBudget, "ignoreThermal": c.IgnoreThermal,
 		}
 	}
 	if app.helper != nil {

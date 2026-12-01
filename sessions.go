@@ -32,9 +32,30 @@ type Policy struct {
 	Connectors map[string]bool `json:"connectors"` // switched-on MCP servers (started only if on)
 	All        bool            `json:"all"`        // approve everything: nothing asks (the person accepted the warning)
 	Thinking   bool            `json:"thinking"`
+	// ThinkLevel optionally pins a thinking effort ("minimal", "low", "medium", "high", "xhigh", "max").
+	ThinkLevel string `json:"thinkLevel,omitempty"`
+	// ThinkBudget optionally caps reasoning tokens per step (0 = uncapped up to remaining context).
+	ThinkBudget int `json:"thinkBudget,omitempty"`
+	// MaxSteps overrides the default per-run step limit (0 = generous default, <0 = unlimited).
+	MaxSteps int `json:"maxSteps,omitempty"`
+	// MaxFindings optionally caps review findings (0 = unlimited).
+	MaxFindings int `json:"maxFindings,omitempty"`
+	// MaxCuts optionally overrides consecutive length-cut retries (0 = default).
+	MaxCuts int `json:"maxCuts,omitempty"`
+	// NudgeEvery optionally injects a "finish now" reminder every N steps (0 = off by default).
+	NudgeEvery int `json:"nudgeEvery,omitempty"`
+	// AllowCommands lets a code review run shell commands (tests, linters, builds) even without Policy.All.
+	AllowCommands bool `json:"allowCommands,omitempty"`
+	// ExtraRoots are additional directories the project file tools may access besides the project root.
+	ExtraRoots []string `json:"extraRoots,omitempty"`
 	// AwayMinutes: how long a question waits for the person before the task carries on by
 	// itself (0: the default, 30 minutes; below 0: it waits for ever).
 	AwayMinutes int `json:"awayMinutes,omitempty"`
+	// AwayApprove: when true (or when All is true), an away timeout approves pending permission
+	// requests instead of denying them so unattended overnight tasks keep moving.
+	AwayApprove bool `json:"awayApprove,omitempty"`
+	// MaxResumes overrides how many times a task may auto-resume after Potluck restarts (0 = default 10, <0 = unlimited).
+	MaxResumes int `json:"maxResumes,omitempty"`
 }
 
 // awayUnit is a minute (tests make it shorter).
@@ -70,17 +91,24 @@ type Grants struct {
 }
 
 type SMsg struct {
-	Role      string      `json:"role"` // user | assistant | tool
-	Content   string      `json:"content"`
-	Reasoning string      `json:"reasoning,omitempty"`
-	Calls     []SToolCall `json:"calls,omitempty"`
-	CallID    string      `json:"callId,omitempty"`
-	Name      string      `json:"name,omitempty"`   // tool messages: which tool
-	State     string      `json:"state,omitempty"`  // tool messages: ok | error | denied
-	Images    []string    `json:"images,omitempty"` // user messages: pictures for a model that can see (file paths)
-	At        time.Time   `json:"at"`
-	Stats     *StepStats  `json:"stats,omitempty"` // assistant messages: what the step cost
-	cut       bool        // the engine ended this answer at its length limit, not because it was done
+	Role       string      `json:"role"` // user | assistant | tool
+	Content    string      `json:"content"`
+	Reasoning  string      `json:"reasoning,omitempty"`
+	Calls      []SToolCall `json:"calls,omitempty"`
+	CallID     string      `json:"callId,omitempty"`
+	Name       string      `json:"name,omitempty"`       // tool messages: which tool
+	State      string      `json:"state,omitempty"`      // tool messages: ok | error | denied
+	Images     []string    `json:"images,omitempty"`     // user messages: pictures for a model that can see (file paths)
+	GitContext bool        `json:"gitContext,omitempty"` // injected git snapshot, not a user prompt
+	At         time.Time   `json:"at"`
+	Stats      *StepStats  `json:"stats,omitempty"` // assistant messages: what the step cost
+	cut        bool        // the engine ended this answer at its length limit, not because it was done
+}
+
+// isGitContext identifies injected git-state messages so survey and web-tool checks look at
+// the person's actual task prompt rather than the prepended git status block.
+func isGitContext(m SMsg) bool {
+	return m.GitContext || strings.HasPrefix(m.Content, gitContextPrefix)
 }
 
 // StepStats is the engine's own account of one step: how much of the conversation it read
@@ -166,9 +194,10 @@ type Session struct {
 	// back to disk.
 	saveMu  sync.Mutex
 	deleted bool
-	web     int8   // whether the task is about the web: 0 not yet decided, 1 yes, 2 no (mentionsWeb)
-	crew    string // an explore helper: the crew member it runs on, and that member's memory
-	crewCtx int
+	web       int8   // whether the task is about the web: 0 not yet decided, 1 yes, 2 no (mentionsWeb)
+	crew      string // an explore helper: the crew member it runs on, and that member's memory
+	crewCtx   int
+	slotSaved bool // whether this session's KV/prompt cache slot has been saved to SSD
 }
 
 type ProjectRef struct {
@@ -188,13 +217,15 @@ type SEvent struct {
 }
 
 type sessionStore struct {
-	mu        sync.Mutex
-	dir       string
-	host      *Host
-	sessions  map[string]*Session
-	notify    func(q *Question, s *Session) // phones and other alerts (set by the host)
-	notifyEnd func(s *Session)              // a task finished or stopped with an error
-	lease     *modelLease                   // which task uses the model now (takeModel)
+	mu             sync.Mutex
+	dir            string
+	host           *Host
+	sessions       map[string]*Session
+	notify         func(q *Question, s *Session) // phones and other alerts (set by the host)
+	notifyEnd      func(s *Session)              // a task finished or stopped with an error
+	lease          *modelLease                   // which task uses the model now (takeModel)
+	lastSlot       string                        // session ID currently resident in llama-server slot 0
+	slotCacheForce bool                          // tests may enable SSD slot save/restore against a mock server
 }
 
 func newSessionStore(h *Host, data string) *sessionStore {
@@ -233,7 +264,11 @@ func (st *sessionStore) resumeInterrupted() {
 	st.mu.Unlock()
 	for _, s := range list {
 		s.mu.Lock()
-		ok := s.interrupted && s.Status == "stopped" && s.Resumed < 2 && !s.deleted
+		maxResumes := s.Policy.MaxResumes
+		if maxResumes == 0 {
+			maxResumes = 10
+		}
+		ok := s.interrupted && s.Status == "stopped" && (maxResumes < 0 || s.Resumed < maxResumes) && !s.deleted
 		if ok {
 			s.interrupted = false
 			s.Resumed++
@@ -339,7 +374,7 @@ func (st *sessionStore) send(s *Session, text string) error {
 		s.mu.Lock()
 		s.GitBase, s.GitUntracked = base, untracked
 		if g != "" && len(s.Messages) == 0 {
-			s.Messages = append(s.Messages, SMsg{Role: "user", Content: g, At: time.Now()})
+			s.Messages = append(s.Messages, SMsg{Role: "user", Content: g, GitContext: true, At: time.Now()})
 		}
 	}
 	s.Messages = append(s.Messages, SMsg{Role: "user", Content: text, At: time.Now()})
@@ -431,6 +466,7 @@ func (st *sessionStore) ask(ctx context.Context, s *Session, kind, title, detail
 	}
 	s.mu.Lock()
 	wait := s.Policy.awayAfter()
+	awayApprove := s.Policy.All || s.Policy.AwayApprove
 	s.mu.Unlock()
 	var away <-chan time.Time
 	if wait > 0 {
@@ -449,7 +485,11 @@ func (st *sessionStore) ask(ctx context.Context, s *Session, kind, title, detail
 		select {
 		case ans = <-q.answered: // answered at the same moment: the person's answer counts
 		default:
-			ans, auto = awayAnswer(kind, wait), true
+			if kind != "ask" && awayApprove {
+				ans, auto = "yes", true
+			} else {
+				ans, auto = awayAnswer(kind, wait), true
+			}
 		}
 	}
 	// A question is never changed once shown (watchers read it without the lock): the

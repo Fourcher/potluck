@@ -21,9 +21,21 @@ type scriptModel struct {
 	mu      sync.Mutex
 	replies []string // "text:..." or "call:name:{json args}"
 	seen    [][]map[string]any
+	slots   []string // recorded /slots/0?action=... calls
 }
 
 func (f *scriptModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/slots/") {
+		var sb struct {
+			Filename string `json:"filename"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&sb)
+		f.mu.Lock()
+		f.slots = append(f.slots, r.URL.Query().Get("action")+":"+sb.Filename)
+		f.mu.Unlock()
+		writeJSON(w, map[string]bool{"ok": true})
+		return
+	}
 	var body struct {
 		Messages []map[string]any `json:"messages"`
 		Stream   bool             `json:"stream"`
@@ -337,7 +349,7 @@ func TestLongResultsSavedAndReadable(t *testing.T) {
 		fmt.Fprintf(&b, "line %d of the build log\n", i)
 	}
 	out := st.fitResult(s, SToolCall{ID: "c9", Name: "run_command"}, b.String())
-	if len(out) > 8000 || !strings.Contains(out, "line 1 of") || !strings.Contains(out, "line 5000 of") || !strings.Contains(out, taskOutputPrefix) {
+	if len(out) > 25000 || !strings.Contains(out, "line 1 of") || !strings.Contains(out, "line 5000 of") || !strings.Contains(out, taskOutputPrefix) {
 		t.Fatalf("cut result (%d chars) misses its head, tail or the saved path", len(out))
 	}
 	part, ok, err := st.readTaskOutput(s, "read", map[string]any{"path": taskOutputPrefix + safeName("run_command-c9") + ".txt", "start_line": float64(2500), "max_lines": float64(2)})

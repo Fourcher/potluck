@@ -47,7 +47,7 @@ func (st *sessionStore) startSurvey(ctx context.Context, s *Session) chan survey
 	var task string
 	users := 0
 	for _, m := range s.Messages {
-		if m.Role == "user" {
+		if m.Role == "user" && !isGitContext(m) {
 			users++
 			task = m.Content
 		}

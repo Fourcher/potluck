@@ -154,7 +154,7 @@ func TestTaskSurvivesTooLongResults(t *testing.T) {
 			tool = m.Content
 		}
 	}
-	if !strings.Contains(tool, "lines: its outline, then the first 81") || !strings.Contains(tool, "func a") {
+	if !strings.Contains(tool, fmt.Sprintf("lines: its outline, then the first %d", readLimit(8192))) || !strings.Contains(tool, "func a") {
 		t.Fatalf("long file read whole: %.300s", tool)
 	}
 	f.mu.Lock()
@@ -206,12 +206,12 @@ func TestStepThinkBudgetLeavesRoom(t *testing.T) {
 		lvl       string
 		want      int
 	}{
-		{16384, 2000, "medium", 2048},  // plenty of room: the medium limit
-		{16384, 2000, "high", 4096},    // plenty of room: the high limit
-		{16384, 10741, "medium", 2048}, // the step that thought 5,205 tokens on Monolith
-		{16384, 12000, "high", 1424},   // half of what is left after the answer
-		{16384, 15800, "medium", 256},  // nearly full: the floor
-		{131072, 2000, "high", 4096},
+		{16384, 2000, "medium", 12848}, // remaining context after answer headroom (no hardcoded 2048 cap)
+		{16384, 2000, "high", 12848},   // no hardcoded 4096 cap
+		{16384, 10741, "medium", 4107},
+		{16384, 12000, "high", 2848},
+		{16384, 15800, "medium", 256}, // nearly full: the floor
+		{131072, 2000, "high", 127536},
 	} {
 		if got := stepThinkBudget(c.ctx, c.used, c.lvl); got != c.want {
 			t.Errorf("stepThinkBudget(%d, %d, %s) = %d, want %d", c.ctx, c.used, c.lvl, got, c.want)

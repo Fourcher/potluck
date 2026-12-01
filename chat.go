@@ -25,10 +25,17 @@ import (
 	"time"
 )
 
+// ownerReq marks a request authenticated as a full-owner paired device (e.g. the owner's
+// iPhone with FullOwner enabled in the control panel).
+type ownerReq struct{}
+
 // chatOwner says whether a request comes from this computer itself (not from the local
 // network through the sharing switch, and not from a web page somewhere else that points
-// its requests here).
+// its requests here), or from a paired phone explicitly granted full-owner access.
 func chatOwner(r *http.Request) bool {
+	if v, _ := r.Context().Value(ownerReq{}).(bool); v {
+		return true
+	}
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil || !net.ParseIP(ip).IsLoopback() {
 		return false
@@ -316,10 +323,9 @@ func (h *Host) chatSwitch(file, node string, ctx int) error {
 	if file == "" || strings.ContainsAny(file, `/\`) {
 		return errors.New("which model?")
 	}
-	switch ctx {
-	case 4096, 8192, 16384, 32768, 65536, 131072:
-	default:
-		ctx = 0 // chosen to fit (autoCtx)
+	// Accept 262144 and any valid custom context size (>= 512); 0 chooses automatically (autoCtx).
+	if ctx < 512 {
+		ctx = 0
 	}
 	// A model Potluck downloaded itself is started the way it was first started, so that
 	// helpers fetch their own share instead of receiving it over the local network.

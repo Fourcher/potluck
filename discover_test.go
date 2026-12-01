@@ -223,7 +223,7 @@ func TestRunCommand(t *testing.T) {
 		t.Errorf("ran in a folder that does not exist")
 	}
 	var b limitedBuffer
-	for i := 0; i < 5000; i++ {
+	for i := 0; i < 50000; i++ {
 		_, _ = b.Write([]byte("0123456789\n"))
 	}
 	if s := b.String(); len(s) > outHead+outTail+200 || !strings.Contains(s, "left out") {

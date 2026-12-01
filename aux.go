@@ -26,9 +26,14 @@ type StartAuxReq struct {
 	Ctx     int    `json:"ctx"`
 	NGL     int    `json:"ngl,omitempty"`     // layers on the graphics card; 0 = processor only
 	Threads int    `json:"threads,omitempty"` // 0 = a few (helper) or the same as the main model (crew)
-	// ExpertCPU and KVKeyQ8 are the plan's, as for the main model (placementArgs).
+	// Placement, KV quantization, op-offload, MTP, and batching flags mirroring the main model.
 	ExpertCPU []int    `json:"expertCPU,omitempty"`
 	KVKeyQ8   bool     `json:"kvKeyQ8,omitempty"`
+	KVValQ8   bool     `json:"kvValQ8,omitempty"`
+	OpOffload bool     `json:"opOffload,omitempty"`
+	MTP       bool     `json:"mtp,omitempty"`
+	UBatch    int      `json:"ubatch,omitempty"`
+	OutputCPU bool     `json:"outputCPU,omitempty"`
 	Sampling  []string `json:"sampling,omitempty"` // as for the main model (sampling.go)
 }
 
@@ -95,20 +100,7 @@ func (a *Agent) startAux(in StartAuxReq) (any, error) {
 			threads = threadsFor(info, true) // a crew member runs alone on its computer, like the measured one-computer case
 		}
 	}
-	args := []string{"-m", model, "-c", strconv.Itoa(in.Ctx), "-np", "1", "-t", strconv.Itoa(threads),
-		"--host", "127.0.0.1", "--port", strconv.Itoa(port), "-fit", "off", "-lv", "4", "--jinja", "--no-webui",
-		"--alias", name}
-	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8, false, false)...)
-	args = append(args, safeSampling(in.Sampling)...)
-	// Name the device, as the main model does (headArgs): with nothing planned on a card,
-	// none at all, on every build (a Mac's engine would otherwise still use the graphics
-	// chip for its working memory); with layers on one, that card only, not a second card
-	// or the processor's own graphics, which the plan did not count.
-	if base := strings.ToLower(filepath.Base(rt)); in.NGL == 0 {
-		args = append(args, "-dev", "none")
-	} else if gpuDev != "" && (strings.Contains(base, "cuda") || strings.Contains(base, "vulkan")) {
-		args = append(args, "-dev", gpuDev)
-	}
+	args := a.auxArgs(in, model, rt, gpuDev, name, port, threads)
 	p, err := a.startProc("aux-"+name, rt, findBin(rt, "llama-server"), args, true, true)
 	if err != nil {
 		return nil, err
@@ -120,6 +112,39 @@ func (a *Agent) startAux(in StartAuxReq) (any, error) {
 	a.aux[name] = &auxEngine{proc: p, port: port, file: in.File, ctx: in.Ctx}
 	a.mu.Unlock()
 	return map[string]int{"port": port}, nil
+}
+
+// auxArgs builds the llama-server arguments for a crew or helper slot, giving crew engines
+// the same KVValQ8, OpOffload, MTP, UBatch, OutputCPU, and SSD slot-cache capabilities as the main model.
+func (a *Agent) auxArgs(in StartAuxReq, model, rt, gpuDev, name string, port, threads int) []string {
+	if in.Ctx <= 0 {
+		in.Ctx = 16384
+	}
+	args := []string{"-m", model, "-c", strconv.Itoa(in.Ctx), "-np", "1", "-t", strconv.Itoa(threads),
+		"--host", "127.0.0.1", "--port", strconv.Itoa(port), "-fit", "off", "-lv", "4", "--jinja", "--no-webui",
+		"--alias", name}
+	if in.UBatch > 0 {
+		args = append(args, "-ub", strconv.Itoa(in.UBatch))
+	}
+	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8, in.KVValQ8, in.OpOffload)...)
+	if in.OutputCPU && in.NGL > 0 {
+		args = append(args, "-ot", `^output\.weight$=CPU`)
+	}
+	args = append(args, safeSampling(in.Sampling)...)
+	if in.MTP {
+		args = append(args, "--spec-type", "draft-mtp")
+	}
+	if slotDir := a.slotCacheDir(); slotDir != "" {
+		sub := filepath.Join(slotDir, name)
+		_ = os.MkdirAll(sub, 0o700)
+		args = append(args, "--slot-save-path", sub)
+	}
+	if base := strings.ToLower(filepath.Base(rt)); in.NGL == 0 {
+		args = append(args, "-dev", "none")
+	} else if gpuDev != "" && (strings.Contains(base, "cuda") || strings.Contains(base, "vulkan")) {
+		args = append(args, "-dev", gpuDev)
+	}
+	return args
 }
 
 func (a *Agent) stopAux(name string) {

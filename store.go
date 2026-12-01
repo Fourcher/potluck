@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -67,8 +69,12 @@ type StoreModel struct {
 	Likes     int64       `json:"likes"`
 	Blurb     string      `json:"blurb,omitempty"`
 	SizeNote  string      `json:"sizeNote,omitempty"`
+	SizeBytes int64       `json:"sizeBytes,omitempty"`
 	Seeds     int         `json:"seeds,omitempty"`
 	Magnet    string      `json:"magnet,omitempty"`
+	InfoHash  string      `json:"infoHash,omitempty"`
+	Verdict   string      `json:"verdict,omitempty"`
+	Note      string      `json:"note,omitempty"`
 	Files     []StoreFile `json:"files,omitempty"`
 	// Recommended marks the model Potluck suggests trying first.
 	Recommended bool `json:"recommended,omitempty"`
@@ -272,7 +278,12 @@ func (h *Host) judge(files []StoreFile) {
 func (h *Host) storeSearch(source, q string) ([]StoreModel, error) {
 	q = strings.TrimSpace(q)
 	if source == "pirateface" {
-		return pirateSearch(q)
+		models, err := pirateSearch(q)
+		if err != nil {
+			return nil, err
+		}
+		h.judgePirate(models)
+		return models, nil
 	}
 	if q == "" {
 		// The starting shelf: the catalog's picks (checked against these computers), then
@@ -321,15 +332,128 @@ func (h *Host) storeSearch(source, q string) ([]StoreModel, error) {
 	return out, nil
 }
 
-var pirateLine = regexp.MustCompile(`^(\S+/\S+)\s+([\d.]+\s*[KMGT]B)\s+(\d+)\s+seeds?\s+(magnet:\S+)`)
+var pirateLine = regexp.MustCompile(`^(\S+/\S+)\s+([\d.]+\s*[KMGT]i?B)\s+(\d+)\s+seeds?\s+(magnet:\S+)`)
+var pirateBaseURL = "https://pirateface.co"
 
-// pirateSearch reads PirateFace's plain-text search. PirateFace is an index of community
-// torrents of Hugging Face models; nothing from its site is executed, only the listing is read.
+// MagnetInfo holds parsed fields from a BitTorrent magnet URI (v1 btih or v2 btmh).
+type MagnetInfo struct {
+	Raw         string   `json:"raw"`
+	InfoHash    string   `json:"infoHash"`
+	DisplayName string   `json:"displayName,omitempty"`
+	Trackers    []string `json:"trackers,omitempty"`
+	WebSeeds    []string `json:"webSeeds,omitempty"`
+}
+
+// PirateDownloadResult reports the outcome of a PirateFace magnet/torrent download.
+type PirateDownloadResult struct {
+	File     string `json:"file"`
+	Path     string `json:"path"`
+	Size     int64  `json:"size"`
+	SHA256   string `json:"sha256,omitempty"`
+	Verified bool   `json:"verified"`
+	Method   string `json:"method"` // webseed | aria2c | transmission-cli | webtorrent
+	InfoHash string `json:"infoHash,omitempty"`
+}
+
+// parseHumanSize converts human-readable sizes like "18.4 GB", "750 MB", "1.2 TiB" into bytes.
+func parseHumanSize(s string) int64 {
+	s = strings.TrimSpace(strings.ToUpper(s))
+	if s == "" {
+		return 0
+	}
+	var unit int64 = 1
+	for _, u := range []struct {
+		suf  string
+		mult int64
+	}{
+		{"TIB", 1 << 40}, {"TB", 1 << 40},
+		{"GIB", 1 << 30}, {"GB", 1 << 30},
+		{"MIB", 1 << 20}, {"MB", 1 << 20},
+		{"KIB", 1 << 10}, {"KB", 1 << 10},
+		{"B", 1},
+	} {
+		if strings.HasSuffix(s, u.suf) {
+			unit = u.mult
+			s = strings.TrimSpace(strings.TrimSuffix(s, u.suf))
+			break
+		}
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return int64(v * float64(unit))
+}
+
+// parseMagnet parses and validates a magnet URI, extracting infohash, display name, trackers, and web seeds.
+func parseMagnet(raw string) (MagnetInfo, error) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "magnet") {
+		return MagnetInfo{}, errors.New("not a valid magnet link")
+	}
+	q := u.Query()
+	var hash string
+	for _, xt := range q["xt"] {
+		low := strings.ToLower(strings.TrimSpace(xt))
+		if h, ok := strings.CutPrefix(low, "urn:btih:"); ok && len(h) >= 32 {
+			hash = h
+			break
+		}
+		if h, ok := strings.CutPrefix(low, "urn:btmh:1220"); ok && len(h) == 64 {
+			hash = h
+			break
+		}
+	}
+	if hash == "" {
+		return MagnetInfo{}, errors.New("magnet link has no valid BitTorrent infohash (xt=urn:btih:... or urn:btmh:...)")
+	}
+	info := MagnetInfo{
+		Raw:         raw,
+		InfoHash:    hash,
+		DisplayName: strings.TrimSpace(q.Get("dn")),
+		Trackers:    q["tr"],
+	}
+	for _, ws := range q["ws"] {
+		ws = strings.TrimSpace(ws)
+		if pu, err := url.Parse(ws); err == nil && (pu.Scheme == "https" || pu.Scheme == "http") && pu.Host != "" {
+			info.WebSeeds = append(info.WebSeeds, ws)
+		}
+	}
+	return info, nil
+}
+
+// judgePirate runs Potluck's cluster fit check (judge) on every PirateFace search result
+// so users see whether each torrent fits on one computer, pooled, or via disk streaming.
+func (h *Host) judgePirate(models []StoreModel) {
+	if len(models) == 0 {
+		return
+	}
+	files := make([]StoreFile, len(models))
+	for i, m := range models {
+		name := filepath.Base(m.Repo)
+		if !strings.HasSuffix(strings.ToLower(name), ".gguf") {
+			name += ".gguf"
+		}
+		files[i] = StoreFile{File: name, Quant: m.SizeNote, Size: m.SizeBytes}
+	}
+	h.judge(files)
+	for i := range models {
+		if models[i].SizeBytes <= 0 {
+			continue
+		}
+		models[i].Verdict = files[i].Verdict
+		models[i].Note = files[i].Note
+		models[i].Files = []StoreFile{files[i]}
+	}
+}
+
+// pirateSearch reads PirateFace's plain-text search.
 func pirateSearch(q string) ([]StoreModel, error) {
 	if q == "" {
 		q = "gguf"
 	}
-	req, _ := http.NewRequest("GET", "https://pirateface.co/s/"+url.PathEscape(q), nil)
+	req, _ := http.NewRequest("GET", strings.TrimRight(pirateBaseURL, "/")+"/s/"+url.PathEscape(q), nil)
 	req.Header.Set("User-Agent", userAgent)
 	res, err := apiClient.Do(req)
 	if err != nil {
@@ -339,7 +463,7 @@ func pirateSearch(q string) ([]StoreModel, error) {
 	if res.StatusCode != 200 {
 		return nil, fmt.Errorf("PirateFace answered %s", res.Status)
 	}
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 	var out []StoreModel
 	for _, line := range strings.Split(string(body), "\n") {
 		m := pirateLine.FindStringSubmatch(strings.TrimSpace(line))
@@ -347,12 +471,146 @@ func pirateSearch(q string) ([]StoreModel, error) {
 			continue
 		}
 		seeds, _ := strconv.Atoi(m[3])
-		out = append(out, StoreModel{Source: "pirateface", Repo: m[1], SizeNote: m[2], Seeds: seeds, Magnet: m[4]})
-		if len(out) >= 40 {
+		sz := parseHumanSize(m[2])
+		var ih string
+		if mi, err := parseMagnet(m[4]); err == nil {
+			ih = mi.InfoHash
+		}
+		out = append(out, StoreModel{
+			Source: "pirateface", Repo: m[1], SizeNote: m[2], SizeBytes: sz,
+			Seeds: seeds, Magnet: m[4], InfoHash: ih,
+		})
+		if len(out) >= 200 {
 			break
 		}
 	}
 	return out, nil
+}
+
+// StartPirateDownload downloads a PirateFace magnet into the main computer's models directory,
+// using an embedded HTTP web-seed (ws=) if present or an installed BitTorrent CLI (aria2c,
+// transmission-cli, webtorrent), and verifies expectedSHA256 when provided.
+func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSHA256 string) (*PirateDownloadResult, error) {
+	mi, err := parseMagnet(magnet)
+	if err != nil {
+		return nil, err
+	}
+	if h == nil || h.a == nil || h.a.dir == "" {
+		return nil, errors.New("no local model directory configured")
+	}
+	modelsDir := filepath.Join(h.a.dir, "models")
+	if err := os.MkdirAll(modelsDir, 0o755); err != nil {
+		return nil, err
+	}
+	expectedSHA256 = strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if expectedSHA256 != "" && !shaHex.MatchString(expectedSHA256) {
+		return nil, errors.New("expected SHA-256 must be 64 hex characters")
+	}
+
+	// 1. Prefer direct HTTP/HTTPS web-seed (BEP 19) when present in the magnet URI.
+	if len(mi.WebSeeds) > 0 {
+		name := mi.DisplayName
+		if name == "" {
+			name = filepath.Base(repo)
+		}
+		name = filepath.Base(strings.TrimSpace(name))
+		if name == "" || name == "." || name == "/" {
+			name = "pirateface-" + mi.InfoHash[:min(12, len(mi.InfoHash))] + ".gguf"
+		}
+		dest := filepath.Join(modelsDir, name)
+		var lastErr error
+		for _, ws := range mi.WebSeeds {
+			if err := simpleDownload(ctx, ws, dest, expectedSHA256); err == nil {
+				st, statErr := os.Stat(dest)
+				if statErr != nil {
+					return nil, statErr
+				}
+				sum, _ := sha256File(dest)
+				return &PirateDownloadResult{
+					File: name, Path: dest, Size: st.Size(), SHA256: sum,
+					Verified: expectedSHA256 != "" && strings.EqualFold(sum, expectedSHA256),
+					Method:   "webseed", InfoHash: mi.InfoHash,
+				}, nil
+			} else {
+				lastErr = err
+			}
+		}
+		if lastErr != nil {
+			return nil, fmt.Errorf("web-seed download failed: %w", lastErr)
+		}
+	}
+
+	// 2. Otherwise use an installed BitTorrent CLI into a staging subdir and move the .gguf into models/.
+	stageDir := filepath.Join(modelsDir, ".pirate-"+mi.InfoHash[:min(12, len(mi.InfoHash))])
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stageDir)
+
+	var method string
+	var cmd *exec.Cmd
+	switch {
+	case findTool("aria2c") != "":
+		method = "aria2c"
+		cmd = exec.CommandContext(ctx, "aria2c", "--seed-time=0", "--dir", stageDir, "--bt-stop-timeout=300", mi.Raw)
+	case findTool("transmission-cli") != "":
+		method = "transmission-cli"
+		cmd = exec.CommandContext(ctx, "transmission-cli", "-w", stageDir, mi.Raw)
+	case findTool("webtorrent") != "":
+		method = "webtorrent"
+		cmd = exec.CommandContext(ctx, "webtorrent", "download", mi.Raw, "-o", stageDir)
+	default:
+		return nil, fmt.Errorf("no BitTorrent client (aria2c, transmission-cli, or webtorrent) is installed on this computer to fetch magnet %s", mi.InfoHash)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("%s failed: %v (%s)", method, err, trimTo(strings.TrimSpace(string(out)), 300))
+	}
+
+	// Locate the downloaded .gguf (or largest downloaded file) in stageDir.
+	var picked string
+	var pickedSize int64
+	_ = filepath.WalkDir(stageDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		isGGUF := strings.HasSuffix(strings.ToLower(d.Name()), ".gguf")
+		pickedGGUF := strings.HasSuffix(strings.ToLower(picked), ".gguf")
+		if picked == "" || (isGGUF && !pickedGGUF) || (isGGUF == pickedGGUF && info.Size() > pickedSize) {
+			picked, pickedSize = p, info.Size()
+		}
+		return nil
+	})
+	if picked == "" {
+		return nil, errors.New("torrent finished but produced no model file")
+	}
+	sum, err := sha256File(picked)
+	if err != nil {
+		return nil, err
+	}
+	if expectedSHA256 != "" && !strings.EqualFold(sum, expectedSHA256) {
+		return nil, fmt.Errorf("SHA-256 mismatch for %s: got %s, want %s", filepath.Base(picked), sum, expectedSHA256)
+	}
+	finalName := filepath.Base(picked)
+	finalPath := filepath.Join(modelsDir, finalName)
+	if err := os.Rename(picked, finalPath); err != nil {
+		return nil, err
+	}
+	return &PirateDownloadResult{
+		File: finalName, Path: finalPath, Size: pickedSize, SHA256: sum,
+		Verified: expectedSHA256 != "", Method: method, InfoHash: mi.InfoHash,
+	}, nil
+}
+
+func findTool(name string) string {
+	p, err := exec.LookPath(name)
+	if err != nil {
+		return ""
+	}
+	return p
 }
 
 // resolveModel fills in the download address, size and checksum.

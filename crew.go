@@ -114,12 +114,26 @@ func (h *Host) StartCrew(name, node string, model ModelRef, ctxSize int) (string
 		return "", fmt.Errorf("%s isn't lending its memory now (its switch or hours)", n.Info.Name)
 	}
 	if n.Role != "" && h.cluster.Phase != "idle" {
-		h.mu.Unlock()
-		return "", fmt.Errorf("%s is busy with the main model; pick another computer or stop the main model first", n.Info.Name)
+		// Allow co-locating a crew model alongside the main model when spare memory remains.
+		cpu, gpu, _ := offer(n.Info, 0)
+		cpu, gpu = h.capByCeiling(node, cpu, gpu)
+		if r := h.helperReserveLocked(node) + h.crewReserveLocked(node); r > 0 {
+			if r > cpu {
+				gpu = max(0, gpu-(r-cpu))
+			}
+			cpu = max(0, cpu-r)
+		}
+		if cpu+gpu <= 0 {
+			h.mu.Unlock()
+			return "", fmt.Errorf("%s is busy with the main model and has no spare memory for a crew member", n.Info.Name)
+		}
 	}
-	if why := n.Info.throttled(); why != "" {
-		h.mu.Unlock()
-		return "", errors.New(why)
+	ignoreThermal := h.cfg != nil && h.cfg.Get().IgnoreThermal
+	if !ignoreThermal {
+		if why := n.Info.throttled(); why != "" {
+			h.mu.Unlock()
+			return "", errors.New(why)
+		}
 	}
 	if name == "" {
 		name = n.Info.Name + "-" + strings.TrimSuffix(model.File, ".gguf")
@@ -129,9 +143,7 @@ func (h *Host) StartCrew(name, node string, model ModelRef, ctxSize int) (string
 		h.mu.Unlock()
 		return "", fmt.Errorf("a crew member called %s is already running", name)
 	}
-	if ctxSize <= 0 {
-		ctxSize = 16384
-	}
+	// ctxSize == 0 means pick automatically with autoCtx once the model header is read.
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Hour)
 	c := &CrewMember{Name: name, Node: node, NodeName: n.Info.Name, Model: model, Ctx: ctxSize, Phase: "starting", Note: "Reading the model's blueprint", Since: time.Now(), cancel: cancel}
 	if h.crew == nil {
@@ -186,21 +198,24 @@ func (h *Host) startCrew(ctx context.Context, c *CrewMember) error {
 	if err != nil {
 		return fmt.Errorf("could not read the model: %w", err)
 	}
-	info.PlanCtx = c.Ctx
+	auto := c.Ctx <= 0
 	// An engine of this name may still be running on that computer from before Potluck
 	// restarted here (extra engines outlive the main computer's Potluck). The same model at
 	// the same size is taken over as it is; anything else is stopped first, so its memory is
-	// not counted against the new one (seen 2026-11-27: both crew members refused on restore,
-	// 1.7 and 2.2 GB short, while their old engines held that memory).
+	// not counted against the new one.
 	var old AuxStatus
 	if h.call(c.Node, "aux_status", map[string]string{"name": c.Name}, &old, 20*time.Second) == nil && old.Running {
-		if old.Ready && old.File == model.File && (old.Ctx == c.Ctx || old.Ctx == 0) && current() {
+		if old.Ready && old.File == model.File && (auto || old.Ctx == c.Ctx || old.Ctx == 0) && current() {
+			useCtx := c.Ctx
+			if useCtx <= 0 {
+				useCtx = max(old.Ctx, 16384)
+			}
 			h.mu.Lock()
 			var kv int64
-			for _, b := range info.ContextBytes(c.Ctx) {
+			for _, b := range info.ContextBytes(useCtx) {
 				kv += b
 			}
-			c.Model, c.bytes = model, info.FileSize+kv
+			c.Ctx, c.Model, c.bytes = useCtx, model, info.FileSize+kv
 			h.mu.Unlock()
 			return nil
 		}
@@ -210,26 +225,36 @@ func (h *Host) startCrew(ctx context.Context, c *CrewMember) error {
 			return errCrewStopped
 		}
 	}
-	var pn *PlanNode
-	for _, x := range h.planNodes() {
-		if x.ID == c.Node {
-			x := x
-			pn = &x
-		}
-	}
+	pn := h.crewPlanNode(c.Node)
 	if pn == nil {
 		return errors.New("that computer is not available right now")
 	}
+	ctxSize := c.Ctx
+	if auto {
+		ctxSize = h.autoCtxSoloNode(info, model.File, *pn)
+		h.mu.Lock()
+		c.Ctx = ctxSize
+		h.mu.Unlock()
+	}
+	info.PlanCtx = ctxSize
+	if h.cfg != nil {
+		info.WorkSeen = h.cfg.Get().WorkSeen[workKey(model.File, ctxSize)]
+	}
 	plan := planSolo(info, *pn)
+	if !plan.Fits && !info.KVKeyQ8 && info.ContextTotal(max(info.PlanCtx, 1)) > 0 {
+		sq := *info
+		sq.KVKeyQ8 = true
+		if q := planSolo(&sq, *pn); q.Fits {
+			q.KVKeyQ8 = true
+			plan = q
+		}
+	}
 	if !plan.Fits {
 		return errors.New(plan.Reason)
 	}
-	if plan.Overflow > 0 {
-		return fmt.Errorf("it doesn't fit in %s's free memory (%s short); pick a smaller size", c.NodeName, humanBytes(plan.Overflow))
-	}
 	h.mu.Lock()
 	var kv int64
-	for _, b := range info.ContextBytes(c.Ctx) {
+	for _, b := range info.ContextBytes(ctxSize) {
 		kv += b
 	}
 	c.Model, c.bytes = model, info.FileSize+kv
@@ -261,11 +286,67 @@ func (h *Host) startCrew(ctx context.Context, c *CrewMember) error {
 	if !current() {
 		return errCrewStopped
 	}
-	h.crewNote(c, "Loading the model")
 	ngl := plan.NGL
 	if ngl > info.EngineLayers() {
 		ngl = 999
 	}
+	fitReq := StartHeadReq{
+		File:        model.File,
+		Ctx:         ctxSize,
+		NGL:         ngl,
+		ExpertCPU:   plan.ExpertCPU,
+		KVKeyQ8:     plan.KVKeyQ8,
+		Sampling:    samplingArgs(info),
+		MTP:         info.MTP,
+		OpOffloadOK: versionAtLeast(ni.Version, "1.13.0"),
+		AllThreads:  plan.Overflow == 0,
+	}
+	if fitReq.MTP && info.NextN > 0 {
+		for l := max(0, info.Layers-info.NextN); l < info.Layers && l < len(info.LayerBytes); l++ {
+			eb := info.expertBytes(l)
+			trunk := info.LayerBytes[l] - eb
+			if eb > 0 && len(fitReq.ExpertCPU) > 0 {
+				if !slices.Contains(fitReq.ExpertCPU, l) {
+					fitReq.ExpertCPU = append(slices.Clone(fitReq.ExpertCPU), l)
+				}
+				fitReq.MTPHostMiB += eb >> 20
+			} else if ngl > 0 {
+				fitReq.MTPCardMiB += eb >> 20
+			} else {
+				fitReq.MTPHostMiB += eb >> 20
+			}
+			if ngl > 0 {
+				fitReq.MTPCardMiB += trunk >> 20
+			} else {
+				fitReq.MTPHostMiB += trunk >> 20
+			}
+		}
+	}
+	if ngl > 0 {
+		h.crewNote(c, "Checking that it fits on the graphics card")
+		budget := map[string]int64{c.Node: (pn.CPUBytes + pn.GPUBytes) >> 20}
+		if !pn.Unified && plan.Overflow == 0 {
+			budget[hostBudget] = pn.CPUBytes >> 20
+		}
+		var allExperts []int
+		for l := 0; l < info.Layers; l++ {
+			if info.expertBytes(l) > 0 {
+				allExperts = append(allExperts, l)
+			}
+		}
+		f := fitStart(h.measureOn, c.Node, fitReq, auto, 0, allExperts, budget)
+		fitReq.Ctx, fitReq.UBatch, fitReq.ExpertCPU, fitReq.OutputCPU, fitReq.OpOffload, fitReq.KVValQ8 = f.Ctx, f.UBatch, f.ExpertCPU, f.OutputCPU, f.OpOffload, f.KVValQ8
+		if f.Ctx != ctxSize {
+			ctxSize = f.Ctx
+			h.mu.Lock()
+			c.Ctx = ctxSize
+			h.mu.Unlock()
+		}
+		if f.Measured && f.Short > 0 {
+			return fmt.Errorf("it does not fit on %s (%s short)", c.NodeName, humanBytes(f.Short<<20))
+		}
+	}
+	h.crewNote(c, "Loading the model")
 	// Stopped while loading, or before this start was sent: take its engine down again (the
 	// stop may have reached the computer before the start did).
 	stopIt := func() error {
@@ -280,7 +361,21 @@ func (h *Host) startCrew(ctx context.Context, c *CrewMember) error {
 			_ = stopIt()
 		}
 	}()
-	if err := h.call(c.Node, "start_aux", StartAuxReq{Name: c.Name, File: model.File, Ctx: c.Ctx, NGL: ngl, ExpertCPU: plan.ExpertCPU, KVKeyQ8: plan.KVKeyQ8, Sampling: samplingArgs(info)}, nil, time.Minute); err != nil {
+	auxReq := StartAuxReq{
+		Name:      c.Name,
+		File:      model.File,
+		Ctx:       fitReq.Ctx,
+		NGL:       ngl,
+		ExpertCPU: fitReq.ExpertCPU,
+		KVKeyQ8:   fitReq.KVKeyQ8,
+		KVValQ8:   fitReq.KVValQ8,
+		OpOffload: fitReq.OpOffload,
+		MTP:       fitReq.MTP,
+		UBatch:    fitReq.UBatch,
+		OutputCPU: fitReq.OutputCPU,
+		Sampling:  fitReq.Sampling,
+	}
+	if err := h.call(c.Node, "start_aux", auxReq, nil, time.Minute); err != nil {
 		return err
 	}
 	for deadline := time.Now().Add(30 * time.Minute); time.Now().Before(deadline); time.Sleep(3 * time.Second) {
@@ -511,4 +606,95 @@ func (h *Host) crewRoster() []CrewMember {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// crewPlanNode computes a single node's available memory for starting a crew member.
+// Unlike planNodes (which adds back the running main model's Held bytes because a new main
+// model would replace it), crewPlanNode keeps the main model's memory reserved when the node
+// is co-locating crew + main.
+func (h *Host) crewPlanNode(id string) *PlanNode {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.nodes[id]
+	if n == nil || !n.Online || !n.Info.Limits.ActiveNow(time.Now()) {
+		return nil
+	}
+	info := n.Info
+	if h.cfg != nil && h.cfg.Get().Single && id == h.id.FP {
+		info = roomForOne(info)
+	}
+	held := n.Held
+	if n.Role != "" && h.cluster.Phase != "idle" {
+		held = 0 // main model stays resident; crew only uses remaining spare memory
+	}
+	cpu, gpu, uni := offer(info, held)
+	cpu, gpu = h.capByCeiling(id, cpu, gpu)
+	if r := h.helperReserveLocked(id) + h.crewReserveLocked(id); r > 0 {
+		if r > cpu {
+			gpu = max(0, gpu-(r-cpu))
+		}
+		cpu = max(0, cpu-r)
+	}
+	pn := PlanNode{
+		ID: id, Name: n.Info.Name, CPUBytes: cpu, GPUBytes: gpu, Unified: uni,
+		Cores: n.Info.Cores, TwoDev: twoDev(n.Info), HasGPU: n.Info.usableGPU() != nil,
+		RAMTotal: int64(n.Info.RAMTotal), LinkMs: n.LinkMs, DiskFree: int64(n.Info.DiskFree),
+	}
+	pn.StreamVariant, pn.StreamWhy = streamVariant(n.Info)
+	if n.NoGPU && !uni {
+		pn.GPUBytes, pn.TwoDev, pn.HasGPU = 0, false, false
+	}
+	return &pn
+}
+
+// autoCtxSoloNode picks the largest context size that fits cleanly on a single crew node
+// without losing placement, respecting info.CtxTrain without an arbitrary ceiling.
+func (h *Host) autoCtxSoloNode(info *ModelInfo, file string, pn PlanNode) int {
+	const floor = 32768
+	try := func(c int) *Plan {
+		m := *info
+		m.PlanCtx = c
+		if h.cfg != nil {
+			m.WorkSeen = h.cfg.Get().WorkSeen[workKey(file, c)]
+		}
+		p := planSolo(&m, pn)
+		if !p.Fits && !m.KVKeyQ8 && m.ContextTotal(max(m.PlanCtx, 1)) > 0 {
+			sq := m
+			sq.KVKeyQ8 = true
+			if q := planSolo(&sq, pn); q.Fits {
+				q.KVKeyQ8 = true
+				return q
+			}
+		}
+		return p
+	}
+	good := func(p *Plan) bool { return p.Fits && p.Overflow == 0 }
+	limit := info.CtxTrain
+	if limit <= 0 {
+		limit = floor
+	}
+	best, bestPlan := 0, (*Plan)(nil)
+	for _, c := range []int{floor, 16384, 8192} {
+		if c > limit {
+			continue
+		}
+		if p := try(c); good(p) {
+			best, bestPlan = c, p
+			break
+		}
+	}
+	if best == 0 {
+		return min(8192, limit)
+	}
+	if best < floor {
+		return best
+	}
+	for c := floor * 2; c <= limit; c *= 2 {
+		p := try(c)
+		if !good(p) || !samePlacement(p, bestPlan) {
+			break
+		}
+		best = c
+	}
+	return best
 }

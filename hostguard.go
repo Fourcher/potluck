@@ -136,3 +136,17 @@ func (h *Host) capByCeiling(id string, cpu, gpu int64) (int64, int64) {
 	}
 	return c.Bytes - gpu, gpu
 }
+
+// ClearCeilings removes stored memory penalty ceilings (for one node id, or all nodes when id == "").
+func (h *Host) ClearCeilings(id string) {
+	if h.cfg == nil {
+		return
+	}
+	h.cfg.Update(func(cf *Config) {
+		if id == "" {
+			cf.Ceilings = nil
+			return
+		}
+		delete(cf.Ceilings, id)
+	})
+}

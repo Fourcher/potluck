@@ -58,7 +58,7 @@ type limitedBuffer struct {
 	dropped    int
 }
 
-const outHead, outTail = 12 << 10, 20 << 10
+const outHead, outTail = 128 << 10, 256 << 10
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
@@ -104,8 +104,8 @@ func runCommand(ctx context.Context, in RunReq, defDir string) (*RunRes, error) 
 	if t <= 0 {
 		t = 120
 	}
-	if t > 900 {
-		t = 900
+	if t > 86400 {
+		t = 86400
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(t)*time.Second)
 	defer cancel()

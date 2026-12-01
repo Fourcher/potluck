@@ -120,9 +120,10 @@ func (h *Host) pickHelperNode(need int64) (string, string, error) {
 	if h.cfg != nil {
 		headChoice, lastHead = h.cfg.Get().HeadChoice, h.cfg.Get().LastHead
 	}
+	ignoreThermal := h.cfg != nil && h.cfg.Get().IgnoreThermal
 	var cs []cand
 	for id, n := range h.nodes {
-		if !n.Online || !n.Info.Limits.ActiveNow(now) || n.Info.throttled() != "" {
+		if !n.Online || !n.Info.Limits.ActiveNow(now) || (!ignoreThermal && n.Info.throttled() != "") {
 			continue
 		}
 		free := int64(n.Info.RAMAvail)

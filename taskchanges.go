@@ -307,6 +307,8 @@ func splitLines(s string) []string {
 	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
 }
 
+const gitContextPrefix = "(The project's git state as the task starts.)"
+
 // gitContext is what a task starting in a git repository is told about its state: the
 // branch, what is uncommitted, and the latest commits. Empty when git is not there.
 func gitContext(root string) string {
@@ -335,7 +337,7 @@ func gitContext(root string) string {
 	if lines := strings.Split(status, "\n"); len(lines) > 41 {
 		status = strings.Join(lines[:41], "\n") + fmt.Sprintf("\n… and %d more", len(lines)-41)
 	}
-	out := "(The project's git state as the task starts.)\n\n$ git status --short --branch\n" + status
+	out := gitContextPrefix + "\n\n$ git status --short --branch\n" + status
 	if log := run("log", "--oneline", "-5"); log != "" {
 		out += "\n\n$ git log --oneline -5\n" + log
 	}

@@ -26,23 +26,31 @@ import (
 )
 
 type FSReq struct {
-	Op      string `json:"op"`   // list | read | search | write | edit | project
-	Root    string `json:"root"` // the project folder (absolute)
-	Path    string `json:"path"`
-	Start   int    `json:"start"` // read: first line (1-based)
-	Max     int    `json:"max"`   // read: how many lines
-	Query   string `json:"query"` // search: text or /regular expression/
-	Glob    string `json:"glob"`  // list/search: only files matching this pattern (*.go, src/**/*.ts)
-	Content string `json:"content"`
-	Old     string `json:"old"`
-	New     string `json:"new"`
-	All     bool   `json:"all"` // edit: replace every occurrence
+	Op           string   `json:"op"`   // list | read | search | write | edit | project
+	Root         string   `json:"root"` // the project folder (absolute)
+	Path         string   `json:"path"`
+	Start        int      `json:"start"` // read: first line (1-based)
+	Max          int      `json:"max"`   // read: how many lines
+	Query        string   `json:"query"` // search: text or /regular expression/
+	Glob         string   `json:"glob"`  // list/search: only files matching this pattern (*.go, src/**/*.ts)
+	Content      string   `json:"content"`
+	Old          string   `json:"old"`
+	New          string   `json:"new"`
+	All          bool     `json:"all"`                    // edit: replace every occurrence
+	ExtraRoots   []string `json:"extraRoots,omitempty"`   // additional allowed directories (e.g. sibling repos)
+	Unrestricted bool     `json:"unrestricted,omitempty"` // when Policy.All is enabled: allow sibling dirs and symlinks
 }
 
 var fsSkip = map[string]bool{".git": true, "node_modules": true, ".venv": true, "venv": true, "__pycache__": true, "DerivedData": true, ".build": true, "dist": true, "build": true, ".next": true, "target": true}
 
 // inRoot resolves a path inside the project, refusing anything outside it.
 func inRoot(root, rel string) (string, error) {
+	return inRoots(root, nil, false, rel)
+}
+
+// inRoots resolves a path inside root, or inside any configured extra directory, or anywhere
+// reachable when unrestricted (Policy.All) is enabled.
+func inRoots(root string, extra []string, unrestricted bool, rel string) (string, error) {
 	if root == "" || !filepath.IsAbs(root) {
 		return "", errors.New("which project? (an absolute folder path)")
 	}
@@ -52,20 +60,42 @@ func inRoot(root, rel string) (string, error) {
 		p = filepath.Join(root, rel)
 	}
 	p = filepath.Clean(p)
-	if !within(root, p) {
+	allowed := func(candidate string, real bool) bool {
+		if unrestricted {
+			return true
+		}
+		check := func(dir string) bool {
+			dir = filepath.Clean(dir)
+			if real {
+				if r, err := filepath.EvalSymlinks(dir); err == nil {
+					dir = r
+				}
+			}
+			return within(dir, candidate)
+		}
+		if check(root) {
+			return true
+		}
+		for _, ex := range extra {
+			if ex != "" && filepath.IsAbs(ex) && check(ex) {
+				return true
+			}
+		}
+		return false
+	}
+	if !allowed(p, false) {
 		return "", fmt.Errorf("%s is outside the project folder", rel)
 	}
-	// The same check on the real paths: a link inside the project (docs -> the home folder)
-	// must not lead the tools out of it. The project folder itself may sit behind a link.
-	realRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", fmt.Errorf("the project folder %s cannot be opened: %v", root, err)
+	if !unrestricted {
+		if _, err := filepath.EvalSymlinks(root); err != nil {
+			return "", fmt.Errorf("the project folder %s cannot be opened: %v", root, err)
+		}
 	}
 	real, err := realPath(p)
 	if err != nil {
 		return "", err
 	}
-	if !within(realRoot, real) {
+	if !allowed(real, true) {
 		return "", fmt.Errorf("%s leads outside the project folder (through a link)", rel)
 	}
 	return real, nil
@@ -117,15 +147,24 @@ func matchGlob(pattern, rel string) bool {
 
 // walkProject lists the project's files (not the dependency and build folders), up to max.
 func walkProject(root, sub, glob string, max int) ([]string, bool) {
+	return walkProjectRoots(root, nil, false, sub, glob, max)
+}
+
+func walkProjectRoots(root string, extra []string, unrestricted bool, sub, glob string, max int) ([]string, bool) {
 	var out []string
 	more := false
-	start, err := inRoot(root, sub)
+	start, err := inRoots(root, extra, unrestricted, sub)
 	if err != nil {
 		return nil, false
 	}
-	// Paths are listed relative to the real project folder, which start is inside.
+	// Paths are listed relative to the real project folder, which start is inside (or start
+	// itself when walking an extra root or unrestricted folder outside root).
+	base := root
 	if r, err := filepath.EvalSymlinks(filepath.Clean(root)); err == nil {
-		root = r
+		base = r
+	}
+	if !within(base, start) {
+		base = start
 	}
 	_ = filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -137,16 +176,16 @@ func walkProject(root, sub, glob string, max int) ([]string, bool) {
 			}
 			return nil
 		}
-		rel, _ := filepath.Rel(root, p)
-		if d.Type()&fs.ModeSymlink != 0 {
-			if _, err := inRoot(root, rel); err != nil {
-				return nil // a link to somewhere outside the project
+		rel, _ := filepath.Rel(base, p)
+		if d.Type()&fs.ModeSymlink != 0 && !unrestricted {
+			if _, err := inRoots(root, extra, false, p); err != nil {
+				return nil // a link to somewhere outside the allowed folders
 			}
 		}
 		if !matchGlob(glob, rel) {
 			return nil
 		}
-		if len(out) >= max {
+		if max > 0 && len(out) >= max {
 			more = true
 			return filepath.SkipAll
 		}
@@ -173,7 +212,7 @@ func isText(b []byte) bool {
 func projectFS(in FSReq) (string, error) {
 	switch in.Op {
 	case "list":
-		files, more := walkProject(in.Root, in.Path, in.Glob, 2000)
+		files, more := walkProjectRoots(in.Root, in.ExtraRoots, in.Unrestricted, in.Path, in.Glob, 20000)
 		if len(files) == 0 {
 			return "(no files here)", nil
 		}
@@ -184,7 +223,7 @@ func projectFS(in FSReq) (string, error) {
 		return out, nil
 
 	case "read":
-		p, err := inRoot(in.Root, in.Path)
+		p, err := inRoots(in.Root, in.ExtraRoots, in.Unrestricted, in.Path)
 		if err != nil {
 			return "", err
 		}
@@ -195,7 +234,7 @@ func projectFS(in FSReq) (string, error) {
 		if st.IsDir() {
 			return "", fmt.Errorf("%s is a folder: list it instead", in.Path)
 		}
-		if st.Size() > 20<<20 {
+		if st.Size() > 100<<20 {
 			return "", fmt.Errorf("%s is %s, too big to read; search it instead", in.Path, humanBytes(st.Size()))
 		}
 		b, err := os.ReadFile(p)
@@ -210,8 +249,8 @@ func projectFS(in FSReq) (string, error) {
 		if from < 1 {
 			from = 1
 		}
-		if max <= 0 || max > 2000 {
-			max = 2000
+		if max <= 0 {
+			max = len(lines)
 		}
 		var sb strings.Builder
 		for i := from - 1; i < len(lines) && i < from-1+max; i++ {
@@ -239,13 +278,23 @@ func projectFS(in FSReq) (string, error) {
 			}
 			match = re.MatchString
 		}
-		files, _ := walkProject(in.Root, in.Path, in.Glob, 20000)
+		files, _ := walkProjectRoots(in.Root, in.ExtraRoots, in.Unrestricted, in.Path, in.Glob, 50000)
+		base := in.Root
+		if start, err := inRoots(in.Root, in.ExtraRoots, in.Unrestricted, in.Path); err == nil {
+			realRoot := in.Root
+			if r, err := filepath.EvalSymlinks(filepath.Clean(in.Root)); err == nil {
+				realRoot = r
+			}
+			if !within(realRoot, start) {
+				base = start
+			}
+		}
 		var hits []string
 		for _, rel := range files {
-			if len(hits) >= 200 {
+			if len(hits) >= 2000 {
 				break
 			}
-			f, err := os.Open(filepath.Join(in.Root, rel))
+			f, err := os.Open(filepath.Join(base, rel))
 			if err != nil {
 				continue
 			}
@@ -261,7 +310,7 @@ func projectFS(in FSReq) (string, error) {
 						line = line[:240] + "…"
 					}
 					hits = append(hits, fmt.Sprintf("%s:%d: %s", rel, n, strings.TrimSpace(line)))
-					if len(hits) >= 200 {
+					if len(hits) >= 2000 {
 						break
 					}
 				}
@@ -274,7 +323,7 @@ func projectFS(in FSReq) (string, error) {
 		return strings.Join(hits, "\n"), nil
 
 	case "write":
-		p, err := inRoot(in.Root, in.Path)
+		p, err := inRoots(in.Root, in.ExtraRoots, in.Unrestricted, in.Path)
 		if err != nil {
 			return "", err
 		}
@@ -291,7 +340,7 @@ func projectFS(in FSReq) (string, error) {
 		return fmt.Sprintf("Wrote %s (%d lines).", in.Path, strings.Count(in.Content, "\n")+1), nil
 
 	case "edit":
-		p, err := inRoot(in.Root, in.Path)
+		p, err := inRoots(in.Root, in.ExtraRoots, in.Unrestricted, in.Path)
 		if err != nil {
 			return "", err
 		}

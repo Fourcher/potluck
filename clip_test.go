@@ -41,14 +41,21 @@ func TestShrinkLatestStopsAtTheFloor(t *testing.T) {
 }
 
 func TestAnswerNudgeSteps(t *testing.T) {
+	// Default (NudgeEvery == 0): never injects nagging nudges.
+	for i := 1; i <= 100; i++ {
+		if answerNudgeEvery(i, 0) {
+			t.Fatalf("unexpected nudge at step %d when disabled", i)
+		}
+	}
+	// Opt-in NudgeEvery > 0 fires at multiples of every.
 	var got []int
 	for i := 1; i <= 60; i++ {
-		if answerNudge(i) {
+		if answerNudgeEvery(i, 20) {
 			got = append(got, i)
 		}
 	}
-	if fmt.Sprint(got) != "[20 35 50]" {
-		t.Fatalf("nudges at %v, want [20 35 50]", got)
+	if fmt.Sprint(got) != "[20 40 60]" {
+		t.Fatalf("nudges at %v, want [20 40 60]", got)
 	}
 }
 

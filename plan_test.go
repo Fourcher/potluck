@@ -181,8 +181,8 @@ func TestPlanSolo(t *testing.T) {
 	if !p.Fits || !p.Solo || p.Overflow <= 0 || p.Shares[0].GPULayers != 2 || p.Shares[0].CPULayers != 46 || p.NGL != 3 {
 		t.Fatalf("unexpected solo plan: %+v", p)
 	}
-	if q := planSolo(m, PlanNode{ID: "small", Name: "Small", CPUBytes: 9 * gb, RAMTotal: 16 * gb}); q.Fits {
-		t.Fatal("a 36 GB model on a 16 GB computer should be refused")
+	if q := planSolo(m, PlanNode{ID: "small", Name: "Small", CPUBytes: 9 * gb, RAMTotal: 16 * gb}); !q.Fits || !q.SlowDiskWarning || q.Warning == "" {
+		t.Fatalf("a 36 GB model on a 16 GB computer should warn instead of refusing: %+v", q)
 	}
 }
 

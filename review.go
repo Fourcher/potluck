@@ -43,11 +43,11 @@ type Quote struct {
 	Text string `json:"text"`
 }
 
-// maxFindings is as many findings as one review checks: each check takes the model a while.
-const maxFindings = 25
+// maxFindings optionally bounds findings per review when > 0; 0 means uncapped.
+var maxFindings = 0
 
-// reviewTools are the only tools a review may use: it reads, notes and asks, and changes
-// nothing (no commands, file changes, connectors or crew, whatever the task's settings).
+// reviewTools are the default read-only tools for a code review when neither Policy.All nor
+// Policy.AllowCommands is enabled.
 var reviewTools = map[string]bool{"read_file": true, "list_files": true, "search_files": true, "code_map": true, "outline_file": true,
 	"find_definition": true, "find_references": true, "report_finding": true, "ask_user": true}
 
@@ -102,8 +102,12 @@ func (st *sessionStore) reportFinding(s *Session, args map[string]any) (string, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.Findings) >= maxFindings {
-		return fmt.Sprintf("%d findings is as many as one review checks. Finish the review now with a short summary; start another review for the rest.", maxFindings), nil
+	limit := s.Policy.MaxFindings
+	if limit <= 0 {
+		limit = maxFindings
+	}
+	if limit > 0 && len(s.Findings) >= limit {
+		return fmt.Sprintf("%d findings is as many as this review is configured to check. Finish the review now with a short summary; start another review for the rest.", limit), nil
 	}
 	for _, o := range s.Findings {
 		if o.File == f.File && (o.Line == f.Line && f.Line > 0 || strings.EqualFold(o.Title, f.Title)) {
@@ -159,7 +163,7 @@ func (st *sessionStore) checkFinding(ctx context.Context, parent *Session, proj 
 	c.Messages = []SMsg{{Role: "user", At: time.Now(), Content: fmt.Sprintf("The reported bug, in %s at line %d:\n%s\n\n%s", f.File, f.Line, f.Title, f.Why)}}
 	_, ctxTok := st.taskModel(c)
 	misses, pressed := 0, false
-	for step := 0; step < 24; step++ {
+	for step := 0; step < 64; step++ {
 		if c.lastPrompt > ctxTok*2/3 {
 			// Its conversation is filling up: it decides with what it has read.
 			if pressed {

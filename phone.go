@@ -43,11 +43,25 @@ type PhoneKey struct {
 	Added     time.Time `json:"added"`
 	PushToken string    `json:"pushToken,omitempty"` // Apple push token, when the app allowed notifications
 	PushEnv   string    `json:"pushEnv,omitempty"`
+	// FullOwner opts this paired phone into full owner access: starting new tasks, using
+	// external AI connections (ext:), and accessing the Potluck helper.
+	FullOwner bool `json:"fullOwner,omitempty"`
 }
 
-// phoneAPI: the only paths a phone may use besides /phone/*. Everything else on the chat
-// address (the chat page, /potluck/run, /potluck/switch) stays out of reach.
+// phoneAPI: paths any paired phone may use besides /phone/*.
 var phoneAPI = map[string]bool{"/v1/chat/completions": true, "/v1/models": true, "/potluck/state": true, "/potluck/models": true}
+
+// phoneOwnerPath reports paths a FullOwner paired phone may also reach on the chat handler.
+func phoneOwnerPath(p string) bool {
+	if phoneAPI[p] {
+		return true
+	}
+	switch p {
+	case "/potluck/questions", "/potluck/context", "/potluck/skill", "/potluck/run", "/potluck/fs", "/potluck/mcp", "/potluck/schedules":
+		return true
+	}
+	return strings.HasPrefix(p, "/potluck/sessions") || strings.HasPrefix(p, "/potluck/schedules/")
+}
 
 var pushTokenRe = regexp.MustCompile(`^[0-9a-fA-F]{64,200}$`)
 
@@ -142,9 +156,11 @@ func (h *Host) phoneHandler() http.Handler {
 		h.phoneSeen[id] = time.Now()
 		chat := h.chatAPI
 		h.mu.Unlock()
+		phone := h.cfg.Get().Phones[id]
+		fullOwner := phone.FullOwner
 		switch {
 		case r.URL.Path == "/phone/hello" && r.Method == http.MethodGet:
-			writeJSON(w, map[string]any{"name": h.selfName(), "version": version, "phone": h.cfg.Get().Phones[id].Name})
+			writeJSON(w, map[string]any{"name": h.selfName(), "version": version, "phone": phone.Name, "fullOwner": fullOwner})
 		case r.URL.Path == "/phone/switch" && r.Method == http.MethodPost:
 			var in struct {
 				File string `json:"file"`
@@ -226,25 +242,63 @@ func (h *Host) phoneHandler() http.Handler {
 			})
 			writeJSON(w, map[string]bool{"ok": true})
 		case r.URL.Path == "/phone/tasks" && r.Method == http.MethodGet:
-			writeJSON(w, map[string]any{"tasks": h.sessionStore().phoneTasks()})
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			tasks, total := h.sessionStore().phoneTasksPage(fullOwner, limit, offset)
+			writeJSON(w, map[string]any{"tasks": tasks, "total": total})
+		case r.URL.Path == "/phone/tasks" && r.Method == http.MethodPost:
+			if !fullOwner {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "enable Full Owner access for this phone in Potluck's control panel to start new tasks from the phone"})
+				return
+			}
+			var in struct {
+				Text    string      `json:"text"`
+				Project *ProjectRef `json:"project,omitempty"`
+				Policy  Policy      `json:"policy,omitempty"`
+				Mode    string      `json:"mode,omitempty"`
+				Kind    string      `json:"kind,omitempty"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil || strings.TrimSpace(in.Text) == "" {
+				fail(w, errors.New("write a message"))
+				return
+			}
+			st := h.sessionStore()
+			s := st.create(in.Project, in.Policy)
+			if in.Mode == "review" || in.Kind == "helper" {
+				s.mu.Lock()
+				if in.Mode == "review" {
+					s.Mode = "review"
+				}
+				if in.Kind == "helper" {
+					s.Kind, s.Title = "helper", "Potluck helper"
+				}
+				s.mu.Unlock()
+			}
+			if err := st.send(s, in.Text); err != nil {
+				fail(w, err)
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true, "id": s.ID})
 		case strings.HasPrefix(r.URL.Path, "/phone/tasks/"):
-			// One task: read it, add a message to it (it carries on under the permissions it
-			// was given on the computer), or stop it. A phone starts no new work this way.
 			st := h.sessionStore()
 			tid, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/phone/tasks/"), "/")
 			s := st.get(tid)
-			if s == nil || s.Kind == "helper" {
+			if s == nil || (s.Kind == "helper" && !fullOwner) {
 				http.NotFound(w, r)
 				return
 			}
 			switch {
 			case action == "" && r.Method == http.MethodGet:
-				writeJSON(w, st.phoneTask(s))
+				limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+				writeJSON(w, st.phoneTaskPage(s, limit, offset))
 			case action == "message" && r.Method == http.MethodPost:
 				var in struct {
 					Text string `json:"text"`
 				}
-				if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil || strings.TrimSpace(in.Text) == "" {
+				if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil || strings.TrimSpace(in.Text) == "" {
 					fail(w, errors.New("write a message"))
 					return
 				}
@@ -259,9 +313,11 @@ func (h *Host) phoneHandler() http.Handler {
 			default:
 				http.NotFound(w, r)
 			}
+		case fullOwner && phoneOwnerPath(r.URL.Path) && chat != nil:
+			// Full-owner paired phone: same access as the owner's computer (ext: models, helper, tasks).
+			chat.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ownerReq{}, true)))
 		case phoneAPI[r.URL.Path] && chat != nil:
-			// Under the same rules as any other device: Potluck's own models only, never the
-			// person's (often paid) external AI connections, which stay with this computer.
+			// Default restricted phone: Potluck's own models only.
 			chat.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sharedReq{}, true)))
 		default:
 			http.NotFound(w, r)
@@ -355,7 +411,7 @@ func (h *Host) Phones() []map[string]any {
 	h.mu.Unlock()
 	out := []map[string]any{}
 	for id, p := range h.cfg.Get().Phones {
-		m := map[string]any{"id": id, "name": p.Name, "added": p.Added}
+		m := map[string]any{"id": id, "name": p.Name, "added": p.Added, "fullOwner": p.FullOwner}
 		if t, ok := seen[id]; ok {
 			m["seen"] = t
 		}
@@ -366,6 +422,21 @@ func (h *Host) Phones() []map[string]any {
 		out = append(out, map[string]any{"pairing": true})
 	}
 	return out
+}
+
+// SetPhoneAccess toggles per-phone full-owner access (starting tasks, ext: models, helper).
+func (h *Host) SetPhoneAccess(id string, fullOwner bool) error {
+	found := false
+	h.cfg.Update(func(c *Config) {
+		if _, ok := c.Phones[id]; ok {
+			found = true
+			c.editPhone(id, func(p *PhoneKey) { p.FullOwner = fullOwner })
+		}
+	})
+	if !found {
+		return errors.New("that phone is not paired")
+	}
+	return nil
 }
 
 // ForgetPhone takes a phone's key away.
@@ -411,8 +482,14 @@ type PhoneMsg struct {
 	Text string `json:"text"`
 }
 
-// phoneTasks lists the tasks, newest first (not the Potluck helper's own conversations).
+// phoneTasks lists all tasks, newest first, without arbitrary 50-task truncation.
 func (st *sessionStore) phoneTasks() []PhoneTask {
+	tasks, _ := st.phoneTasksPage(false, 0, 0)
+	return tasks
+}
+
+// phoneTasksPage lists tasks newest first with optional offset/limit pagination (0 = all).
+func (st *sessionStore) phoneTasksPage(includeHelper bool, limit, offset int) ([]PhoneTask, int) {
 	st.mu.Lock()
 	list := make([]*Session, 0, len(st.sessions))
 	for _, s := range st.sessions {
@@ -422,37 +499,57 @@ func (st *sessionStore) phoneTasks() []PhoneTask {
 	var out []PhoneTask
 	for _, s := range list {
 		s.mu.Lock()
-		if s.Kind != "helper" {
+		if includeHelper || s.Kind != "helper" {
 			out = append(out, PhoneTask{ID: s.ID, Title: s.Title, Status: s.Status, Error: s.Error, Updated: s.Updated, Report: firstLine(s.Report), Question: s.Question})
 		}
 		s.mu.Unlock()
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
-	if len(out) > 50 {
-		out = out[:50]
+	total := len(out)
+	if offset < 0 {
+		offset = 0
 	}
-	return out
+	if offset >= len(out) {
+		return nil, total
+	}
+	out = out[offset:]
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, total
 }
 
-// phoneTask is one task with its latest messages (tool results shortened to the tool's name).
+// phoneTask returns a task with all its messages (no arbitrary 60-message or 4k/8k truncation).
 func (st *sessionStore) phoneTask(s *Session) PhoneTask {
+	return st.phoneTaskPage(s, 0, 0)
+}
+
+// phoneTaskPage returns a task with optional offset/limit pagination over its messages.
+func (st *sessionStore) phoneTaskPage(s *Session, limit, offset int) PhoneTask {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := PhoneTask{ID: s.ID, Title: s.Title, Status: s.Status, Error: s.Error, Updated: s.Updated, Report: s.Report, Question: s.Question}
 	msgs := s.Messages
-	if len(msgs) > 60 {
-		msgs = msgs[len(msgs)-60:]
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= len(msgs) {
+		return t
+	}
+	msgs = msgs[offset:]
+	if limit > 0 && len(msgs) > limit {
+		msgs = msgs[:limit]
 	}
 	for _, m := range msgs {
 		switch m.Role {
 		case "user":
-			t.Messages = append(t.Messages, PhoneMsg{"user", trimTo(m.Content, 4000)})
+			t.Messages = append(t.Messages, PhoneMsg{"user", m.Content})
 		case "assistant":
 			if strings.TrimSpace(m.Content) != "" {
-				t.Messages = append(t.Messages, PhoneMsg{"assistant", trimTo(m.Content, 8000)})
+				t.Messages = append(t.Messages, PhoneMsg{"assistant", m.Content})
 			}
 			for _, c := range m.Calls {
-				t.Messages = append(t.Messages, PhoneMsg{"step", c.Name + " " + trimTo(c.Args, 160)})
+				t.Messages = append(t.Messages, PhoneMsg{"step", c.Name + " " + c.Args})
 			}
 		}
 	}

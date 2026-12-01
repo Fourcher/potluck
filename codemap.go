@@ -334,21 +334,26 @@ func codeDefinition(root, name string, max int) (string, error) {
 		return fmt.Sprintf("No definition of %s found. Try search_files for it, or find_references.", name), nil
 	}
 	var sb strings.Builder
-	if len(hits) > 4 {
-		fmt.Fprintf(&sb, "%d definitions match %s; showing 4. Name it more exactly (Type.method) to narrow:\n", len(hits), name)
+	if len(hits) > 20 {
+		fmt.Fprintf(&sb, "%d definitions match %s; showing 20. Name it more exactly (Type.method) to narrow:\n", len(hits), name)
 		for _, h := range hits {
 			fmt.Fprintf(&sb, "  %s:%d  %s %s\n", h.File, h.Line, h.Kind, h.Name)
 		}
-		hits = hits[:4]
+		hits = hits[:20]
 	}
 	left := max
 	for _, h := range hits {
-		if left < 20 {
+		if left > 0 && left < 20 {
 			fmt.Fprintf(&sb, "\n%s %s in %s (lines %d-%d): not shown, to fit the model's memory; read it with read_file.\n", h.Kind, h.Name, h.File, h.Line, h.End)
 			continue
 		}
-		n := min(h.End-h.Line+1, 150, left)
-		left -= n
+		n := h.End - h.Line + 1
+		if left > 0 && n > left {
+			n = left
+		}
+		if left > 0 {
+			left -= n
+		}
 		code, err := projectFS(FSReq{Op: "read", Root: root, Path: h.File, Start: h.Line, Max: n})
 		if err != nil {
 			continue
@@ -415,7 +420,7 @@ func codeReferences(root, name string) (string, error) {
 				continue
 			}
 			total++
-			if len(hits) < 80 {
+			if len(hits) < 1000 {
 				hits = append(hits, hit{fmt.Sprintf("%s:%d", rel, n), in, trimTo(strings.TrimSpace(line), 200)})
 			}
 		}
@@ -440,13 +445,10 @@ func codeReferences(root, name string) (string, error) {
 	return sb.String(), nil
 }
 
-// codeMap is a short overview of the project: each code file and the first names it defines,
-// cut to fit about max characters (9,000 by default: about 2,500 tokens, three or four minutes
-// of reading for a local model, read once). outline_file gives a file's full list.
+// codeMap is an overview of the project: each code file and the names it defines.
+// When max <= 0, the full map is returned without arbitrary truncation; when max > 0, it
+// fits within max characters.
 func codeMap(root, sub string, max int) (string, error) {
-	if max <= 0 {
-		max = 9000
-	}
 	syms := projectSymbols(root)
 	byFile := map[string][]codeSym{}
 	// "." , "./src", "src/" and the folder's full path all mean what they say.
@@ -488,14 +490,14 @@ func codeMap(root, sub string, max int) (string, error) {
 			parts = append(parts, s.Name)
 		}
 		line := f + ": " + strings.Join(parts, ", ")
-		if len(line) > 140 {
-			line = line[:137] + "…"
+		if max > 0 && len(line) > 240 {
+			line = line[:237] + "…"
 		}
-		if sb.Len()+len(line) > max {
+		if max > 0 && sb.Len()+len(line) > max {
 			cut = len(names) - i
 			rest := strings.Join(names[i:], ", ")
-			if len(rest) > 1500 {
-				rest = rest[:1497] + "…"
+			if len(rest) > 4000 {
+				rest = rest[:3997] + "…"
 			}
 			fmt.Fprintf(&sb, "Also (outline_file or the map of one folder shows what they define): %s\n", rest)
 			cut = 0

@@ -63,8 +63,15 @@ type Config struct {
 	// Crew: the crew members the person started (crew.go), brought back after a restart.
 	Crew []CrewSaved `json:"crew,omitempty"`
 	// HFKey: the person's own Hugging Face key, for gated models (hfkey.go). Main only.
-	HFKey  string `json:"hfKey,omitempty"`
-	Single bool   `json:"single,omitempty"` // set up for one computer
+	HFKey           string `json:"hfKey,omitempty"`
+	HFOAuthClientID string `json:"hfOAuthClientID,omitempty"` // optional OAuth app client_id for Sign in with Hugging Face PKCE flow
+	Single          bool   `json:"single,omitempty"`          // set up for one computer
+	// MaxSteps overrides default task step limit (0 = generous default, <0 = unlimited).
+	MaxSteps int `json:"maxSteps,omitempty"`
+	// ThinkBudget optionally caps reasoning tokens globally (0 = uncapped up to remaining context).
+	ThinkBudget int `json:"thinkBudget,omitempty"`
+	// IgnoreThermal allows overriding macOS CPU_Speed_Limit thermal lockouts cluster-wide.
+	IgnoreThermal bool `json:"ignoreThermal,omitempty"`
 	// IdleUnload: minutes without a request after which the model is let go to free the
 	// memory (0 = keep it loaded). It loads again with the next message.
 	IdleUnload int `json:"idleUnload,omitempty"`
@@ -910,42 +917,10 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 	threads := threadsFor(info, in.AllThreads)
 	args := a.headArgs(in, model, rt, gpuDev, rpcList, threads)
 	// What only the server takes (the engine's dry run, measureHead, refuses these).
-	args = append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(api),
-		// Name the model in API answers by its file name, not the full path on this disk.
-		"--alias", strings.TrimSuffix(filepath.Base(model), ".gguf"))
-	if mmproj != "" {
-		args = append(args, "--mmproj", mmproj)
-		if in.VisionCPU {
-			args = append(args, "--no-mmproj-offload") // the card's room went to the conversation
-		}
-	}
+	args = append(args, a.headServerArgs(info, model, api, mmproj, in.VisionCPU, len(rpcList))...)
 	a.mu.Lock()
 	a.vision = mmproj != ""
 	a.mu.Unlock()
-	if len(rpcList) > 0 {
-		// The engine normally saves its working state after every prompt so a conversation
-		// can be rewound. With helpers that state has to come back over the network: measured
-		// at 20 seconds per prompt on a direct Wi-Fi link and minutes on a poor one. Off, a
-		// follow-up that cannot continue from where the last answer ended is read again
-		// from the start, which is far cheaper here.
-		args = append(args, "-ctxcp", "0", "-cram", "0")
-	} else {
-		args = append(args, "-cram", strconv.Itoa(cacheRAMMiB(info.RAMTotal)))
-		// Snapshots of the conversation the engine keeps so a follow-up can start part-way
-		// (models with sliding-window attention, like Inkling 2, cannot be rolled back
-		// otherwise). The engine keeps up to 32 per conversation, limited by count only and
-		// counted neither by -cram nor by the memory plan (llama.cpp b12728,
-		// server-context.cpp:4464-4556, common.h:661). Each was 164 MiB on Monolith at a long
-		// task's length: 32 is 5.2 GB on a computer with 3.4 GB to spare. A task's next step
-		// continues from the end, so the newest few are what it uses.
-		args = append(args, "-ctxcp", "4")
-		// Not used: guessing the next words from earlier text (--spec-type ngram-mod). On a
-		// file rewrite it wrote 11.4 words a second instead of 4.7 (Monolith, 2026-11-26), but
-		// in real task steps only 29 of 640 guessed words were kept, and steps with a guess
-		// wrote at 2.7 to 3.6 words a second instead of 4.6: checking a wrong guess reads the
-		// experts of every guessed word from system memory. Worth it only where the experts
-		// sit on the graphics card.
-	}
 	p, err := a.startProc("head", rt, findBin(rt, "llama-server"), args, false, info.Limits.Pedal < 100)
 	if err != nil {
 		for _, l := range listeners {
@@ -1266,13 +1241,68 @@ func (a *Agent) foundVision(name string) (string, int64) {
 	return "", 0
 }
 
-// cacheRAMMiB is how much memory the engine may keep earlier conversations in, so that going
-// back to one (a task after a chat message, say) does not mean reading it all again. The
-// engine's own default is 8 GiB, which the memory plan does not count: on a 32 GB computer
-// holding a 23.5 GB model with 3.4 GB to spare (Monolith, measured), it would push the
-// computer into paging. A thirty-second of the memory, between 512 MiB and 2 GiB, holds
-// about one full conversation and stays inside the eighth the plan keeps in reserve.
+// slotCacheDir is where llama-server persists saved KV/prompt slot files on SSD so tasks
+// can resume or switch without re-reading the entire prompt history.
+func (a *Agent) slotCacheDir() string {
+	if a == nil || a.dir == "" {
+		return ""
+	}
+	dir := filepath.Join(a.dir, "slot-cache")
+	_ = os.MkdirAll(dir, 0o700)
+	return dir
+}
+
+// headServerArgs builds the llama-server-only flags appended after headArgs: bind address,
+// alias, vision projector, SSD slot cache path, and dynamic prompt-cache RAM sizing.
+func (a *Agent) headServerArgs(info NodeInfo, model string, api int, mmproj string, visionCPU bool, rpcCount int) []string {
+	args := []string{"--host", "127.0.0.1", "--port", strconv.Itoa(api),
+		// Name the model in API answers by its file name, not the full path on this disk.
+		"--alias", strings.TrimSuffix(filepath.Base(model), ".gguf")}
+	if mmproj != "" {
+		args = append(args, "--mmproj", mmproj)
+		if visionCPU {
+			args = append(args, "--no-mmproj-offload") // the card's room went to the conversation
+		}
+	}
+	if slotDir := a.slotCacheDir(); slotDir != "" {
+		args = append(args, "--slot-save-path", slotDir)
+	}
+	if rpcCount > 0 {
+		// With networked helpers, rolling back checkpoints traverses RPC; keep RAM checkpoints off
+		// while still allowing explicit SSD slot saves via --slot-save-path.
+		args = append(args, "-ctxcp", "0", "-cram", "0")
+	} else {
+		args = append(args, "-cram", strconv.Itoa(cacheRAMMiBFor(info.RAMTotal, info.RAMAvail)))
+		args = append(args, "-ctxcp", strconv.Itoa(ctxCheckpointsFor(info.RAMTotal, info.RAMAvail)))
+	}
+	return args
+}
+
+// cacheRAMMiB scales prompt-cache RAM dynamically with system memory instead of clamping at 2 GiB.
 func cacheRAMMiB(ramTotal uint64) int {
-	mib := int(ramTotal / 32 >> 20)
-	return max(512, min(2048, mib))
+	return cacheRAMMiBFor(ramTotal, 0)
+}
+
+// cacheRAMMiBFor scales -cram dynamically with available RAM (or total RAM when avail is unknown),
+// with a 512 MiB floor and no arbitrary 2 GiB cap so 64–128+ GB machines can cache full prompts.
+func cacheRAMMiBFor(ramTotal, ramAvail uint64) int {
+	var mib int
+	if ramAvail > 0 {
+		// Up to an eighth of currently available RAM.
+		mib = int((ramAvail / 8) >> 20)
+	} else {
+		// Fallback when only total RAM is known: an eighth of total RAM.
+		mib = int((ramTotal / 8) >> 20)
+	}
+	return max(512, mib)
+}
+
+// ctxCheckpointsFor scales -ctxcp dynamically with available memory instead of fixing at 4.
+func ctxCheckpointsFor(ramTotal, ramAvail uint64) int {
+	mem := ramAvail
+	if mem == 0 {
+		mem = ramTotal
+	}
+	gib := int(mem >> 30)
+	return max(4, min(32, gib/4))
 }

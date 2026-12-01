@@ -587,6 +587,9 @@ type Plan struct {
 	LayerBytes int64 `json:"layerBytes"` // largest layer, with its share of the context cache
 	// ContextBytes is the context cache for the planned context size, on top of ModelBytes.
 	ContextBytes int64 `json:"contextBytes,omitempty"`
+	// SlowDiskWarning marks solo disk-overflow plans exceeding 2x RAM (warn instead of blocking).
+	SlowDiskWarning bool   `json:"slowDiskWarning,omitempty"`
+	Warning         string `json:"warning,omitempty"`
 }
 
 // overhead kept free on every device for the context cache and working buffers.
@@ -1056,10 +1059,10 @@ func planSolo(m *ModelInfo, n PlanNode) *Plan {
 		p.Overflow = need - inMemory
 	}
 	p.OfferedSum, p.BiggestOne = inMemory+n.GPUBytes, inMemory+n.GPUBytes
-	// Past roughly twice its memory a computer spends nearly all its time reading the disk.
+	// Past roughly twice its memory disk streaming will be slow, so warn the user rather than blocking.
 	if n.RAMTotal > 0 && p.ModelBytes > 2*n.RAMTotal {
-		p.Reason = fmt.Sprintf("%s has %s of memory and this model is %s. Reading that much from disk for every word would be unusably slow.", n.Name, humanBytes(n.RAMTotal), humanBytes(p.ModelBytes))
-		return p
+		p.SlowDiskWarning = true
+		p.Warning = fmt.Sprintf("%s has %s of memory and this model is %s. Reading that much from disk for every word will be slow.", n.Name, humanBytes(n.RAMTotal), humanBytes(p.ModelBytes))
 	}
 	p.Shares = []PlanShare{{ID: n.ID, Name: n.Name, Role: "head", CPULayers: cpu, GPULayers: gpu, Bytes: p.ModelBytes, Offered: inMemory + n.GPUBytes}}
 	if n.GPUBytes > 0 || n.HasGPU {

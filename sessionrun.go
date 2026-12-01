@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -26,13 +27,29 @@ import (
 // calling a tool.
 
 func (st *sessionStore) maxSteps(s *Session) int {
-	if s.Kind == "helper" {
-		return 16
+	s.mu.Lock()
+	ms, kind, hasProj := s.Policy.MaxSteps, s.Kind, s.Project != nil
+	s.mu.Unlock()
+	if ms < 0 {
+		return math.MaxInt
 	}
-	if s.Project != nil {
-		return 300 // a coding task takes many steps
+	if ms > 0 {
+		return ms
 	}
-	return 80
+	if st.host != nil && st.host.cfg != nil {
+		if cfgMax := st.host.cfg.Get().MaxSteps; cfgMax < 0 {
+			return math.MaxInt
+		} else if cfgMax > 0 {
+			return cfgMax
+		}
+	}
+	if kind == "helper" {
+		return 64
+	}
+	if hasProj {
+		return 2000 // long coding tasks without premature hard ceilings
+	}
+	return 500
 }
 
 func (st *sessionStore) run(ctx context.Context, s *Session) {
@@ -148,8 +165,14 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 		st.addMsg(s, msg)
 		if msg.cut && len(msg.Calls) == 0 {
 			// Cut off at the length limit, not finished. Ask it to carry on (the next step
-			// makes room first if the conversation is full); twice in a row, stop and say so.
-			if cuts++; cuts >= 2 {
+			// makes room first if the conversation is full).
+			s.mu.Lock()
+			maxCuts := s.Policy.MaxCuts
+			s.mu.Unlock()
+			if maxCuts <= 0 {
+				maxCuts = 2
+			}
+			if cuts++; cuts >= maxCuts {
 				s.setStatus("error", "The model's answers keep reaching the length limit before they are finished. Send a message to carry on, perhaps asking for shorter steps.")
 				return
 			}
@@ -210,9 +233,9 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 		}
 		s.mu.Lock()
 		s.Steps++
-		n, helper := s.Steps, s.Kind == "helper"
+		n, helper, nudgeEvery := s.Steps, s.Kind == "helper", s.Policy.NudgeEvery
 		s.mu.Unlock()
-		if !helper && answerNudge(n) {
+		if !helper && nudgeEvery > 0 && answerNudgeEvery(n, nudgeEvery) {
 			st.addMsg(s, SMsg{Role: "user", Content: fmt.Sprintf(nudgeText, n)})
 		}
 		st.save(s)
@@ -268,11 +291,12 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 	h := st.host
 	data := h.a.dir
 	_, ctxTok := st.taskModel(s)
-	budget := max(2000, ctxTok) // characters of imported text: about a quarter of the context
-	capText := func(t string, n int) string {
-		n = min(n, budget/2)
-		if len(t) > n {
-			return t[:n] + "\n(… shortened)"
+	// Scale imported context generously with model context instead of choking CLAUDE.md/memory at 8 KB.
+	budget := max(65536, ctxTok*3)
+	capText := func(t string, minKeep int) string {
+		limit := max(minKeep, budget)
+		if len(t) > limit {
+			return t[:limit] + "\n(… shortened)"
 		}
 		return t
 	}
@@ -286,17 +310,14 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 	s.mu.Unlock()
 	cx := loadContContext(data)
 	if strings.TrimSpace(cx.Profile) != "" {
-		p = append(p, "What the user brought over from their earlier AI setup: who they are and how they like to work. Treat it as their standing preferences.\n\n"+capText(cx.Profile, 16000))
+		p = append(p, "What the user brought over from their earlier AI setup: who they are and how they like to work. Treat it as their standing preferences.\n\n"+capText(cx.Profile, 65536))
 	}
 	if strings.TrimSpace(cx.Memory) != "" {
-		p = append(p, "Things you remember about the user:\n\n"+capText(cx.Memory, 12000))
+		p = append(p, "Things you remember about the user:\n\n"+capText(cx.Memory, 65536))
 	}
 	if len(cx.Skills) > 0 {
 		var b strings.Builder
-		for i, k := range cx.Skills {
-			if i >= 60 {
-				break
-			}
+		for _, k := range cx.Skills {
 			fmt.Fprintf(&b, "- %s: %s\n", k.Name, k.Description)
 		}
 		p = append(p, "Skills the user has set up. When a request matches one, load it with use_skill and follow it:\n"+b.String())
@@ -310,13 +331,13 @@ func (st *sessionStore) systemPrompt(s *Session) string {
 				"Use list_files, read_file, search_files, edit_file and write_file with paths relative to that folder, and run_command for builds, tests, git and anything else (it starts in the project folder). "+
 				"To find your way in the code, code_map shows what each file defines, find_definition shows the code of a function or type, and find_references shows everything that uses it: follow these rather than reading whole files. "+
 				"Work like a careful senior engineer: read the files you change, make focused edits with edit_file, build or run the tests to check your work, and fix what fails. "+
-				"Your memory is small and reading is slow, so read only what you need (parts of files, not whole ones). For a task of several steps, set your plan with update_plan first and keep it up to date: it survives when older work is summarised.",
+				"For a task of several steps, set your plan with update_plan first and keep it up to date: it survives when older work is summarised.",
 				pi.Name, pi.Root, map[bool]string{true: " (a git repository)", false: ""}[pi.Git]))
 			if strings.TrimSpace(pi.Instructions) != "" {
-				p = append(p, "The project's own instructions ("+pi.InstrFile+"), which you follow:\n\n"+capText(pi.Instructions, 24000))
+				p = append(p, "The project's own instructions ("+pi.InstrFile+"), which you follow:\n\n"+capText(pi.Instructions, 131072))
 			}
 			if strings.TrimSpace(pi.Memory) != "" {
-				p = append(p, "What you remember about this project:\n\n"+capText(pi.Memory, 16000))
+				p = append(p, "What you remember about this project:\n\n"+capText(pi.Memory, 65536))
 			}
 		}
 	} else {
@@ -389,21 +410,17 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 	}
 	t := []toolSpec{
 		spec("run_command", "Run a command in "+shell+" on the user's computer and get what it printed and its exit code. It cannot answer questions a command asks, so use options that do not ask.",
-			`{"type":"object","properties":{"command":{"type":"string"},"folder":{"type":"string","description":"Folder to run it in"},"timeout_seconds":{"type":"integer","description":"Default 120, at most 900"}},"required":["command"]}`),
+			`{"type":"object","properties":{"command":{"type":"string"},"folder":{"type":"string","description":"Folder to run it in"},"timeout_seconds":{"type":"integer","description":"Default 120"}},"required":["command"]}`),
 		spec("ask_user", "Ask the user something only they can decide. They may be away; they can answer from their phone. Offer a clear yes/no question where you can.",
 			`{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}`),
 		spec("request_permissions", "Ask the user once, up front, to approve what this task will need, so it is not held up later.",
 			`{"type":"object","properties":{"reason":{"type":"string","description":"One or two sentences: what you are about to do"},"commands":{"type":"boolean","description":"Run commands without asking"},"file_changes":{"type":"boolean","description":"Change and create files without asking"},"browser":{"type":"boolean","description":"Use the web browser without asking"},"screen":{"type":"boolean","description":"Look at the screen and use the mouse and keyboard without asking"},"connectors":{"type":"array","items":{"type":"string"},"description":"Connectors to use without asking"},"apps":{"type":"array","items":{"type":"string"},"description":"Apps you will control (macOS asks once per app; this asks now)"}},"required":["reason"]}`),
 	}
-	// A project task gets no permissions tool when everything it can use is already
-	// allowed, and no Mac scripting or web browser unless its task asks for the web: on a
-	// home computer every tool's description is read with every request (21 tools were 7,200
-	// characters, about a fifth of a 16,384-token memory with the instructions).
 	if proj != nil && (pol.All || pol.Files == "edit" && pol.Commands == "auto") {
 		t = slices.DeleteFunc(t, func(x toolSpec) bool { return x.Function.Name == "request_permissions" })
 	}
-	webTask := proj == nil || st.mentionsWeb(s)
-	if runtime.GOOS == "darwin" && proj == nil {
+	webTask := proj == nil || pol.All || st.mentionsWeb(s)
+	if runtime.GOOS == "darwin" {
 		t = append(t, spec("run_applescript", "Run an AppleScript to control apps on the user's Mac (Finder, Safari, Mail, Notes, System Events for clicks and keystrokes).",
 			`{"type":"object","properties":{"script":{"type":"string"},"timeout_seconds":{"type":"integer"}},"required":["script"]}`))
 	}
@@ -444,9 +461,12 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 			`{"type":"object","properties":{"member":{"type":"string","description":"The crew member's name"},"task":{"type":"string","description":"The complete sub-task, with all the material it needs"}},"required":["member","task"]}`))
 	}
 	if review {
+		if pol.All {
+			return append(t, reportFindingSpec())
+		}
 		kept := t[:0]
 		for _, x := range t {
-			if reviewTools[x.Function.Name] {
+			if reviewTools[x.Function.Name] || (pol.AllowCommands && x.Function.Name == "run_command") {
 				kept = append(kept, x)
 			}
 		}
@@ -540,19 +560,16 @@ func mcpTools(ctx context.Context, data, root string, servers []string) []MCPToo
 	return out
 }
 
-// readLimit is the most lines one read returns, from the model's memory: about 160 at
-// 16,384 tokens (some 2,000 tokens of Go). Reads of 260 and 400 lines filled a 16,384-token
-// task twice in its first five steps on Monolith (2026-11-28), and each summary and re-read
-// took about 20 minutes. A longer part is read on in further reads.
+// readLimit is the default line count for an unbounded read_file call, scaled to the model's
+// context window without an artificial 400-line ceiling. Explicit max_lines requests are honored.
 func readLimit(ctxTok int) int {
-	return min(max(ctxTok/100, 60), 400)
+	return max(200, ctxTok/25)
 }
 
-// commandLimit is the most characters of a command's output a step gets back: about a sixth
-// of the model's memory (2,700 tokens at 16,384). A long test run or grep filled a small
-// model's memory in one step and forced a summary (Monolith, 2026-11-28).
+// commandLimit scales the maximum command output characters retained in a tool response
+// proportionally to the model's context window.
 func commandLimit(ctxTok int) int {
-	return max(4000, ctxTok/2)
+	return max(16000, ctxTok*2)
 }
 
 // clipOutput keeps the start and the end of a long output (errors and test results are
@@ -573,11 +590,10 @@ func clipOutput(out string, limit int) string {
 	return out[:head] + fmt.Sprintf("\n\n[… %d lines left out to fit the model's memory: narrow the command (grep, head, tail, -run) to see them …]\n\n", cut) + out[start:]
 }
 
-// readStart: a task asking for a whole long file gets its start and an outline of the rest,
-// so it reads on where it needs to. A local model reads about 15 tokens a second: a whole
-// 2,000-line file is ten minutes or more, and it fills the conversation's memory.
-func readStart(root, path string, show int) (string, bool) {
-	p, err := inRoot(root, path)
+// readStart: a task asking for an unbounded very long file gets its outline and the first
+// show lines; explicit start_line or max_lines reads the requested range directly.
+func readStart(root string, extra []string, unrestricted bool, path string, show int) (string, bool) {
+	p, err := inRoots(root, extra, unrestricted, path)
 	if err != nil {
 		return "", false
 	}
@@ -586,13 +602,12 @@ func readStart(root, path string, show int) (string, bool) {
 		return "", false
 	}
 	lines := strings.Count(string(b), "\n") + 1
-	head, err := projectFS(FSReq{Op: "read", Root: root, Path: path, Start: 1, Max: show})
+	head, err := projectFS(FSReq{Op: "read", Root: root, ExtraRoots: extra, Unrestricted: unrestricted, Path: path, Start: 1, Max: show})
 	if err != nil {
 		return "", false
 	}
 	outline, _ := codeOutline(root, path)
-	// A long file's outline is long too: at most about as many lines as the read itself.
-	if lim := show * 90; len(outline) > lim {
+	if lim := show * 200; len(outline) > lim {
 		outline = trimTo(outline, lim) + " (outline cut to fit; outline_file shows all of it)\n"
 	}
 	// The outline first: if the result has to be cut to fit, the map of the file survives.
@@ -744,11 +759,17 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 		"thinking":       thinkingFor(s, thinking), // Potluck's one switch (thinking.go)
 	}
 	if lvl := thinkingFor(s, thinking); lvl != "off" && s.Kind != "helper" {
-		_, ctxTok := st.taskModel(s)
 		s.mu.Lock()
+		budget := s.Policy.ThinkBudget
 		used := s.nextPrompt()
 		s.mu.Unlock()
-		body["reasoning_budget_tokens"] = stepThinkBudget(ctxTok, used, lvl)
+		if budget <= 0 && st.host != nil && st.host.cfg != nil {
+			budget = st.host.cfg.Get().ThinkBudget
+		}
+		if budget > 0 {
+			_, ctxTok := st.taskModel(s)
+			body["reasoning_budget_tokens"] = min(budget, stepThinkBudget(ctxTok, used, lvl))
+		}
 	}
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+strconv.Itoa(portChat)+"/v1/chat/completions", bytes.NewReader(b))
@@ -891,22 +912,18 @@ func contextFull(err error) bool {
 	return strings.Contains(e, "exceeds the available context") || strings.Contains(e, "context size") || strings.Contains(e, "context length")
 }
 
-// thinkingFor is how hard the model thinks at each step. A review and its checks think at
-// medium: high allows 8,192 tokens of thinking a step, half an hour at home-computer speeds,
-// and medium is what the review yardstick was measured at.
+// thinkingFor returns the thinking effort level for a step. It honors an explicit Policy.ThinkLevel
+// when configured, and otherwise defaults to "high" whenever thinking is on (no forced medium/low
+// downgrades on reviews, verifications, or crew explorations).
 func thinkingFor(s *Session, on bool) string {
 	if !on {
 		return "off"
 	}
 	s.mu.Lock()
-	r := s.Mode == "review" || s.Kind == "verify"
-	ex := s.Kind == "explore"
+	lvl := s.Policy.ThinkLevel
 	s.mu.Unlock()
-	if ex {
-		return "low" // a helper finds and reports; the main model does the deciding
-	}
-	if r {
-		return "medium"
+	if lvl != "" {
+		return lvl
 	}
 	return "high"
 }
@@ -942,20 +959,10 @@ func (s *Session) nextPrompt() int {
 	return used
 }
 
-// stepThinkBudget is how many tokens a task step may think. The engine's own backstop is
-// 8,192 (thinking.go), but a step must leave room for its answer and for the next step:
-// seen on Monolith (2026-11-27), a review step at 10,741 tokens thought 5,205 more (21
-// minutes at 4 a second), filling the 16,384-token memory, so every step forced a summary
-// and an 8-minute re-read, and four hours ended with no findings. So a step gets half of
-// what is left after 1,536 tokens for its answer, and at most 2,048 at medium (a review)
-// or 4,096 at high. The engine ends the thinking at the budget and lets the model answer
-// (llama.cpp b12728 common/reasoning-budget.cpp; per request: server-common.cpp:1674).
+// stepThinkBudget returns the available reasoning headroom in the remaining context window
+// (after reserving room for the step's answer), with no arbitrary hardcoded 4096/2048/1024 cap.
 func stepThinkBudget(ctxTok, used int, level string) int {
-	limit := map[string]int{"minimal": 512, "low": 1024, "medium": 2048}[level]
-	if limit == 0 {
-		limit = 4096
-	}
-	return max(256, min(limit, (ctxTok-used-1536)/2))
+	return max(256, ctxTok-used-1536)
 }
 
 // compactIfNeeded summarises the older part of a long session so it fits the context again.
@@ -964,9 +971,8 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 	s.mu.Lock()
 	used, n := s.nextPrompt(), len(s.Messages)
 	s.mu.Unlock()
-	// Summarise early enough that the summary can still be asked within the conversation
-	// (summarise needs about 4,000 tokens of room for it): at 16,384 tokens, from 10,240.
-	if used < max(ctxTok/2, min(ctxTok*3/4, ctxTok-6144)) {
+	// Summarise only when approaching the end of the context window.
+	if used < max(ctxTok*2/3, ctxTok-6144) {
 		return nil
 	}
 	if n < 8 {
@@ -994,13 +1000,10 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 	return nil
 }
 
-// fitKept cuts the tool results kept after a summary to about a quarter of the model's
-// memory between them (3 characters a token, at least 1,500 characters each). Kept whole,
-// a review's last few file reads filled the memory again at the very next step: seen on
-// Monolith, a 16,384-token task summarised every step for four hours (each round re-reading
-// 13,000 tokens at 10 a second) and never moved on.
+// fitKept bounds the tool results kept after a summary so they fit within a third of the context
+// window (3 characters per token, at least 1,500 characters each).
 func fitKept(ms []SMsg, ctxTok int) {
-	budget := ctxTok / 4 * 3
+	budget := ctxTok * 5 / 6
 	var tools []int
 	for i, m := range ms {
 		if m.Role == "tool" {
@@ -1020,59 +1023,45 @@ func fitKept(ms []SMsg, ctxTok int) {
 	}
 }
 
-// summaryHead opens the summary that replaces the log. Seen 2026-11-28: after a summary the
-// model re-read the files it covered "to verify the summary's claims", the same reads again at
-// 13 tokens a second, and a 3-hour research task never reached its answer.
+// summaryHead opens the summary that replaces the log.
 const summaryHead = "Summary of the work so far (it replaces the earlier log). It is accurate: do not read " +
 	"again the files or run again the searches it covers. If it already answers the task, write the final answer now.\n\n"
 
-// answerNudge says when a long task is reminded to finish: at step 20 and every 15 after.
-// Without it a task that had what it needed kept reading until it was stopped, with no answer.
-func answerNudge(step int) bool { return step >= 20 && (step-20)%15 == 0 }
+// answerNudgeEvery optionally returns true every N steps when Policy.NudgeEvery > 0.
+// By default (NudgeEvery == 0), Potluck does not inject nagging reminders.
+func answerNudgeEvery(step, every int) bool { return every > 0 && step >= every && step%every == 0 }
 
 const nudgeText = "(That was step %d. If the task is done, or what you have found answers it, finish now " +
 	"with your answer. Otherwise do only what is still missing, the most important part first.)"
 
 const summaryAsk = "Before carrying on: summarise the work so far for the assistant that continues it, " +
-	"because the earlier part of this conversation is about to be replaced by your summary. In at most 400 words, " +
-	"starting with the answer so far (what you would tell the person if you had to stop now): " +
-	"the task, what you found (facts with file names, function names and line numbers, not the code line by line), files changed, " +
+	"because the earlier part of this conversation is about to be replaced by your summary. " +
+	"Start with the answer so far (what you would tell the person if you had to stop now), then cover: " +
+	"the task, what you found (facts with file names, function names and line numbers), files changed, " +
 	"decisions, and what is left. No preamble and no repetition. Do not call any tool; answer with the summary only."
 
-// summaryThink and summaryWords bound a summary. Writing is the slow part (4.5 tokens a
-// second on Monolith): seen 2026-11-28, a 3-hour task summarised six times, each summary
-// thinking up to 4,096 tokens and writing up to 4,951 in all (8 to 18 minutes each), so two
-// thirds of the task went on summaries and the re-reads after them. A summary needs facts,
-// not deep thought: it thinks at most 256 tokens and writes at most about 400 words.
-const (
-	summaryThink  = 256
-	summaryTokens = 900
-)
+// summaryTokenBudget and summaryThinkBudget scale summary output and thinking room with ctxTok.
+func summaryTokenBudget(ctxTok int) int { return max(1024, min(4096, ctxTok/8)) }
+func summaryThinkBudget(ctxTok int) int { return max(256, min(1024, ctxTok/16)) }
 
-// summarise writes the summary that replaces the older part of a task. It is asked as one
-// more turn of the task's own conversation, with the same instructions, tools and thinking
-// setting, so the engine reuses everything it already holds and reads only the request: at
-// about 11 tokens a second, re-reading a 20,000-token log as a separate conversation took
-// half an hour. If that fails (the conversation no longer fits, say), the log is summarised
-// on its own as before.
+// summarise writes the summary that replaces the older part of a task.
 func (st *sessionStore) summarise(ctx context.Context, s *Session, model string, old []SMsg, ctxTok, used int) (string, error) {
 	s.mu.Lock()
 	thinking := s.Policy.Thinking && s.Kind != "helper" // as complete sends it
 	s.mu.Unlock()
-	// The turn has to fit with room for the thinking and the summary itself: when the newest
-	// results already filled the memory it can only be refused (seen every time on a review),
-	// so go straight to summarising the log on its own.
-	if used+4096 > ctxTok {
+	sumTok := summaryTokenBudget(ctxTok)
+	sumThink := summaryThinkBudget(ctxTok)
+	if used+sumTok+sumThink > ctxTok {
 		return st.summariseLog(ctx, model, old, ctxTok)
 	}
 	msgs := st.apiMessages(s)
 	msgs = append(msgs, map[string]any{"role": "user", "content": summaryAsk})
 	body := map[string]any{"model": model, "messages": msgs, "tools": st.tools(ctx, s),
 		"thinking": thinkingFor(s, thinking)}
-	body["max_tokens"] = summaryTokens
+	body["max_tokens"] = sumTok
 	if lvl := thinkingFor(s, thinking); lvl != "off" {
-		body["reasoning_budget_tokens"] = min(summaryThink, stepThinkBudget(ctxTok, used+200, lvl))
-		body["max_tokens"] = summaryTokens + summaryThink
+		body["reasoning_budget_tokens"] = min(sumThink, stepThinkBudget(ctxTok, used+200, lvl))
+		body["max_tokens"] = sumTok + sumThink
 	}
 	text, err := st.askOnce(ctx, body)
 	var cut errCutOff
@@ -1090,14 +1079,12 @@ func (st *sessionStore) summarise(ctx context.Context, s *Session, model string,
 // summariseLog summarises the older part of a task as a conversation of its own.
 func (st *sessionStore) summariseLog(ctx context.Context, model string, old []SMsg, ctxTok int) (string, error) {
 	body := map[string]any{"model": model, "messages": []map[string]string{
-		{"role": "system", "content": "Summarise this work log for the assistant that continues it, in at most 400 words: the task, what was found (facts with file names, function names and line numbers), files changed, decisions, and what is left. No preamble; it replaces the log."},
-		{"role": "user", "content": compactLog(old, ctxTok*3/2)},
-	}, "thinking": "off", "max_tokens": summaryMaxTokens}
+		{"role": "system", "content": "Summarise this work log for the assistant that continues it: the task, what was found (facts with file names, function names and line numbers), files changed, decisions, and what is left. No preamble; it replaces the log."},
+		{"role": "user", "content": compactLog(old, ctxTok*2)},
+	}, "thinking": "off", "max_tokens": summaryTokenBudget(ctxTok)}
 	text, err := st.askOnce(ctx, body)
 	var cut errCutOff
 	if errors.As(err, &cut) && strings.TrimSpace(cut.text) != "" {
-		// Cut off at its limit: what it wrote is still the best account of the work there is
-		// (failing here ended a task on Monolith, 2026-11-28, 80 minutes in).
 		return cut.text + "\n(The summary was cut off here.)", nil
 	}
 	if err != nil {
@@ -1105,9 +1092,6 @@ func (st *sessionStore) summariseLog(ctx context.Context, model string, old []SM
 	}
 	return text, nil
 }
-
-// summaryMaxTokens bounds a summary written on its own (about 400 words, as summaryTokens).
-const summaryMaxTokens = summaryTokens
 
 // errCutOff is an answer the engine ended at its length limit, with what it wrote so far.
 type errCutOff struct{ text string }
@@ -1179,10 +1163,10 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 		}
 	}
 	s.mu.Lock()
-	inReview := s.Mode == "review"
+	inReview, reviewAll, reviewCmds := s.Mode == "review", s.Policy.All, s.Policy.AllowCommands
 	s.mu.Unlock()
-	if inReview && !reviewTools[call.Name] {
-		res.State, res.Content = "denied", "A review only reads the code; it does not run commands or change anything."
+	if inReview && !reviewAll && !reviewTools[call.Name] && !(reviewCmds && call.Name == "run_command") {
+		res.State, res.Content = "denied", "A review only reads the code; enable Allow Commands or Approve Everything to run commands or make changes."
 		return res
 	}
 	if (s.Kind == "verify" || s.Kind == "explore") && call.Name != "read_file" && call.Name != "list_files" && call.Name != "code_map" && call.Name != "search_files" && call.Name != "outline_file" &&
@@ -1240,21 +1224,24 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 					return "", fmt.Errorf("could not keep a copy of %s before changing it: %w", str("path"), err)
 				}
 			}
+			s.mu.Lock()
+			pol := s.Policy
+			s.mu.Unlock()
 			b, _ := args["all"].(bool)
 			maxLines := num("max_lines")
 			if op == "read" {
 				_, ctxTok := st.taskModel(s)
 				limit := readLimit(ctxTok)
 				if num("start_line") <= 0 && maxLines <= 0 {
-					if out, ok := readStart(root, str("path"), limit); ok {
+					if out, ok := readStart(root, pol.ExtraRoots, pol.All, str("path"), limit); ok {
 						return out, nil
 					}
 				}
-				if maxLines <= 0 || maxLines > limit {
+				if maxLines <= 0 {
 					maxLines = limit
 				}
 			}
-			return projectFS(FSReq{Op: op, Root: root, Path: str("path"), Glob: str("pattern"), Query: str("query"), Start: num("start_line"), Max: maxLines, Content: str("content"), Old: str("old"), New: str("new"), All: b})
+			return projectFS(FSReq{Op: op, Root: root, ExtraRoots: pol.ExtraRoots, Unrestricted: pol.All, Path: str("path"), Glob: str("pattern"), Query: str("query"), Start: num("start_line"), Max: maxLines, Content: str("content"), Old: str("old"), New: str("new"), All: b})
 		case "code_map", "outline_file", "find_definition", "find_references":
 			if root == "" {
 				return "", errors.New("this task has no project folder")
@@ -1310,7 +1297,7 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 				}
 				return st.explore(ctx, proj, pol, str("member"), str("task"))
 			}
-			return st.delegate(ctx, str("member"), str("task"))
+			return st.delegate(ctx, s, str("member"), str("task"))
 		}
 		if strings.HasPrefix(call.Name, "mcp__") {
 			s.mu.Lock()
@@ -1337,13 +1324,11 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 	return res
 }
 
-// fitResult keeps one tool result to a quarter of the model's memory. A whole file or a long
-// build log could otherwise fill it in one step: the newest steps are kept whole when a task
-// is summarised, so the next request would not fit and the task would stop. The full result
-// is saved with the task, and the model can read the rest in parts.
+// fitResult bounds one tool result generously to two thirds of the model's context window.
+// When even larger, the full result is saved with the task so the model can read the rest.
 func (st *sessionStore) fitResult(s *Session, call SToolCall, out string) string {
 	_, ctxTok := st.taskModel(s)
-	limit := max(ctxTok*3/4, 6000) // about a quarter, at 3 characters a token
+	limit := max(ctxTok*2, 24000) // ~2/3 of context at 3 chars/token
 	if len(out) <= limit {
 		return out
 	}
@@ -1485,7 +1470,7 @@ func (st *sessionStore) requestPermissions(ctx context.Context, s *Session, args
 }
 
 // delegate runs one sub-task on a crew member and returns its answer.
-func (st *sessionStore) delegate(ctx context.Context, member, task string) (string, error) {
+func (st *sessionStore) delegate(ctx context.Context, s *Session, member, task string) (string, error) {
 	c := st.host.crewMember(member)
 	if c == nil || c.Phase != "running" {
 		var names []string
@@ -1496,9 +1481,16 @@ func (st *sessionStore) delegate(ctx context.Context, member, task string) (stri
 		}
 		return "", fmt.Errorf("no running crew member called %q (running: %s)", member, strings.Join(names, ", "))
 	}
+	think := "off"
+	if s != nil {
+		s.mu.Lock()
+		on := s.Policy.Thinking
+		s.mu.Unlock()
+		think = thinkingFor(s, on)
+	}
 	body := map[string]any{"model": "crew:" + c.Name, "stream": false,
 		"messages": []map[string]string{{"role": "user", "content": task}},
-		"thinking": "off"}
+		"thinking": think}
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+strconv.Itoa(portChat)+"/v1/chat/completions", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
@@ -1831,6 +1823,9 @@ func (st *sessionStore) takeModel(ctx context.Context, s *Session) error {
 			if was == queuedNote {
 				s.setStatus("working", "")
 			}
+			l.mu.Unlock()
+			st.maybeRestoreSlot(ctx, s)
+			l.mu.Lock()
 			return nil
 		}
 		if l.holder != "" && l.holder != s.ID {
@@ -1862,6 +1857,15 @@ func (l *modelLease) first() string {
 func (st *sessionStore) giveModel(s *Session) {
 	l := st.leaseOf()
 	l.mu.Lock()
+	held := l.holder == s.ID
+	l.mu.Unlock()
+	if held {
+		// Persist the session's KV/prompt cache to SSD before handing slot 0 to another task.
+		saveCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = st.saveSlot(saveCtx, s)
+		cancel()
+	}
+	l.mu.Lock()
 	if l.holder == s.ID {
 		l.holder = ""
 		l.cond.Broadcast()
@@ -1869,29 +1873,128 @@ func (st *sessionStore) giveModel(s *Session) {
 	l.mu.Unlock()
 }
 
-// mentionsWeb says whether a task's request is about the web (so it needs the browser).
-// Only the first request counts: a later summary that mentions a page must not change the
-// tools half-way, which would make the engine read the whole conversation again.
+// slotCacheFile returns the llama-server slot cache filename for a session.
+func slotCacheFile(s *Session) string {
+	return "session-" + safeName(s.ID) + ".bin"
+}
+
+// slotCacheActive reports whether SSD KV/prompt slot save/restore should run against portChat.
+func (st *sessionStore) slotCacheActive() bool {
+	if st == nil {
+		return false
+	}
+	if st.slotCacheForce {
+		return true
+	}
+	if st.host == nil {
+		return false
+	}
+	st.host.mu.Lock()
+	active := st.host.cluster.Phase == "running" && (st.host.cluster.Plan == nil || !st.host.cluster.Plan.Stream)
+	st.host.mu.Unlock()
+	return active
+}
+
+// saveSlot persists llama-server slot 0 KV/prompt state to SSD via --slot-save-path.
+func (st *sessionStore) saveSlot(ctx context.Context, s *Session) error {
+	if s == nil || s.Kind == "helper" || s.Kind == "explore" || !st.slotCacheActive() {
+		return nil
+	}
+	s.mu.Lock()
+	hasMsgs := len(s.Messages) > 0
+	s.mu.Unlock()
+	if !hasMsgs {
+		return nil
+	}
+	b, _ := json.Marshal(map[string]string{"filename": slotCacheFile(s)})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(portChat)+"/slots/0?action=save", bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	res.Body.Close()
+	if res.StatusCode == http.StatusOK {
+		s.mu.Lock()
+		s.slotSaved = true
+		s.mu.Unlock()
+		st.mu.Lock()
+		st.lastSlot = s.ID
+		st.mu.Unlock()
+		return nil
+	}
+	return fmt.Errorf("slot save returned %s", res.Status)
+}
+
+// restoreSlot reloads a previously saved session KV/prompt state from SSD into llama-server slot 0.
+func (st *sessionStore) restoreSlot(ctx context.Context, s *Session) error {
+	if s == nil || s.Kind == "helper" || s.Kind == "explore" || !st.slotCacheActive() {
+		return nil
+	}
+	b, _ := json.Marshal(map[string]string{"filename": slotCacheFile(s)})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(portChat)+"/slots/0?action=restore", bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	res.Body.Close()
+	if res.StatusCode == http.StatusOK {
+		st.mu.Lock()
+		st.lastSlot = s.ID
+		st.mu.Unlock()
+		return nil
+	}
+	return fmt.Errorf("slot restore returned %s", res.Status)
+}
+
+// maybeRestoreSlot restores s's SSD slot when another session was last in slot 0 or s was saved earlier.
+func (st *sessionStore) maybeRestoreSlot(ctx context.Context, s *Session) {
+	if !st.slotCacheActive() || s == nil || s.Kind == "helper" || s.Kind == "explore" {
+		return
+	}
+	st.mu.Lock()
+	same := st.lastSlot == s.ID
+	st.mu.Unlock()
+	if same {
+		return
+	}
+	s.mu.Lock()
+	saved := s.slotSaved
+	hasHistory := len(s.Messages) > 1
+	s.mu.Unlock()
+	if saved || hasHistory {
+		restoreCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		_ = st.restoreSlot(restoreCtx, s)
+		cancel()
+	}
+}
+
+// mentionsWeb says whether any of the task's actual user prompts mention the web (ignoring
+// injected git-context snapshots). Once enabled, browser tools remain available for the session.
 func (st *sessionStore) mentionsWeb(s *Session) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.web != 0 {
-		return s.web == 1 // decided once: a changing tool list makes the engine re-read everything
+	if s.web == 1 {
+		return true
 	}
 	for _, m := range s.Messages {
-		// The request, or (for a task loaded after a summary) the summary, which states it.
-		if m.Role != "user" {
+		if m.Role != "user" || isGitContext(m) {
 			continue
 		}
 		t := strings.ToLower(m.Content)
-		s.web = 2
 		for _, w := range []string{"http", "www.", "web", "site", "browser", "online", "internet", "page", "url", "download", "look up", "search for"} {
 			if strings.Contains(t, w) {
 				s.web = 1
-				break
+				return true
 			}
 		}
-		return s.web == 1
 	}
 	return false
 }

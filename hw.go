@@ -28,11 +28,14 @@ type GPU struct {
 
 // Limits is how hard a computer is allowed to work: the "pedal".
 type Limits struct {
-	Pedal      int    `json:"pedal"`      // 0-100: share of memory and CPU cores offered
-	Enabled    bool   `json:"enabled"`    // off = never used
-	SchedOn    bool   `json:"schedOn"`    // only work between SchedStart and SchedEnd
-	SchedStart string `json:"schedStart"` // "22:00"
-	SchedEnd   string `json:"schedEnd"`   // "07:00"
+	Pedal         int    `json:"pedal"`                   // 0-100: share of memory and CPU cores offered
+	Enabled       bool   `json:"enabled"`                 // off = never used
+	SchedOn       bool   `json:"schedOn"`                 // only work between SchedStart and SchedEnd
+	SchedStart    string `json:"schedStart"`              // "22:00"
+	SchedEnd      string `json:"schedEnd"`                // "07:00"
+	ReserveMiB    int    `json:"reserveMiB,omitempty"`    // optional RAM reserve override in MiB (0 = default, <0 = no pre-reserve)
+	FullMemory    bool   `json:"fullMemory,omitempty"`    // true = skip pre-reserve and rely on guard.go watchdog
+	IgnoreThermal bool   `json:"ignoreThermal,omitempty"` // true = allow work even when macOS CPU_Speed_Limit < 60%
 }
 
 func defaultLimits(isMain bool) Limits {
@@ -107,8 +110,12 @@ type NodeInfo struct {
 	SpeedLimit int `json:"speedLimit,omitempty"`
 }
 
-// throttled says why a computer is too slowed down to be given work now, or "" when it is not.
+// throttled says why a computer is too slowed down to be given work now, or "" when it is not
+// (or when the user opted to override thermal lockouts via Limits.IgnoreThermal).
 func (n NodeInfo) throttled() string {
+	if n.Limits.IgnoreThermal {
+		return ""
+	}
 	if n.SpeedLimit > 0 && n.SpeedLimit < 60 {
 		return fmt.Sprintf("%s is held at %d%% of its processor speed by the system, usually after it overheated; "+
 			"give it air (lid open, on a hard surface) and it recovers", n.Name, n.SpeedLimit)
