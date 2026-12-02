@@ -140,8 +140,9 @@ func planStream(m *ModelInfo, n PlanNode, fileOnDisk bool) *Plan {
 	if p.ModelBytes > inMemory {
 		p.Overflow = p.ModelBytes - inMemory
 	}
-	p.OfferedSum, p.BiggestOne = inMemory+n.GPUBytes, inMemory+n.GPUBytes
-	p.Shares = []PlanShare{{ID: n.ID, Name: n.Name, Role: "head", CPULayers: m.Layers, Bytes: p.ModelBytes, Offered: inMemory + n.GPUBytes}}
+	totalOffered := n.CPUBytes + n.GPUBytes
+	p.OfferedSum, p.BiggestOne = totalOffered, totalOffered
+	p.Shares = []PlanShare{{ID: n.ID, Name: n.Name, Role: "head", CPULayers: m.Layers, Bytes: p.ModelBytes, Offered: totalOffered}}
 	p.Machines, p.Fits = 1, true
 	return p
 }

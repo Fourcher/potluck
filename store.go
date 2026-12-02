@@ -508,6 +508,9 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 	}
 
 	// 1. Prefer direct HTTP/HTTPS web-seed (BEP 19) when present in the magnet URI.
+	// Download into a .part file first so a failed or cancelled fetch never leaves a corrupt
+	// .gguf in models/. If web-seeds fail and a BitTorrent CLI is available, fall back to it.
+	var webSeedErr error
 	if len(mi.WebSeeds) > 0 {
 		name := mi.DisplayName
 		if name == "" {
@@ -518,9 +521,14 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 			name = "pirateface-" + mi.InfoHash[:min(12, len(mi.InfoHash))] + ".gguf"
 		}
 		dest := filepath.Join(modelsDir, name)
-		var lastErr error
+		part := dest + ".part"
 		for _, ws := range mi.WebSeeds {
-			if err := simpleDownload(ctx, ws, dest, expectedSHA256); err == nil {
+			_ = os.Remove(part)
+			if err := simpleDownload(ctx, ws, part, expectedSHA256); err == nil {
+				if err := os.Rename(part, dest); err != nil {
+					_ = os.Remove(part)
+					return nil, err
+				}
 				st, statErr := os.Stat(dest)
 				if statErr != nil {
 					return nil, statErr
@@ -532,15 +540,29 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 					Method:   "webseed", InfoHash: mi.InfoHash,
 				}, nil
 			} else {
-				lastErr = err
+				_ = os.Remove(part)
+				webSeedErr = err
 			}
 		}
-		if lastErr != nil {
-			return nil, fmt.Errorf("web-seed download failed: %w", lastErr)
+		if webSeedErr != nil && strings.Contains(webSeedErr.Error(), "checksum mismatch") {
+			return nil, fmt.Errorf("web-seed download failed: %w", webSeedErr)
 		}
 	}
 
 	// 2. Otherwise use an installed BitTorrent CLI into a staging subdir and move the .gguf into models/.
+	btTool := ""
+	for _, cand := range []string{"aria2c", "transmission-cli", "webtorrent"} {
+		if findTool(cand) != "" {
+			btTool = cand
+			break
+		}
+	}
+	if btTool == "" {
+		if webSeedErr != nil {
+			return nil, fmt.Errorf("web-seed download failed: %w", webSeedErr)
+		}
+		return nil, fmt.Errorf("no BitTorrent client (aria2c, transmission-cli, or webtorrent) is installed on this computer to fetch magnet %s", mi.InfoHash)
+	}
 	stageDir := filepath.Join(modelsDir, ".pirate-"+mi.InfoHash[:min(12, len(mi.InfoHash))])
 	if err := os.MkdirAll(stageDir, 0o755); err != nil {
 		return nil, err
@@ -549,18 +571,16 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 
 	var method string
 	var cmd *exec.Cmd
-	switch {
-	case findTool("aria2c") != "":
+	switch btTool {
+	case "aria2c":
 		method = "aria2c"
 		cmd = exec.CommandContext(ctx, "aria2c", "--seed-time=0", "--dir", stageDir, "--bt-stop-timeout=300", mi.Raw)
-	case findTool("transmission-cli") != "":
+	case "transmission-cli":
 		method = "transmission-cli"
 		cmd = exec.CommandContext(ctx, "transmission-cli", "-w", stageDir, mi.Raw)
-	case findTool("webtorrent") != "":
+	case "webtorrent":
 		method = "webtorrent"
 		cmd = exec.CommandContext(ctx, "webtorrent", "download", mi.Raw, "-o", stageDir)
-	default:
-		return nil, fmt.Errorf("no BitTorrent client (aria2c, transmission-cli, or webtorrent) is installed on this computer to fetch magnet %s", mi.InfoHash)
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("%s failed: %v (%s)", method, err, trimTo(strings.TrimSpace(string(out)), 300))

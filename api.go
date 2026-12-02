@@ -165,8 +165,9 @@ func (app *App) serveUI() error {
 			}
 			app.host.mu.Lock()
 			if n := app.host.nodes[in.ID]; n != nil {
-				if n.Role != "" && n.Info.Limits.Pedal != info.Limits.Pedal {
-					app.host.stale = true // the pedal moved under a running model
+				oldL, newL := n.Info.Limits, info.Limits
+				if n.Role != "" && (oldL.Pedal != newL.Pedal || oldL.FullMemory != newL.FullMemory || oldL.ReserveMiB != newL.ReserveMiB) {
+					app.host.stale = true // memory limits moved under a running model
 				}
 				info.ID = in.ID
 				n.Info = info

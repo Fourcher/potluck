@@ -1329,6 +1329,9 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 	// can still be there (seen 2026-11-27: Monolith planned with nothing to lend, so the
 	// conversation memory fell from 16,384 to 8,192 tokens). Helpers' engines are left alone.
 	h.stopAll()
+	if h.a != nil && h.a.dir != "" {
+		h.sessionStore().clearLastSlot()
+	}
 	if running {
 		h.mu.Lock()
 		h.vision = false
@@ -1912,6 +1915,9 @@ func (h *Host) Stop() {
 	h.cluster = ClusterState{Phase: "idle"}
 	h.vision = false
 	h.mu.Unlock()
+	if h.a != nil && h.a.dir != "" {
+		h.sessionStore().clearLastSlot()
+	}
 }
 
 func (h *Host) stopAll() {

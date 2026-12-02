@@ -5,7 +5,7 @@
 #
 # It downloads the Potluck program for this computer, checks it against the release's
 # checksums, puts it in ~/.local/bin, adds Potluck to the applications menu, and starts it.
-# To remove Potluck: rm ~/.local/bin/potluck ~/.local/share/applications/potluck.desktop
+# To remove Potluck: rm ~/.local/bin/potluck ~/.local/bin/potluck-desktop ~/.local/share/applications/potluck.desktop
 # ~/.config/autostart/potluck.desktop (there when a spare computer starts Potluck at login,
 # a switch on its page) and the ~/Potluck folder (its settings and models).
 set -eu
@@ -66,23 +66,24 @@ cat > "$BIN_DIR/potluck-desktop" <<'LAUNCH'
 #!/bin/sh
 set -e
 BIN_DIR="$(dirname "$0")"
-DATA_DIR="${POTLUCK_DATA:-$HOME/.local/share/potluck}"
+DATA_DIR="${POTLUCK_DATA:-$HOME/Potluck}"
 URL="${POTLUCK_URL:-http://127.0.0.1:7716}"
 mkdir -p "$DATA_DIR/logs"
-if ! curl -fsS "$URL/api/state" >/dev/null 2>&1; then
+if ! curl -fsS -H "X-Potluck: 1" "$URL/api/state" >/dev/null 2>&1; then
   nohup "$BIN_DIR/potluck" --data "$DATA_DIR" --no-browser >> "$DATA_DIR/logs/potluck.log" 2>&1 < /dev/null &
   i=0
   while [ "$i" -lt 30 ]; do
-    curl -fsS "$URL/api/state" >/dev/null 2>&1 && break
+    curl -fsS -H "X-Potluck: 1" "$URL/api/state" >/dev/null 2>&1 && break
     sleep 0.2
     i=$((i + 1))
   done
 fi
-if command -v python3 >/dev/null 2>&1 && python3 -c "import gi; gi.require_version('WebKit2', '4.1')" 2>/dev/null; then
+if command -v python3 >/dev/null 2>&1 && python3 -c "import gi; gi.require_version('Gtk', '3.0'); (gi.require_version('WebKit2', '4.1') if '4.1' in gi.Repository.get_default().enumerate_versions('WebKit2') else gi.require_version('WebKit2', '4.0')); from gi.repository import Gtk, WebKit2" 2>/dev/null; then
   exec python3 - "$URL" <<'PY'
 import sys, gi
 gi.require_version('Gtk', '3.0')
-gi.require_version('WebKit2', '4.1')
+vers = gi.Repository.get_default().enumerate_versions('WebKit2')
+gi.require_version('WebKit2', '4.1' if '4.1' in vers else '4.0')
 from gi.repository import Gtk, WebKit2
 w = Gtk.Window(title="Potluck")
 w.set_default_size(1180, 820)

@@ -385,8 +385,10 @@ function verdictBadge(f) {
 
 function modelCard(mod) {
   if (mod.source === "pirateface") {
-    return `<div class="model"><div class="row spread"><h3>${esc(mod.repo)}</h3><div class="row"><span class="badge">${esc(mod.sizeNote)}</span><span class="badge ${mod.seeds > 2 ? "ok" : "warn"}">${mod.seeds} sharing</span></div></div>
-      <div class="row" style="margin-top:10px"><button class="btn sm quiet" data-a="magnet" data-magnet="${esc(mod.magnet)}">Copy torrent link</button>
+    return `<div class="model"><div class="row spread"><h3>${esc(mod.repo)}</h3><div class="row">${mod.verdict ? verdictBadge(mod) : ""}<span class="badge">${esc(mod.sizeNote)}</span><span class="badge ${mod.seeds > 2 ? "ok" : "warn"}">${mod.seeds} sharing</span></div></div>
+      ${mod.note ? `<p class="muted small" style="margin-top:4px">${esc(mod.note)}</p>` : ""}
+      <div class="row" style="margin-top:10px"><button class="btn sm" data-a="piratedl" data-magnet="${esc(mod.magnet)}" data-repo="${esc(mod.repo)}">Download</button>
+      <button class="btn sm quiet" data-a="magnet" data-magnet="${esc(mod.magnet)}">Copy torrent link</button>
       <button class="btn sm ghost" data-a="tohf" data-repo="${esc(mod.repo)}">Find it on Hugging Face</button></div></div>`;
   }
   if (mod.files && !store.files[mod.repo]) store.files[mod.repo] = mod.files;
@@ -484,7 +486,7 @@ function viewModels() {
       <input type="search" id="q" placeholder="Search models, e.g. qwen 27b" value="${esc(store.q)}" aria-label="Search models">
       <button class="btn" data-a="search">Search</button>
     </div>
-    ${pf ? `<div class="note">PirateFace lists community torrents of Hugging Face models, for when Hugging Face is unreachable. Potluck only reads the list. Download with your own torrent app, then compare the file's SHA-256 with the one Hugging Face publishes before you trust it. Downloading torrents inside Potluck is planned.</div>` : ""}
+    ${pf ? `<div class="note">PirateFace lists community torrents of Hugging Face models, for when Hugging Face is unreachable. Every result is checked against your computers. Click Download to fetch directly via web-seed or an installed BitTorrent CLI (aria2c, transmission-cli, or webtorrent), or copy the magnet link for your own torrent app.</div>` : ""}
     ${store.error ? `<div class="err">${esc(store.error)}</div>` : ""}
     ${store.loading ? `<p class="muted">Searching…</p>` : shelf(store.results || []) || `<p class="muted">Nothing found.</p>`}
     ${pf || store.q ? "" : listsView()}
@@ -559,6 +561,8 @@ function foundView() {
 
 function localSettings() {
   const m = S.main, engines = (found.data && found.data.engines) || [];
+  const mainNode = (m.nodes || []).find(n => n.isMain);
+  const detectedMag = mainNode && mainNode.info ? mainNode.info.magnitudePath || "" : "";
   const opt = (v, label, on) => `<option value="${esc(v)}" ${on ? "selected" : ""}>${esc(label)}</option>`;
   const engSel = opt("", "Automatic: one already on this computer if it is new enough, else Potluck's own", !m.enginePath) + opt("potluck", "Always Potluck's own", m.enginePath === "potluck") +
     engines.filter(e => e.build).map(e => opt(e.path, `${e.path} (version ${e.build})`, m.enginePath === e.path)).join("");
@@ -568,10 +572,21 @@ function localSettings() {
       <select data-local="idle">${[[0, "never"], [10, "10 minutes"], [30, "30 minutes"], [60, "an hour"], [180, "3 hours"]].map(([v, t]) => opt(v, t, (m.idleUnload || 0) === v)).join("")}</select></label>
       <span class="muted">It loads again by itself with your next message.</span></p>
     <p class="small" style="margin-top:10px"><label>AI engine when a model runs here alone <select data-local="engine" style="max-width:100%">${engSel}</select></label></p>
+    <p class="small" style="margin-top:10px"><label>Magnitude MoE engine path (optional) <input type="text" data-local="magnitudepath" value="${esc(m.magnitudePath || "")}" placeholder="${esc(detectedMag || "/path/to/magnitude")}" style="min-width:280px"></label> <button class="btn sm quiet" data-a="magnitudepath">Save</button>${detectedMag && !m.magnitudePath ? ` <span class="muted">Detected: ${esc(detectedMag)}</span>` : ""}</p>
     <p class="small" style="margin-top:10px"><label>Agent mode in the chat starts commands in <input type="text" data-local="agentdir" value="${esc(m.agentDir || "")}" style="min-width:300px"></label> <button class="btn sm quiet" data-a="agentdir">Save</button></p>
     <p class="small" style="margin-top:10px"><label>Hugging Face key, for gated models <input type="password" data-local="hfkey" placeholder="${m.hasHFKey ? "Saved. Type a new one to replace it" : "hf_…"}" autocomplete="off" style="min-width:260px"></label> <button class="btn sm quiet" data-a="hfkey">Save</button>${m.hasHFKey ? ` <button class="btn sm quiet" data-a="hfkeyrm">Remove</button>` : ""}</p>
+    <p class="small" style="margin-top:10px"><label>Hugging Face OAuth Client ID <input type="text" data-local="hfoauthid" value="${esc(m.hfOAuthClientID || "")}" placeholder="OAuth app client_id (PKCE)" style="min-width:240px"></label> <button class="btn sm quiet" data-a="hfoauthid">Save</button>${m.hfOAuthConfigured ? ` <button class="btn sm" data-a="hfoauthstart">Sign in with Hugging Face</button>` : ""}</p>
+    <div class="adv-limits">
+      <div class="row small" style="gap:12px;flex-wrap:wrap">
+        <label>Task step limit <input type="number" step="50" data-local="maxsteps" value="${m.maxSteps || 0}" style="width:92px" aria-label="Task step limit"></label>
+        <label>Thinking token cap <input type="number" min="0" step="256" data-local="thinkbudget" value="${m.thinkBudget || 0}" style="width:92px" aria-label="Thinking token cap"></label>
+        <button class="btn sm quiet" data-a="tasklimits">Save limits</button>
+        <span class="muted">0 = default (uncapped thinking), negative steps = unlimited</span>
+      </div>
+      <label class="sw small" style="margin-top:8px"><input type="checkbox" data-local="ignorethermal" ${m.ignoreThermal ? "checked" : ""}> Override thermal speed lockout cluster-wide</label>
+    </div>
     <p class="small" style="margin-top:10px"><button class="btn sm quiet" data-a="rolereset">Change this computer's job</button> <span class="muted">Main computer, lend to another, or use it by itself.</span></p>
-    <p class="muted small">Some models only download after you accept their terms on their Hugging Face page while signed in. Then make a key that can read them at <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener">huggingface.co/settings/tokens</a> and paste it here. Potluck sends it only to Hugging Face, and to your own computers when they download for you.</p>
+    <p class="muted small">Some models only download after you accept their terms on their Hugging Face page while signed in. Sign in with Hugging Face above, or make a key that can read them at <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener">huggingface.co/settings/tokens</a> and paste it here. Potluck sends it only to Hugging Face, and to your own computers when they download for you.</p>
   </div>`;
 }
 
@@ -608,10 +623,10 @@ function details(inner) {
 function viewSheet() {
   if (!sheet) return "";
   if (sheet.loading) return `<div class="sheet"><div class="card"><p>Reading the model's blueprint and working out a layout…</p></div></div>`;
-  const p = sheet.plan, solo = sheet.solo, stream = sheet.stream, m = sheet.model, info = sheet.info;
+  const p = sheet.plan, solo = sheet.solo, stream = sheet.stream, mag = sheet.magnitude, m = sheet.model, info = sheet.info;
   const isLocal = m.source === "local";
   const go = isLocal ? "Run it" : "Download and run";
-  const ctx = `<label class="small">Conversation memory <select id="ctx"><option value="0" selected>Automatic (as long as fits without slowing down)</option><option value="8192">8,192 tokens</option><option value="16384">16,384</option><option value="32768">32,768</option><option value="65536">65,536</option></select></label>`;
+  const ctx = `<label class="small">Conversation memory <select id="ctx"><option value="0" selected>Automatic (as long as fits without slowing down)</option><option value="8192">8,192 tokens</option><option value="16384">16,384</option><option value="32768">32,768</option><option value="65536">65,536</option><option value="131072">131,072</option><option value="262144">262,144</option></select></label>`;
   let body;
   if (p.fits) {
     const verdict = p.needsPool ? `<div class="banner" style="border-color:var(--ok);background:var(--ok-soft)"><b>Too big for the memory of any one of your computers. Runs across ${p.machines} of them together.</b></div>`
@@ -631,10 +646,10 @@ function viewSheet() {
       <h2 style="font-size:16px">It can still run on ${esc(solo.shares[0].name)}${solo.overflow > 0 ? ", with help from its disk" : ""}</h2>
       <p class="muted small">${solo.overflow > 0 ? `About ${gb(solo.overflow)} of it will not fit in memory and is read from disk as needed. Fine with an SSD, slow with a hard disk.` : "It needs nearly all the memory this computer has; close big apps first if it is slow."}</p>${details(planBar(solo))}
       <div class="row" style="margin-top:16px">${ctx}<button class="btn" data-a="start" data-solo="${esc(solo.head)}">${go} on ${esc(solo.shares[0].name)}</button></div>`;
-  } else if (stream && stream.fits) {
+  } else if ((stream && stream.fits) || (mag && mag.fits)) {
     body = `<div class="note"><b>Too big for your computers' memory, pooled or alone.</b> ${esc(p.reason)}</div>`;
   } else {
-    body = `<div class="err"><b>This one does not fit yet.</b> ${esc(p.reason)} Add a computer, press a pedal further down, or pick a smaller size.${stream && stream.reason ? `<br><span class="small">Streaming from disk: ${esc(stream.reason)}</span>` : ""}</div>`;
+    body = `<div class="err"><b>This one does not fit yet.</b> ${esc(p.reason)} Add a computer, press a pedal further down, or pick a smaller size.${stream && stream.reason ? `<br><span class="small">Streaming from disk: ${esc(stream.reason)}</span>` : ""}${mag && mag.reason ? `<br><span class="small">Magnitude: ${esc(mag.reason)}</span>` : ""}</div>`;
   }
   // Third way, for the model families InferSSD knows: one computer streams the experts from
   // its disk. It reaches far bigger models, at a few words a second on a fast drive.
@@ -645,6 +660,14 @@ function viewSheet() {
       Expect a few words a second with a fast (NVMe) SSD and less with an older one; a hard disk is far too slow. The first start measures the drive for a few minutes. Runs on that one computer: the others are not used.${alone ? "" : " For a model that fits the options above, they are usually faster: streaming pays off when a model is far bigger than memory, on a computer with a fast drive and a modern graphics card (measured on a 4-core PC with an old 4 GB card: about 1 word a second, against 2 to 3 with the option above)."}</p>
       ${alone ? `<div class="row" style="margin-top:12px">${ctx}<button class="btn" data-a="start" data-solo="stream:${esc(stream.head)}">${go} with streaming</button></div>`
         : `<button class="btn ghost" data-a="start" data-solo="stream:${esc(stream.head)}">Stream from ${n}'s disk instead</button>`}`;
+  }
+  // Fourth way, optional Magnitude MoE expert-streaming backend on one computer.
+  if (mag && mag.fits) {
+    const n = esc(mag.shares[0].name), onlyOpt = !p.fits && !(solo && solo.fits) && !(stream && stream.fits);
+    body += `<h2 style="font-size:16px">${onlyOpt ? "It can run on " + n + " with Magnitude" : "Or: run on " + n + " with Magnitude"}</h2>
+      <p class="muted small">Uses the Magnitude single-device MoE engine: shared weights and active experts stay in ${n}'s memory while cold experts stream on demand from disk${mag.overflow > 0 ? ` (about ${gb(mag.overflow)} above its free memory)` : ""}. Runs on that one computer without network pooling.</p>
+      ${onlyOpt ? `<div class="row" style="margin-top:12px">${ctx}<button class="btn" data-a="start" data-solo="magnitude:${esc(mag.head)}">${go} with Magnitude</button></div>`
+        : `<button class="btn ghost" data-a="start" data-solo="magnitude:${esc(mag.head)}">Run with Magnitude on ${n}</button>`}`;
   }
   return `<div class="sheet" data-a="closesheet"><div class="card" data-stop>
     <div class="row spread"><h1 style="font-size:21px">${esc(m.title || m.file)}</h1><button class="link" data-a="closesheet">Close</button></div>
@@ -744,7 +767,7 @@ function viewRunMain() {
   }
   const p = c.plan || {};
   return `<div class="row spread"><div><h1>${title} is running</h1>
-      <p class="muted">${p.stream ? `Running on ${esc(p.shares[0].name)}, streaming from its disk with InferSSD.` : p.solo ? `Running on ${esc(p.shares[0].name)} alone${p.overflow > 0 ? `, reading about ${gb(p.overflow)} of it from disk as needed` : ""}.` : p.needsPool ? `Too big for the memory of any one of your computers. Pooled across ${p.machines}.` : `Running on ${p.machines || 1} ${p.machines > 1 ? "computers" : "computer"}.`}</p></div>
+      <p class="muted">${p.magnitude ? `Running on ${esc(p.shares[0].name)} with Magnitude.` : p.stream ? `Running on ${esc(p.shares[0].name)}, streaming from its disk with InferSSD.` : p.solo ? `Running on ${esc(p.shares[0].name)} alone${p.overflow > 0 ? `, reading about ${gb(p.overflow)} of it from disk as needed` : ""}.` : p.needsPool ? `Too big for the memory of any one of your computers. Pooled across ${p.machines}.` : `Running on ${p.machines || 1} ${p.machines > 1 ? "computers" : "computer"}.`}</p></div>
       <div class="row"><a class="btn" href="${esc(m.chatURL)}" target="_blank" rel="noopener">Open chat</a><button class="btn ghost" data-a="stop">Stop</button></div></div>
     ${m.stale ? `<div class="banner"><div class="row spread"><div>A pedal changed on a computer that is part of this model. It takes effect when the model is laid out again.</div><button class="btn" data-a="again">Apply now</button></div></div>` : ""}
     ${planBar(p)}
@@ -880,7 +903,15 @@ const actions = {
   },
   again() {
     const c = S.main.cluster, m = c.model || S.main.lastModel;
-    if (m) { logText = ""; act(() => api("/api/start", { ...m, ctx: S.main.lastCtx || 0, solo: c.plan && c.plan.stream ? "stream:" + c.plan.head : c.plan && c.plan.solo ? c.plan.head : "" })); }
+    if (m) {
+      logText = "";
+      const solo = c.plan && c.plan.magnitude ? "magnitude:" + c.plan.head : c.plan && c.plan.stream ? "stream:" + c.plan.head : c.plan && c.plan.solo ? c.plan.head : "";
+      act(() => api("/api/start", { ...m, ctx: S.main.lastCtx || 0, solo }));
+    }
+  },
+  clearceilings(t) {
+    const id = t.dataset.id || "";
+    act(() => api("/api/ceilings", { action: "clear", id }).then(() => toast(id ? "Memory ceiling cleared." : "All memory ceilings cleared.")));
   },
   stop() { logText = ""; act(() => api("/api/stop", {})); },
   test() { act(() => api("/api/test", {})); },
@@ -929,6 +960,27 @@ const actions = {
   listopen(t) { store.source = "hf"; store.q = t.dataset.q; store.results = null; draw(true); window.scrollTo(0, 0); },
   hfkey() { const v = $("[data-local=hfkey]").value.trim(); if (!v) return; act(() => api("/api/local", { hfKey: v }).then(() => toast("Hugging Face key saved"))); },
   hfkeyrm() { act(() => api("/api/local", { hfKey: "" }).then(() => toast("Hugging Face key removed"))); },
+  hfoauthid() { const v = $("[data-local=hfoauthid]").value.trim(); act(() => api("/api/local", { hfOAuthClientID: v }).then(() => toast(v ? "Hugging Face OAuth Client ID saved" : "Hugging Face OAuth Client ID cleared"))); },
+  hfoauthstart() {
+    api("/api/hf/oauth/start", {}).then(r => {
+      if (r.authURL) {
+        window.open(r.authURL, "_blank", "noopener");
+        toast("Finish signing in to Hugging Face in the window that opened.");
+      }
+    }).catch(e => toast(e.message));
+  },
+  magnitudepath() { const v = $("[data-local=magnitudepath]").value.trim(); act(() => api("/api/local", { magnitudePath: v }).then(() => toast(v ? "Magnitude path saved" : "Magnitude path cleared"))); },
+  tasklimits() {
+    const maxSteps = parseInt(($("[data-local=maxsteps]") || {}).value, 10) || 0;
+    const thinkBudget = Math.max(0, parseInt(($("[data-local=thinkbudget]") || {}).value, 10) || 0);
+    act(() => api("/api/local", { maxSteps, thinkBudget }).then(() => toast("Task limits saved")));
+  },
+  piratedl(t) {
+    toast("Starting download from PirateFace…");
+    api("/api/pirate/download", { magnet: t.dataset.magnet, repo: t.dataset.repo || "" })
+      .then(r => { disk.data = null; toast(`Downloaded ${r.file} (${gb(r.size)}) via ${r.method}.`); draw(true); })
+      .catch(e => toast(e.message));
+  },
   agentdir() { const v = $("[data-local=agentdir]").value.trim(); act(() => api("/api/local", { agentDir: v }).then(() => toast("Saved"))); },
   checksum(t) {
     const k = t.dataset.node + "/" + t.dataset.file;
@@ -1003,6 +1055,14 @@ document.addEventListener("input", e => {
 });
 document.addEventListener("change", e => {
   if (e.target.matches("[data-share]")) { const on = e.target.checked; holdUntil = 0; return act(() => api("/api/share", { on })); }
+  if (e.target.matches("[data-phoneowner]")) {
+    const id = e.target.dataset.phoneowner, fullOwner = e.target.checked;
+    holdUntil = 0;
+    api("/api/phones", { action: "access", id, fullOwner })
+      .then(() => { toast(fullOwner ? "Full owner access turned on for this phone." : "Full owner access turned off for this phone."); loadPhones(); })
+      .catch(err => { toast(err.message); loadPhones(); });
+    return;
+  }
   if (e.target.matches("[data-autostart]")) {
     const on = e.target.checked; holdUntil = 0; autostart.busy = true;
     fetch("/api/autostart", { method: "POST", headers: { "Content-Type": "application/json", "X-Potluck": "1" }, body: JSON.stringify({ on }) })
@@ -1015,6 +1075,7 @@ document.addEventListener("change", e => {
   if (loc === "single") { holdUntil = 0; return act(() => api("/api/local", { single: e.target.checked })); }
   if (loc === "idle") { holdUntil = 0; return act(() => api("/api/local", { idleUnload: +e.target.value })); }
   if (loc === "engine") { holdUntil = 0; return act(() => api("/api/local", { enginePath: e.target.value })); }
+  if (loc === "ignorethermal") { holdUntil = 0; return act(() => api("/api/local", { ignoreThermal: e.target.checked })); }
   const box = e.target.closest(".limits");
   if (!box) return;
   const id = box.dataset.id, limits = readLimits(box);

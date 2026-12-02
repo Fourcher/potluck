@@ -754,6 +754,7 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 			return nil, errors.New("stop the running model first")
 		}
 		_ = os.RemoveAll(filepath.Join(a.dir, "cache"))
+		_ = os.RemoveAll(filepath.Join(a.dir, "slot-cache"))
 		_ = os.RemoveAll(filepath.Join(a.dir, "tmp"))
 		return a.Storage(), nil
 
@@ -1106,7 +1107,8 @@ func dirSize(dir string) int64 {
 
 // Storage lists what is on disk here.
 func (a *Agent) Storage() StorageReport {
-	r := StorageReport{Dir: filepath.Join(a.dir, "models"), Cache: dirSize(filepath.Join(a.dir, "cache")), Engine: dirSize(filepath.Join(a.dir, "runtime")), Free: int64(diskFree(a.dir))}
+	cacheSize := dirSize(filepath.Join(a.dir, "cache")) + dirSize(filepath.Join(a.dir, "slot-cache"))
+	r := StorageReport{Dir: filepath.Join(a.dir, "models"), Cache: cacheSize, Engine: dirSize(filepath.Join(a.dir, "runtime")), Free: int64(diskFree(a.dir))}
 	_ = os.MkdirAll(r.Dir, 0o755)
 	ents, _ := os.ReadDir(filepath.Join(a.dir, "models"))
 	for _, e := range ents {
@@ -1148,12 +1150,18 @@ func (a *Agent) Storage() StorageReport {
 	return r
 }
 
-// pruneEngines removes engine builds other than the one in use, so old versions do not pile up.
+// pruneEngines removes old llama.cpp engine builds other than the one in use, so old versions
+// do not pile up, while preserving companion runtimes (glibc, InferSSD, and Magnitude).
 func (a *Agent) pruneEngines(keep string) {
 	root := filepath.Join(a.dir, "runtime")
 	ents, _ := os.ReadDir(root)
 	for _, e := range ents {
-		if p := filepath.Join(root, e.Name()); e.IsDir() && p != keep && e.Name() != "glibc" {
+		name := e.Name()
+		low := strings.ToLower(name)
+		if !e.IsDir() || name == "glibc" || strings.HasPrefix(low, "inferssd-") || strings.HasPrefix(low, "magnitude") {
+			continue
+		}
+		if p := filepath.Join(root, name); p != keep {
 			_ = os.RemoveAll(p)
 		}
 	}

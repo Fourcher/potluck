@@ -486,7 +486,13 @@ func (a *Agent) engineCmd(bin string, args ...string) *exec.Cmd {
 	if strings.HasPrefix(strings.ToLower(filepath.Base(bin)), "inferssd") {
 		cmd.Env = append(cmd.Env, a.streamEnv()...)
 	}
-	if strings.HasPrefix(strings.ToLower(filepath.Base(bin)), "magnitude") {
+	isMagnitude := strings.HasPrefix(strings.ToLower(filepath.Base(bin)), "magnitude")
+	if !isMagnitude && a.cfg != nil {
+		if cfgMag := strings.TrimSpace(a.cfg.Get().MagnitudePath); cfgMag != "" && filepath.Clean(bin) == filepath.Clean(cfgMag) {
+			isMagnitude = true
+		}
+	}
+	if isMagnitude {
 		cmd.Env = append(cmd.Env, a.magnitudeEnv()...)
 	}
 	if runtime.GOOS == "linux" && !a.info.Musl {

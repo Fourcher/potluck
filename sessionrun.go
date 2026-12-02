@@ -1976,6 +1976,32 @@ func (st *sessionStore) maybeRestoreSlot(ctx context.Context, s *Session) {
 	}
 }
 
+// clearLastSlot forgets which session is currently resident in llama-server slot 0 (called
+// whenever the main model stops or restarts so the next task restores its SSD slot cleanly).
+func (st *sessionStore) clearLastSlot() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.lastSlot = ""
+	st.mu.Unlock()
+}
+
+// removeSlotFile deletes a session's saved SSD KV slot file and clears lastSlot if it matched.
+func (st *sessionStore) removeSlotFile(s *Session) {
+	if st == nil || s == nil {
+		return
+	}
+	st.mu.Lock()
+	if st.lastSlot == s.ID {
+		st.lastSlot = ""
+	}
+	st.mu.Unlock()
+	if st.host != nil && st.host.a != nil && st.host.a.dir != "" {
+		_ = os.Remove(filepath.Join(st.host.a.dir, "slot-cache", slotCacheFile(s)))
+	}
+}
+
 // mentionsWeb says whether any of the task's actual user prompts mention the web (ignoring
 // injected git-context snapshots). Once enabled, browser tools remain available for the session.
 func (st *sessionStore) mentionsWeb(s *Session) bool {
