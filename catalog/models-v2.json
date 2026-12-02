@@ -55,6 +55,30 @@
    ]
   },
   {
+   "repo": "unsloth/Qwen3-8B-GGUF",
+   "blurb": "Compact all-rounder for 8 to 16 GB laptops: fast responses with tool use and reasoning in about 5 GB.",
+   "good_for": [
+    "chat",
+    "code",
+    "small computers"
+   ],
+   "sources": [
+    "https://huggingface.co/unsloth/Qwen3-8B-GGUF"
+   ]
+  },
+  {
+   "repo": "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+   "blurb": "Lightweight and fast for 8 GB laptops: needs about 2.5 GB of memory so constrained computers never dead-end.",
+   "good_for": [
+    "chat",
+    "small computers",
+    "speed"
+   ],
+   "sources": [
+    "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF"
+   ]
+  },
+  {
    "repo": "unsloth/Qwen3.8-27B-GGUF",
    "blurb": "Strong all-rounder.",
    "good_for": [

@@ -75,6 +75,8 @@ func main() {
 	tokenStr := fs.String("token", "", "join code from the main computer's join page")
 	tokenFile := fs.String("token-file", "", "join file from a USB kit")
 	mainAddr := fs.String("main", "", "address of the main computer, when it is not found automatically")
+	quitAfter := fs.Bool("quit", false, "with yield: also shut down the local Potluck daemon after clearing compute")
+	pauseLending := fs.Bool("pause-lending", false, "with yield: also switch off lending on connected computers")
 	_ = fs.Parse(args)
 	// Potluck's folder may have been moved (the helper's set_data_folder): follow the pointer.
 	*dataDir = followMoved(*dataDir)
@@ -86,9 +88,15 @@ func main() {
 	case "bench":
 		benchCommand(*dataDir)
 		return
+	case "status":
+		os.Exit(statusCommand(*dataDir))
+	case "stop":
+		os.Exit(stopCommand(*dataDir))
+	case "yield":
+		os.Exit(yieldCommand(*dataDir, *quitAfter, *pauseLending))
 	case "", "main", "join", "helper":
 	default:
-		fmt.Println("Usage: potluck [main | join | bench] [--data DIR] [--name NAME] [--no-browser] [--token CODE] [--main ADDRESS]")
+		fmt.Println("Usage: potluck [main | join | status | stop | yield | bench | version] [--data DIR] [--name NAME] [--no-browser] [--token CODE] [--main ADDRESS]")
 		os.Exit(2)
 	}
 	if role == "join" {

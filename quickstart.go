@@ -63,17 +63,105 @@ type QuickChoice struct {
 	Download int64    `json:"download"` // bytes to download, 0 when local
 }
 
+// tierRepos orders candidate model repos for QuickStart based on hardware tier:
+//   - Constrained single laptops (<8 GiB offered on biggest node, <10 GiB total): small 4B/8B
+//     models first so 8 GB laptops start quickly and never dead-end.
+//   - Pooled clusters (multiple nodes, biggest <20 GiB, total >=20 GiB): MoE/dense models that
+//     pool cleanly first, pushing looped models (Inkling 2 Mini) to the back.
+//   - Mid-tier 12-16 GB machines (8-20 GiB on biggest node): models sized for 8-14 GB first.
+//   - Workstations (>=20 GiB on one machine): catalog order (Qwen3.6-35B-A3B-MTP first).
+func tierRepos(biggest, total int64, activeNodes int, rec string, picks []CatalogPick) []string {
+	var all []string
+	seen := map[string]bool{}
+	add := func(r string) {
+		if r != "" && !seen[r] {
+			seen[r] = true
+			all = append(all, r)
+		}
+	}
+	isSmall := func(r string) bool {
+		l := strings.ToLower(r)
+		return strings.Contains(l, "4b") || strings.Contains(l, "8b") || strings.Contains(l, "12b")
+	}
+	isLooped := func(r string) bool {
+		return strings.Contains(strings.ToLower(r), "inkling")
+	}
+	const gib = int64(1) << 30
+	switch {
+	case biggest < 8*gib && total < 10*gib:
+		// 8 GB laptop tier: smallest picks first so QuickStart never dead-ends.
+		add("unsloth/Qwen3-4B-Instruct-2507-GGUF")
+		add("unsloth/Qwen3-8B-GGUF")
+		for _, p := range picks {
+			if isSmall(p.Repo) {
+				add(p.Repo)
+			}
+		}
+		add(rec)
+		for _, p := range picks {
+			add(p.Repo)
+		}
+	case activeNodes > 1 && biggest < 20*gib && total >= 20*gib:
+		// Pooled multi-machine cluster: non-looped models pool cleanly; Inkling's loop core
+		// forces layers 6-17 onto one machine and slows dramatically when split over Wi-Fi.
+		if !isLooped(rec) {
+			add(rec)
+		}
+		for _, p := range picks {
+			if !isLooped(p.Repo) {
+				add(p.Repo)
+			}
+		}
+		add(rec)
+		for _, p := range picks {
+			add(p.Repo)
+		}
+	case biggest < 20*gib:
+		// Mid-tier 12-16 GB laptop/Mac: models that run well on one 12-16 GB device first.
+		for _, p := range picks {
+			l := strings.ToLower(p.Repo)
+			if strings.Contains(l, "inkling-2-mini-uncensored") || isSmall(p.Repo) {
+				add(p.Repo)
+			}
+		}
+		add("unsloth/Qwen3-8B-GGUF")
+		add("unsloth/Qwen3-4B-Instruct-2507-GGUF")
+		add(rec)
+		for _, p := range picks {
+			add(p.Repo)
+		}
+	default:
+		// Workstation / large single machine (>=20 GiB offered): keep catalog order.
+		add(rec)
+		for _, p := range picks {
+			add(p.Repo)
+		}
+	}
+	return all
+}
+
 // quickChoice picks the model QuickStart runs (see there).
 func (h *Host) quickChoice(ctx context.Context) (QuickChoice, error) {
 	if m, ok := h.quickLocal(ctx); ok {
 		return QuickChoice{Model: m, Local: true, Verdict: "one", Note: "Already on " + h.nodeName(m.Node) + ", so nothing to download."}, nil
 	}
-	repos := []string{h.recommended()}
+	var picks []CatalogPick
 	if c := h.catalog(); c != nil {
-		for _, p := range c.Picks {
-			repos = append(repos, p.Repo)
+		picks = c.Picks
+	}
+	var biggest, total int64
+	nodes := h.planNodes()
+	for _, n := range nodes {
+		c := n.CPUBytes + n.GPUBytes
+		if n.Unified {
+			c = n.GPUBytes
+		}
+		total += c
+		if c > biggest {
+			biggest = c
 		}
 	}
+	repos := tierRepos(biggest, total, len(nodes), h.recommended(), picks)
 	seen := map[string]bool{}
 	reached, fitted := false, false
 	var smallest int64

@@ -78,9 +78,11 @@ func TestGitRepoSurveyAndMentionsWeb(t *testing.T) {
 	gitRun("commit", "-m", "initial")
 
 	_, st := withFakeModel(t, "text:survey report", "text:all done")
+	st.host.mu.Lock()
 	st.host.crew = map[string]*CrewMember{
 		"worker1": {Name: "worker1", Node: "n1", NodeName: "Node1", Phase: "running", Ctx: 16384},
 	}
+	st.host.mu.Unlock()
 
 	// Build session with a web-mentioning prompt via st.send() on the real git repo.
 	s := st.create(&ProjectRef{Root: repo, Name: "demo"}, Policy{Files: "read"})
@@ -113,10 +115,11 @@ func TestGitRepoSurveyAndMentionsWeb(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ch := st.startSurvey(ctx, s2)
-	if ch == nil {
+	sr := st.startSurvey(ctx, s2)
+	if sr == nil || sr.ch == nil {
 		t.Fatal("startSurvey returned nil on a git repo with a running crew member")
 	}
+	defer sr.stop()
 	if st.mentionsWeb(s2) {
 		t.Fatal("mentionsWeb should be false when prompt does not mention the web")
 	}

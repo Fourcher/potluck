@@ -890,9 +890,15 @@ func planLayoutAll(m *ModelInfo, nodes []PlanNode, headID string) *Plan {
 				var bytes int64
 				for l := 0; l < front; l++ {
 					bytes += m.LayerBytes[l]
+					if l < len(kv) {
+						bytes += kv[l]
+					}
 				}
 				for l := firstCard; l < m.Layers; l++ {
 					bytes += m.LayerBytes[l]
+					if l < len(kv) {
+						bytes += kv[l]
+					}
 					if l < m.Layers-t.whole {
 						p.ExpertCPU = append(p.ExpertCPU, l)
 					}
@@ -945,16 +951,26 @@ type trunkFit struct {
 func planTrunk(m *ModelInfo, head PlanNode) trunkFit { return planTrunkOpt(m, head, true) }
 
 // planTrunkOpt is planTrunk; with ramBound false the experts may exceed the head's memory
-// (one computer alone, its disk covering the difference).
+// (one computer alone, its disk covering the difference). Each layer placed on the card brings
+// its share of the context cache (kv[l]) with it, and each whole front layer in RAM brings
+// its own share of the context cache as well.
 func planTrunkOpt(m *ModelInfo, head PlanNode, ramBound bool) trunkFit {
 	var t trunkFit
+	kv := m.ContextBytes(m.PlanCtx)
+	layerKV := func(l int) int64 {
+		if l >= 0 && l < len(kv) {
+			return kv[l]
+		}
+		return 0
+	}
 	card := head.GPUBytes - trunkOverhead - m.OutputBytes
 	ram := head.CPUBytes - perDeviceOverhead - (m.OtherBytes - m.OutputBytes)
 	for l := m.Layers - 1; l >= 0; l-- {
-		if m.trunkBytes(l) > card || (ramBound && m.expertBytes(l) > ram) {
+		cardCost := m.trunkBytes(l) + layerKV(l)
+		if cardCost > card || (ramBound && m.expertBytes(l) > ram) {
 			break
 		}
-		card -= m.trunkBytes(l)
+		card -= cardCost
 		ram -= m.expertBytes(l)
 		t.card++
 	}
@@ -968,10 +984,11 @@ func planTrunkOpt(m *ModelInfo, head PlanNode, ramBound bool) trunkFit {
 		t.whole++
 	}
 	for l := 0; l < m.Layers-t.card; l++ {
-		if m.LayerBytes[l] > ram {
+		cost := m.LayerBytes[l] + layerKV(l)
+		if cost > ram {
 			break
 		}
-		ram -= m.LayerBytes[l]
+		ram -= cost
 		t.front++
 	}
 	return t

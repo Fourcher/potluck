@@ -119,9 +119,12 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 	}()
 	// A new project task: the crew starts exploring it at once, each from its own side, while
 	// the main model works; their reports join the conversation as they arrive.
-	surveyCtx, endSurvey := context.WithCancel(ctx)
-	defer endSurvey()
-	found := st.startSurvey(surveyCtx, s)
+	survey := st.startSurvey(ctx, s)
+	defer survey.stop()
+	var found chan surveyReport
+	if survey != nil {
+		found = survey.ch
+	}
 	surveyLeft := cap(found) // reports still on their way (each crew member sends one)
 	cuts := 0                // answers in a row cut off at the length limit
 	retries := 0             // model failures in a row (waitForModel)
@@ -774,6 +777,7 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+strconv.Itoa(portChat)+"/v1/chat/completions", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Potluck-Source", "task")
 	res, err := sessionHTTP.Do(req)
 	if err != nil {
 		return SMsg{}, fmt.Errorf("could not reach the model: %w", err)
@@ -1103,6 +1107,7 @@ func (st *sessionStore) askOnce(ctx context.Context, body map[string]any) (strin
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+strconv.Itoa(portChat)+"/v1/chat/completions", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Potluck-Source", "task")
 	res, err := sessionHTTP.Do(req)
 	if err != nil {
 		return "", err
@@ -1494,6 +1499,7 @@ func (st *sessionStore) delegate(ctx context.Context, s *Session, member, task s
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+strconv.Itoa(portChat)+"/v1/chat/completions", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Potluck-Source", "task")
 	res, err := sessionHTTP.Do(req)
 	if err != nil {
 		return "", err

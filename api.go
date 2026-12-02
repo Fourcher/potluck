@@ -968,10 +968,36 @@ func (app *App) serveUI() error {
 		return map[string]StorageReport{app.id.FP: app.agent.Storage()}, nil
 	})
 
+	api("/api/yield", func(r *http.Request) (any, error) {
+		var in struct {
+			Quit         bool `json:"quit"`
+			PauseLending bool `json:"pauseLending"`
+		}
+		_ = body(r, &in)
+		var rep YieldReport
+		if app.host != nil {
+			rep = app.host.Yield(in.PauseLending)
+		} else {
+			app.agent.Stop()
+			app.agent.stopAllAux()
+			rep.NodesCleared = []string{app.agent.Info().Name}
+		}
+		if in.Quit {
+			go func() {
+				app.agent.Stop()
+				app.agent.stopAllAux()
+				killAllEngines()
+				time.Sleep(300 * time.Millisecond)
+				os.Exit(0)
+			}()
+		}
+		return rep, nil
+	})
+
 	api("/api/quit", func(r *http.Request) (any, error) {
 		go func() {
 			if app.host != nil {
-				app.host.Stop()
+				app.host.Yield(false)
 			}
 			app.agent.Stop()
 			app.agent.stopAllAux()
@@ -1036,13 +1062,20 @@ func (app *App) state() map[string]any {
 		h.mu.Lock()
 		nodes := make([]Node, 0, len(h.nodes))
 		for _, n := range h.nodes {
-			nodes = append(nodes, *n)
+			cp := *n
+			if len(n.Info.GPUs) > 0 {
+				cp.Info.GPUs = append([]GPU(nil), n.Info.GPUs...)
+			}
+			nodes = append(nodes, cp)
 		}
 		pend := make([]Pending, 0, len(h.pending))
 		for _, p := range h.pending {
 			pend = append(pend, *p)
 		}
 		cl := h.cluster
+		if len(cl.Steps) > 0 {
+			cl.Steps = append([]Step(nil), cl.Steps...)
+		}
 		pauseWhy, stale := h.pauseWhy, h.stale && h.cluster.Phase == "running"
 		asleep, lastCtx := h.asleep, h.lastCtx
 		h.mu.Unlock()

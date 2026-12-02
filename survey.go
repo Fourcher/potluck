@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,12 +37,29 @@ func surveyNote(pol Policy) string {
 
 type surveyReport struct{ text string }
 
+// surveyRun tracks the background crew explore goroutines launched by startSurvey so callers
+// (and store shutdown) can cancel them and wait for every goroutine to exit cleanly.
+type surveyRun struct {
+	ch     chan surveyReport
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func (r *surveyRun) stop() {
+	if r == nil {
+		return
+	}
+	r.cancel()
+	r.wg.Wait()
+}
+
 // surveyOn lets a test that scripts the crew's every answer run without the survey.
 var surveyOn = true
 
-// startSurvey sends a new project task to the running crew, one angle each, and returns where
-// the reports arrive (nil when there is no survey).
-func (st *sessionStore) startSurvey(ctx context.Context, s *Session) chan surveyReport {
+// startSurvey sends a new project task to the running crew, one angle each, and returns a
+// tracked handle whose ch receives the reports (nil when there is no survey). Callers must
+// call stop() when done so every background goroutine cancels and exits cleanly.
+func (st *sessionStore) startSurvey(ctx context.Context, s *Session) *surveyRun {
 	s.mu.Lock()
 	proj, pol, kind, steps := s.Project, s.Policy, s.Kind, s.Steps
 	var task string
@@ -65,24 +83,34 @@ func (st *sessionStore) startSurvey(ctx context.Context, s *Session) chan survey
 	if len(members) == 0 {
 		return nil
 	}
-	out := make(chan surveyReport, len(members))
+	sctx, cancel := context.WithCancel(ctx)
+	sr := &surveyRun{ch: make(chan surveyReport, len(members)), cancel: cancel}
+	st.registerSurvey(sr)
 	for i, name := range members {
 		angle := surveyAngles[i%len(surveyAngles)]
 		q := "The task another assistant is working on:\n\n" + trimTo(task, 6000) + "\n\nYour part, research only: " + angle
+		sr.wg.Add(1)
+		st.bgWG.Add(1)
 		go func(name, q string) {
+			defer st.bgWG.Done()
+			defer sr.wg.Done()
 			began := time.Now()
-			ans, err := st.explore(ctx, proj, pol, name, q)
-			if ctx.Err() != nil {
+			ans, err := st.explore(sctx, proj, pol, name, q)
+			if sctx.Err() != nil {
 				return
 			}
 			if err != nil {
 				ans = fmt.Sprintf("%s could not finish its part: %v", name, err)
 			}
-			out <- surveyReport{text: fmt.Sprintf("(A report from your crew, who explored the project for this task in parallel, %d minutes' work:)\n%s",
+			sr.ch <- surveyReport{text: fmt.Sprintf("(A report from your crew, who explored the project for this task in parallel, %d minutes' work:)\n%s",
 				int(time.Since(began).Minutes()+0.5), strings.TrimSpace(ans))}
 		}(name, q)
 	}
-	return out
+	go func() {
+		sr.wg.Wait()
+		st.unregisterSurvey(sr)
+	}()
+	return sr
 }
 
 // takeFound adds the reports that have arrived to the conversation, and says how many.

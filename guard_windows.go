@@ -29,3 +29,5 @@ func memoryCritical() (bool, string) {
 }
 
 func lastResort(pid int) {}
+
+func metalPressureUnsafe(info NodeInfo) (bool, string) { return false, "" }

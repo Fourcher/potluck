@@ -325,8 +325,12 @@ func (h *Host) startCrew(ctx context.Context, c *CrewMember) error {
 	if ngl > 0 {
 		h.crewNote(c, "Checking that it fits on the graphics card")
 		budget := map[string]int64{c.Node: (pn.CPUBytes + pn.GPUBytes) >> 20}
-		if !pn.Unified && plan.Overflow == 0 {
-			budget[hostBudget] = pn.CPUBytes >> 20
+		if plan.Overflow == 0 {
+			if pn.Unified {
+				budget[unifiedBudget] = pn.GPUBytes >> 20
+			} else {
+				budget[hostBudget] = pn.CPUBytes >> 20
+			}
 		}
 		var allExperts []int
 		for l := 0; l < info.Layers; l++ {

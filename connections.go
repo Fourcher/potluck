@@ -48,15 +48,17 @@ type connModels struct {
 }
 
 func normBase(u string) (string, error) {
-	u = strings.TrimRight(strings.TrimSpace(u), "/")
+	u = strings.TrimSpace(u)
 	p, err := url.Parse(u)
 	if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" {
 		return "", errors.New("that address doesn't look like a server address (it should start with http:// or https://)")
 	}
+	p.RawQuery, p.Fragment = "", ""
+	p.Path = strings.TrimRight(p.Path, "/")
 	if !strings.HasSuffix(p.Path, "/v1") {
-		u += "/v1"
+		p.Path += "/v1"
 	}
-	return u, nil
+	return p.String(), nil
 }
 
 // connList asks a server for its models (cached for a minute).
@@ -238,7 +240,11 @@ func (h *Host) connRoute(w http.ResponseWriter, r *http.Request) bool {
 		_, _ = w.Write([]byte(`{"error":{"message":"Models from your other AI setups can only be used on the computer running Potluck."}}`))
 		return true
 	}
-	id, model, _ := strings.Cut(rest, ":")
+	id, model, hasColon := strings.Cut(rest, ":")
+	if !hasColon || id == "" || strings.TrimSpace(model) == "" {
+		fail(w, errors.New("invalid external model name"))
+		return true
+	}
 	var conn *AIConnection
 	for _, c := range h.cfg.Get().Connections {
 		if c.ID == id {

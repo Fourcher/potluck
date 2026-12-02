@@ -49,3 +49,5 @@ func memoryCritical() (bool, string) {
 func lastResort(pid int) {
 	_ = os.WriteFile("/proc/"+strconv.Itoa(pid)+"/oom_score_adj", []byte("1000"), 0o644)
 }
+
+func metalPressureUnsafe(info NodeInfo) (bool, string) { return false, "" }

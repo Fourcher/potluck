@@ -108,8 +108,16 @@ func (a *Agent) measureHead(in StartHeadReq) (any, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	go func() { <-ctx.Done(); _ = cmd.Process.Kill() }()
+	waitDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = cmd.Process.Kill()
+		case <-waitDone:
+		}
+	}()
 	_ = cmd.Wait() // the tool can end with an error after reporting (it cannot fit what was asked)
+	close(waitDone)
 	res, ok := parseMemReport(out.String())
 	if !ok {
 		return nil, errors.New("the engine's dry run gave no memory report: " + lastLogLine(out.String()))

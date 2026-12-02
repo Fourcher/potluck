@@ -226,6 +226,44 @@ type sessionStore struct {
 	lease          *modelLease                   // which task uses the model now (takeModel)
 	lastSlot       string                        // session ID currently resident in llama-server slot 0
 	slotCacheForce bool                          // tests may enable SSD slot save/restore against a mock server
+	bgWG           sync.WaitGroup                // tracks active session runs and background survey goroutines
+	surveys        map[*surveyRun]bool           // active survey runs, cancelled on store close
+}
+
+func (st *sessionStore) registerSurvey(sr *surveyRun) {
+	st.mu.Lock()
+	if st.surveys == nil {
+		st.surveys = map[*surveyRun]bool{}
+	}
+	st.surveys[sr] = true
+	st.mu.Unlock()
+}
+
+func (st *sessionStore) unregisterSurvey(sr *surveyRun) {
+	st.mu.Lock()
+	delete(st.surveys, sr)
+	st.mu.Unlock()
+}
+
+// close stops all active sessions and background survey goroutines and waits for them to exit.
+func (st *sessionStore) close() {
+	st.mu.Lock()
+	sessions := make([]*Session, 0, len(st.sessions))
+	for _, s := range st.sessions {
+		sessions = append(sessions, s)
+	}
+	surveys := make([]*surveyRun, 0, len(st.surveys))
+	for sr := range st.surveys {
+		surveys = append(surveys, sr)
+	}
+	st.mu.Unlock()
+	for _, s := range sessions {
+		st.stop(s)
+	}
+	for _, sr := range surveys {
+		sr.cancel()
+	}
+	st.bgWG.Wait()
 }
 
 func newSessionStore(h *Host, data string) *sessionStore {
@@ -386,7 +424,11 @@ func (st *sessionStore) send(s *Session, text string) error {
 	s.Status, s.Error = "working", "" // from the moment it is sent, so no one sees it as finished
 	s.mu.Unlock()
 	st.save(s)
-	go st.run(ctx, s)
+	st.bgWG.Add(1)
+	go func() {
+		defer st.bgWG.Done()
+		st.run(ctx, s)
+	}()
 	return nil
 }
 

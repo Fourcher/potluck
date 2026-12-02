@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -135,19 +136,12 @@ func speedLimit(out string) int {
 }
 
 func run(timeout time.Duration, name string, args ...string) string {
-	cmd := exec.Command(name, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
 	hideWindow(cmd)
-	done := make(chan []byte, 1)
-	go func() { out, _ := cmd.Output(); done <- out }()
-	select {
-	case out := <-done:
-		return strings.TrimSpace(string(out))
-	case <-time.After(timeout):
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		return ""
-	}
+	out, _ := cmd.Output()
+	return strings.TrimSpace(string(out))
 }
 
 func readFile(path string) string { b, _ := os.ReadFile(path); return string(b) }

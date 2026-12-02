@@ -69,15 +69,14 @@ func (a *Agent) startAux(in StartAuxReq) (any, error) {
 	if !auxNameRe.MatchString(name) {
 		return nil, errors.New("a slot name is lowercase letters, digits and dashes")
 	}
+	a.auxStart.Lock()
+	defer a.auxStart.Unlock()
 	a.mu.Lock()
 	rt, gpuDev := a.rtDir, a.gpuDev
 	old := a.aux[name]
 	a.mu.Unlock()
 	if rt == "" {
 		return nil, errors.New("the AI engine is not installed yet")
-	}
-	if old != nil {
-		old.proc.Stop()
 	}
 	model := a.modelPath(in.File)
 	if _, err := os.Stat(model); err != nil {
@@ -86,6 +85,14 @@ func (a *Agent) startAux(in StartAuxReq) (any, error) {
 	port, err := freePort()
 	if err != nil {
 		return nil, err
+	}
+	if old != nil {
+		old.proc.Stop()
+		a.mu.Lock()
+		if a.aux[name] == old {
+			delete(a.aux, name)
+		}
+		a.mu.Unlock()
 	}
 	if in.Ctx <= 0 {
 		in.Ctx = 16384
@@ -232,6 +239,9 @@ func (a *Agent) handleAux(method string, raw json.RawMessage) (any, bool, error)
 	case "stop_aux":
 		_ = json.Unmarshal(raw, &in)
 		a.stopAux(in.Name)
+		return nil, true, nil
+	case "stop_all_aux":
+		a.stopAllAux()
 		return nil, true, nil
 	case "aux_status":
 		_ = json.Unmarshal(raw, &in)

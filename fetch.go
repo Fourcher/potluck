@@ -322,7 +322,7 @@ func downloadFile(ctx context.Context, u, dest string, size int64, sha string, s
 		}
 		if !strings.EqualFold(sum, sha) {
 			_ = os.Remove(stateFile)
-			return fmt.Errorf("the download is damaged (checksum %s, expected %s); it will be fetched again next time", sum[:12], sha[:12])
+			return fmt.Errorf("the download is damaged (checksum %s, expected %s); it will be fetched again next time", sum[:min(12, len(sum))], sha[:min(12, len(sha))])
 		}
 	}
 	if err := os.Rename(dest+".part", dest); err != nil {

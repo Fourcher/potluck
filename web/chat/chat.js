@@ -1034,22 +1034,30 @@ async function streamDirect(msg, signal) {
     if (at >= 0 && S.gen) S.gen.note = "Getting ready to use your folder…";
     msg.content = at >= 0 ? vis.trimEnd() : vis;
   };
+  const handleLine = line => {
+    if (!line.startsWith("data:")) return;
+    let j; try { j = JSON.parse(line.slice(5)); } catch { return; }
+    if (j.error) throw new Error(j.error.message || String(j.error) || "The model stopped with an error.");
+    if (j.content) { raw += j.content; show(); }
+    if (j.stop) {
+      if (j.stop_type === "limit") cut = true;
+      const t = j.timings || {};
+      msg.stats = { in: j.tokens_evaluated || (t.prompt_n || 0) + (t.cache_n || 0), out: j.tokens_predicted || t.predicted_n || 0, tps: t.predicted_per_second || 0, ptps: t.prompt_per_second || 0, ms: (t.prompt_ms || 0) + (t.predicted_ms || 0), fresh: t.prompt_n || 0 };
+    }
+    drawLive();
+  };
   for (; ;) {
-    const { value, done } = await reader.read(); if (done) break;
+    const { value, done } = await reader.read();
+    if (done) {
+      buf += dec.decode();
+      if (buf.trim()) handleLine(buf.trim());
+      break;
+    }
     buf += dec.decode(value, { stream: true });
     let nl;
     while ((nl = buf.indexOf("\n")) >= 0) {
       const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-      if (!line.startsWith("data:")) continue;
-      let j; try { j = JSON.parse(line.slice(5)); } catch { continue; }
-      if (j.error) throw new Error(j.error.message || "The model stopped with an error.");
-      if (j.content) { raw += j.content; show(); }
-      if (j.stop) {
-        if (j.stop_type === "limit") cut = true;
-        const t = j.timings || {};
-        msg.stats = { in: j.tokens_evaluated || (t.prompt_n || 0) + (t.cache_n || 0), out: j.tokens_predicted || t.predicted_n || 0, tps: t.predicted_per_second || 0, ptps: t.prompt_per_second || 0, ms: (t.prompt_ms || 0) + (t.predicted_ms || 0), fresh: t.prompt_n || 0 };
-      }
-      drawLive();
+      handleLine(line);
     }
   }
   msg.calls = tools ? parseToolCalls(raw) : [];
@@ -1062,7 +1070,7 @@ async function streamOnce(msg, signal) {
   if (tools) body.tools = tools;
   if (s.temperature !== "" && !isNaN(+s.temperature)) body.temperature = +s.temperature;
   if (s.maxTokens !== "" && +s.maxTokens > 0) body.max_tokens = +s.maxTokens;
-  const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
+  const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json", "X-Potluck": "1" }, body: JSON.stringify(body), signal });
   if (!r.ok) {
     let t = await r.text(); try { const j = JSON.parse(t); t = (j.error && (j.error.message || j.error)) || t; } catch { }
     if (/context|exceed|too (long|large)/i.test(t)) throw new Error("This conversation no longer fits in the model's memory. Use /compact to continue in a fresh chat with a summary, or start a new chat.");
@@ -1070,31 +1078,39 @@ async function streamOnce(msg, signal) {
   }
   const reader = r.body.getReader(), dec = new TextDecoder(); let buf = "", finish = "";
   const calls = {};
+  const handleLine = line => {
+    if (!line.startsWith("data:")) return;
+    const data = line.slice(5).trim(); if (data === "[DONE]") return;
+    let j; try { j = JSON.parse(data); } catch { return; }
+    if (j.error) throw new Error(j.error.message || String(j.error) || "The model stopped with an error.");
+    for (const ch of j.choices || []) {
+      const d = ch.delta || {};
+      if (d.reasoning_content) msg.reasoning = (msg.reasoning || "") + d.reasoning_content;
+      if (d.content) msg.content = (msg.content || "") + d.content;
+      for (const tc of d.tool_calls || []) {
+        const e = calls[tc.index || 0] = calls[tc.index || 0] || { id: "", name: "", args: "" };
+        if (tc.id) e.id = tc.id; const f = tc.function || {}; if (f.name) e.name += f.name; if (f.arguments) e.args += f.arguments;
+      }
+      if (ch.finish_reason) finish = ch.finish_reason;
+    }
+    if (j.usage || j.timings) {
+      const u = j.usage || {}, t = j.timings || {};
+      msg.stats = { in: u.prompt_tokens || t.prompt_n || 0, out: u.completion_tokens || t.predicted_n || 0, tps: t.predicted_per_second || 0, ptps: t.prompt_per_second || 0, ms: (t.prompt_ms || 0) + (t.predicted_ms || 0), fresh: t.prompt_n || 0 };
+    }
+    drawLive();
+  };
   for (; ;) {
-    const { value, done } = await reader.read(); if (done) break;
+    const { value, done } = await reader.read();
+    if (done) {
+      buf += dec.decode();
+      if (buf.trim()) handleLine(buf.trim());
+      break;
+    }
     buf += dec.decode(value, { stream: true });
     let nl;
     while ((nl = buf.indexOf("\n")) >= 0) {
       const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-      if (!line.startsWith("data:")) continue;
-      const data = line.slice(5).trim(); if (data === "[DONE]") continue;
-      let j; try { j = JSON.parse(data); } catch { continue; }
-      if (j.error) throw new Error(j.error.message || "The model stopped with an error.");
-      for (const ch of j.choices || []) {
-        const d = ch.delta || {};
-        if (d.reasoning_content) msg.reasoning = (msg.reasoning || "") + d.reasoning_content;
-        if (d.content) msg.content = (msg.content || "") + d.content;
-        for (const tc of d.tool_calls || []) {
-          const e = calls[tc.index || 0] = calls[tc.index || 0] || { id: "", name: "", args: "" };
-          if (tc.id) e.id = tc.id; const f = tc.function || {}; if (f.name) e.name += f.name; if (f.arguments) e.args += f.arguments;
-        }
-        if (ch.finish_reason) finish = ch.finish_reason;
-      }
-      if (j.usage || j.timings) {
-        const u = j.usage || {}, t = j.timings || {};
-        msg.stats = { in: u.prompt_tokens || t.prompt_n || 0, out: u.completion_tokens || t.predicted_n || 0, tps: t.predicted_per_second || 0, ptps: t.prompt_per_second || 0, ms: (t.prompt_ms || 0) + (t.predicted_ms || 0), fresh: t.prompt_n || 0 };
-      }
-      drawLive();
+      handleLine(line);
     }
   }
   msg.calls = Object.values(calls).filter(c => c.name).map(c => ({ ...c, id: c.id || uid() }));
@@ -1125,13 +1141,29 @@ async function generate() {
     for (let round = 0; round < rounds; round++) {
       const msg = { id: uid(), role: "assistant", content: "", reasoning: "", t: Date.now() };
       c.messages.push(msg); S.gen.msg = msg; S.gen.note = round ? "Reading what it found…" : (c.messages.length > 2 || !toolSpecs() ? "Reading your message…" : "Reading your message and how to use your folder…");
-      // The model answers one conversation at a time: if nothing comes back soon, say whether
-      // another one (someone else in the house, an agent task) is ahead of this one.
+      // The model answers one conversation at a time: poll live queue state while waiting for
+      // the first token so the person sees exact queue depth instead of a silent stall.
       const waitFor = S.gen;
-      setTimeout(async () => {
-        if (S.gen !== waitFor || !msg || msg.content || msg.reasoning || extModel().model) return;
-        try { const st = await api("/potluck/state"); if (S.gen === waitFor && !msg.content && !msg.reasoning && st.busy > 1) { S.gen.note = "Another conversation is being answered first. Yours is next."; drawLive(); } } catch { }
-      }, 4000);
+      const qTimer = setInterval(async () => {
+        if (S.gen !== waitFor || !msg || msg.content || msg.reasoning || extModel().model) { clearInterval(qTimer); return; }
+        try {
+          const st = await api("/potluck/state");
+          if (S.gen !== waitFor || msg.content || msg.reasoning) { clearInterval(qTimer); return; }
+          const q = st.queue;
+          if (q && q.waiting > 0) {
+            const ahead = q.waiting;
+            const activeSrc = q.entries && q.entries[0] ? q.entries[0].source : "";
+            const who = activeSrc === "task" ? "a background task" : "another conversation";
+            S.gen.note = ahead === 1
+              ? `Waiting in queue: ${who} is using the model right now. Yours is next.`
+              : `Waiting in queue (${ahead} waiting ahead of or beside you while ${who} finishes)…`;
+            drawLive();
+          } else if (st.busy > 1) {
+            S.gen.note = "Another conversation is being answered first. Yours is next.";
+            drawLive();
+          }
+        } catch { }
+      }, 2000);
       drawThread(); scrollDown(true);
       let finish;
       try { finish = await (directRoute(!!toolSpecs()) ? streamDirect : streamOnce)(msg, abort.signal); }
@@ -1140,7 +1172,7 @@ async function generate() {
         msg.error = e.message || String(e);
         if (/context|exceed|too long|n_ctx/i.test(msg.error)) { msg.error = "This chat no longer fits in the model's memory."; msg.overflow = true; }
         break;
-      }
+      } finally { clearInterval(qTimer); }
       addUsage(msg.stats);
       // Cut off at the length limit, not finished: say so, with a way to carry on.
       if (finish === "length") msg.cut = true;

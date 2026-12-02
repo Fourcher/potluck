@@ -102,7 +102,11 @@ func withFakeModel(t *testing.T, replies ...string) (*scriptModel, *sessionStore
 	t.Cleanup(func() { portChat = old })
 	data := t.TempDir()
 	h := &Host{a: &Agent{dir: data}, cfg: loadConfig(data), nodes: map[string]*Node{}}
-	return f, h.sessionStore()
+	st := h.sessionStore()
+	// Registered last so LIFO cleanup stops all session and survey goroutines before portChat
+	// is restored and the fake HTTP server closes.
+	t.Cleanup(st.close)
+	return f, st
 }
 
 func waitStatus(t *testing.T, s *Session, want ...string) {

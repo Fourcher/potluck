@@ -114,8 +114,13 @@ func thinkingRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
+	if err != nil {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		r.ContentLength = int64(len(raw))
+		return
+	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
-	if err != nil || !bytes.Contains(raw, []byte(`"thinking"`)) {
+	if !bytes.Contains(raw, []byte(`"thinking"`)) {
 		return
 	}
 	var body map[string]any

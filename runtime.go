@@ -517,18 +517,28 @@ func (a *Agent) gpuDeviceName(rt string) string {
 	if want == nil {
 		return ""
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
 	cmd := a.engineCmd(findBin(rt, "llama-server"), "--list-devices")
-	done := make(chan []byte, 1)
-	go func() { out, _ := cmd.CombinedOutput(); done <- out }()
-	var out []byte
-	select {
-	case out = <-done:
-	case <-time.After(40 * time.Second):
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+	var buf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	if err := cmd.Start(); err != nil {
 		return ""
 	}
+	waitDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = cmd.Process.Kill()
+		case <-waitDone:
+		}
+	}()
+	_ = cmd.Wait()
+	close(waitDone)
+	if ctx.Err() != nil {
+		return ""
+	}
+	out := buf.Bytes()
 	best, bestDiff := "", int64(-1)
 	for _, m := range deviceLine.FindAllStringSubmatch(string(out), -1) {
 		name, desc := m[1], m[2]
@@ -651,8 +661,7 @@ func tailFile(path string, maxBytes int64) string {
 		return ""
 	}
 	defer f.Close()
-	st, _ := f.Stat()
-	if st.Size() > maxBytes {
+	if st, err := f.Stat(); err == nil && st.Size() > maxBytes {
 		_, _ = f.Seek(-maxBytes, io.SeekEnd)
 	}
 	b, _ := io.ReadAll(f)

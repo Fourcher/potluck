@@ -24,9 +24,11 @@ var makerSampling = map[string]map[string]float64{
 	// (generation_config.json: temperature 1.0; Unsloth's Inkling 2 guide gives the full set).
 	"inkling2":      {"temp": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0},
 	"inkling2_loop": {"temp": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0},
-	// Qwen3 (model card, thinking mode): temperature 0.6, top_p 0.95, top_k 20, min_p 0.
-	"qwen3":    {"temp": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0},
-	"qwen3moe": {"temp": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0},
+	// Qwen3 / Qwen3.5 / Qwen3.6 (model card, thinking mode): temperature 0.6, top_p 0.95, top_k 20, min_p 0.
+	"qwen3":     {"temp": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0},
+	"qwen3moe":  {"temp": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0},
+	"qwen35":    {"temp": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0},
+	"qwen35moe": {"temp": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0},
 	// DeepSeek-R1 (model card): temperature 0.6, top_p 0.95.
 	"deepseek2": {"temp": 0.6, "top_p": 0.95},
 }

@@ -219,6 +219,17 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: " + err.Error()}})
 					return
 				}
+				release, waited, err := h.modelQueue().Acquire(r.Context(), reqSource(r))
+				if err != nil {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusRequestTimeout)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: request cancelled while waiting in queue"}})
+					return
+				}
+				defer release()
+				if waited > 0 {
+					w.Header().Set("X-Potluck-Queue-Wait-Ms", strconv.FormatInt(waited.Milliseconds(), 10))
+				}
 			}
 			api.ServeHTTP(w, r)
 		}
@@ -226,11 +237,16 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 }
 
 func (h *Host) chatState(owner bool) map[string]any {
+	q := h.modelQueue().Snapshot()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	c := h.cluster
+	if len(c.Steps) > 0 {
+		c.Steps = append([]Step(nil), c.Steps...)
+	}
 	out := map[string]any{"version": version, "phase": c.Phase, "error": c.Error, "steps": c.Steps, "owner": owner, "ctx": h.lastCtx, "pauseWhy": h.pauseWhy, "vision": h.vision,
-		"busy": h.inflight.Load()} // requests the model is working on now (it answers one at a time)
+		"busy":  h.inflight.Load(), // requests the model is working on now (it answers one at a time)
+		"queue": q}
 	if c.Phase == "idle" && h.asleep != nil {
 		// Let go after a while unused; the next message loads it again.
 		out["phase"], c.Model = "resting", h.asleep

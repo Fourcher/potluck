@@ -73,6 +73,9 @@ func (st *sessionStore) explore(ctx context.Context, proj *ProjectRef, pol Polic
 	_, ctxTok := st.taskModel(x)
 	pressed := false
 	for step := 0; step < 30; step++ {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		x.mu.Lock()
 		used := x.nextPrompt()
 		x.mu.Unlock()
@@ -81,25 +84,36 @@ func (st *sessionStore) explore(ctx context.Context, proj *ProjectRef, pol Polic
 				return c.Name + " read more than fits in its memory before answering; ask it a narrower question.", nil
 			}
 			pressed = true
+			x.mu.Lock()
 			x.Messages = append(x.Messages, SMsg{Role: "user", At: time.Now(), Content: "You have read enough: answer now with what you found, without calling a tool."})
+			x.mu.Unlock()
 		}
 		msg, err := st.complete(ctx, x)
 		if err != nil {
 			return "", fmt.Errorf("%s could not finish: %w", c.Name, err)
 		}
 		msg.At = time.Now()
+		x.mu.Lock()
 		x.Messages = append(x.Messages, msg)
+		x.mu.Unlock()
 		if len(msg.Calls) == 0 {
 			if strings.TrimSpace(msg.Content) == "" {
+				x.mu.Lock()
 				x.Messages = append(x.Messages, SMsg{Role: "user", At: time.Now(), Content: "Give your answer now."})
+				x.mu.Unlock()
 				continue
 			}
 			return fmt.Sprintf("%s answered (after %d steps of reading):\n%s", c.Name, step+1, msg.Content), nil
 		}
 		for _, call := range msg.Calls {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			res := st.runTool(ctx, x, call)
 			res.At = time.Now()
+			x.mu.Lock()
 			x.Messages = append(x.Messages, res)
+			x.mu.Unlock()
 		}
 	}
 	return c.Name + " ran out of steps before answering; ask it a narrower question.", nil

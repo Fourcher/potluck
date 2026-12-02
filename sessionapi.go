@@ -55,7 +55,7 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 	if len(parts) == 0 || parts[0] == "" {
 		if r.Method == http.MethodGet {
 			st.mu.Lock()
-			var out []sessionSummary
+			out := make([]sessionSummary, 0, len(st.sessions))
 			for _, s := range st.sessions {
 				s.mu.Lock()
 				out = append(out, sessionSummary{s.ID, s.Title, s.Project, s.Status, s.Error, s.Updated, s.Question, s.Steps})
@@ -111,7 +111,12 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 				return
 			}
 		}
-		writeJSON(w, s)
+		s.mu.Lock()
+		b, _ := json.Marshal(s)
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(append(b, '\n'))
 		return
 	}
 	s := st.get(parts[0])
@@ -212,8 +217,11 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 		_ = os.RemoveAll(filepath.Join(st.dir, s.ID+"-output")) // its saved long results
 		_ = os.RemoveAll(st.backupDir(s))                       // and the files it kept for undo
 		st.removeSlotFile(s)                                    // and its saved SSD KV slot cache
-		if s.GitBase != "" && s.Project != nil {
-			gitForget(s.Project.Root, s.ID) // and its git starting point
+		s.mu.Lock()
+		gitBase, proj := s.GitBase, s.Project
+		s.mu.Unlock()
+		if gitBase != "" && proj != nil {
+			gitForget(proj.Root, s.ID) // and its git starting point
 		}
 		s.saveMu.Unlock()
 	default:

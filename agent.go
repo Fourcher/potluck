@@ -164,6 +164,7 @@ type Agent struct {
 	jobs      map[string]context.CancelFunc // jobs in progress (jobCtx)
 	jobOwner  map[string]string             // whose each job is: "" the main model, "aux:<slot>" an extra engine
 	rtMu      sync.Mutex                    // one engine install at a time (ensureRuntime)
+	auxStart  sync.Mutex                    // serialize aux slot starts so concurrent requests never leak an engine
 	status    string
 	done      int64
 	total     int64
@@ -232,8 +233,15 @@ func (a *Agent) Info() NodeInfo {
 		a.info.Name = c.Name
 	}
 	a.info.Limits = c.Limits
+	if active, _ := localHoldActive(time.Now()); active {
+		a.info.Limits.Enabled = false
+	}
 	a.info.MagnitudePath = magnitudeBin(c.MagnitudePath, a.dir)
-	return a.info
+	out := a.info
+	if len(a.info.GPUs) > 0 {
+		out.GPUs = append([]GPU(nil), a.info.GPUs...)
+	}
+	return out
 }
 
 // ProgressNote is sent to the main computer while a long job runs.
@@ -931,6 +939,14 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 		return nil, err
 	}
 	info := a.Info()
+	if in.NGL > 0 {
+		if unsafe, why := metalPressureUnsafe(info); unsafe {
+			for _, l := range listeners {
+				l.Close()
+			}
+			return nil, errors.New(why)
+		}
+	}
 	threads := threadsFor(info, in.AllThreads)
 	args := a.headArgs(in, model, rt, gpuDev, rpcList, threads)
 	// What only the server takes (the engine's dry run, measureHead, refuses these).
@@ -1042,6 +1058,7 @@ func (a *Agent) Stop() {
 	}
 	rpc, head, ls := a.rpc, a.head, a.listeners
 	a.rpc, a.head, a.listeners, a.links = nil, nil, nil, nil
+	a.apiPort, a.rpcPort = 0, 0
 	a.status, a.done, a.total = "", 0, 0
 	a.mu.Unlock()
 	head.Stop()

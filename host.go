@@ -147,6 +147,7 @@ type Host struct {
 	tunnels        map[string]chan net.Conn
 	cluster        ClusterState
 	cancel         context.CancelFunc
+	releaseTag     string
 	release        map[string]Asset // engine release assets by name
 
 	chatSrv  *http.Server
@@ -190,6 +191,7 @@ type Host struct {
 	// startGen numbers each start (and each stop); a start's progress and cleanup only touch
 	// the cluster while its number is current. startDone closes when that start's work ends.
 	inflight  atomic.Int64 // model requests being answered or waiting their turn (chat.go)
+	mqueue    *modelQueue  // FIFO queue for main model requests (queue.go), under mu
 	startGen  int
 	startDone chan struct{}
 	shareMu   sync.Mutex
@@ -844,11 +846,12 @@ func (h *Host) autoStart(m ModelRef, ctxSize int) {
 }
 
 // lastingFailure says whether a start failed for a reason that trying again will not change:
-// the model does not fit (in memory, or at all), so restarting every 10 minutes would only stop
-// and re-measure every computer each time.
+// the model does not fit (in memory, or at all), or Metal / GPU memory was exhausted, so
+// restarting would only risk freezing the desktop or re-measuring every ten minutes.
 func lastingFailure(err string) bool {
 	e := strings.ToLower(err)
-	return strings.Contains(e, "memory") || strings.Contains(e, "does not fit")
+	return strings.Contains(e, "memory") || strings.Contains(e, "does not fit") ||
+		strings.Contains(e, "kiogpu") || strings.Contains(e, "metal")
 }
 
 func (h *Host) soloChoice() string {
@@ -890,7 +893,7 @@ func (h *Host) Storage() map[string]StorageReport {
 
 func (h *Host) engineAssets(tag string) (map[string]Asset, error) {
 	h.mu.Lock()
-	if h.release != nil {
+	if h.release != nil && h.releaseTag == tag {
 		defer h.mu.Unlock()
 		return h.release, nil
 	}
@@ -927,6 +930,7 @@ func (h *Host) engineAssets(tag string) (map[string]Asset, error) {
 	}
 	h.mu.Lock()
 	h.release = m
+	h.releaseTag = tag
 	h.mu.Unlock()
 	return m, nil
 }
@@ -1027,8 +1031,9 @@ func offer(info NodeInfo, held int64) (cpu, gpu int64, unified bool) {
 	if g := info.usableGPU(); g != nil {
 		if g.Unified {
 			// Everything planned here goes on the graphics chip, which macOS lets hold only
-			// part of the RAM (metal.go; VRAMTotal is that limit).
-			margin := int64(500 << 20)
+			// part of the RAM (metal.go; VRAMTotal is that limit). Keep 1 GiB headroom below
+			// Metal's ceiling so WindowServer is not starved on 16 GB Apple Silicon Macs.
+			margin := int64(1024 << 20)
 			if info.Limits.FullMemory {
 				margin = 0
 			}
@@ -1050,10 +1055,31 @@ func offer(info NodeInfo, held int64) (cpu, gpu int64, unified bool) {
 }
 
 // roomForOne: on a computer used by itself, count the memory other apps can give up, not
-// only what is idle this second. A Mac in use shows little free memory, yet makes room by
-// compressing what other apps hold: measured on a 16 GB Mac mini with about 6% free, the
-// 8.7 GB Inkling 2 Mini loaded and ran at 15 words/s.
+// only what is idle this second. On Apple Silicon unified memory, be conservative so an
+// already memory-pressured 16 GB Mac is never pushed into a Metal OOM panic.
 func roomForOne(info NodeInfo) NodeInfo {
+	if g := info.usableGPU(); g != nil && g.Unified {
+		// Under heavy memory pressure (<25% free), allow only modest reclaim instead of
+		// pretending 80% of RAM is available for Metal wired allocations.
+		if info.RAMAvail < info.RAMTotal/4 {
+			room := info.RAMAvail + info.RAMTotal/6
+			if capLimit := info.RAMTotal * 60 / 100; room > capLimit {
+				room = capLimit
+			}
+			if info.RAMAvail < room {
+				info.RAMAvail = room
+			}
+			return info
+		}
+		room := info.RAMTotal * 65 / 100
+		if lim := metalLimit(info.RAMTotal); lim > 1024<<20 && room > lim-(1024<<20) {
+			room = lim - (1024 << 20)
+		}
+		if info.RAMAvail < room {
+			info.RAMAvail = room
+		}
+		return info
+	}
 	if room := info.RAMTotal * 80 / 100; info.RAMAvail < room {
 		info.RAMAvail = room
 	}
@@ -1699,8 +1725,12 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		budget := map[string]int64{}
 		for _, pn := range h.planNodes() {
 			budget[pn.ID] = (pn.CPUBytes + pn.GPUBytes) >> 20
-			if pn.ID == plan.Head && !pn.Unified && plan.Overflow == 0 {
-				budget[hostBudget] = pn.CPUBytes >> 20
+			if pn.ID == plan.Head && plan.Overflow == 0 {
+				if pn.Unified {
+					budget[unifiedBudget] = pn.GPUBytes >> 20
+				} else {
+					budget[hostBudget] = pn.CPUBytes >> 20
+				}
 			}
 		}
 		var visionMiB int64
@@ -1960,6 +1990,9 @@ func layoutName(p *Plan) string {
 			names = append(names, s.Name)
 		}
 	}
+	if len(names) == 0 {
+		return "this computer"
+	}
 	switch {
 	case p.Magnitude:
 		return names[0] + ", with Magnitude"
@@ -2007,6 +2040,7 @@ func (h *Host) Test() error {
 		return errors.New("a speed test is already running")
 	}
 	h.cluster.Testing = true
+	gen := h.startGen
 	h.mu.Unlock()
 	go func() {
 		body := `{"messages":[{"role":"user","content":"In two sentences, what is distributed inference?"}],"max_tokens":96}`
@@ -2029,6 +2063,10 @@ func (h *Host) Test() error {
 			res.Body.Close()
 		}
 		h.mu.Lock()
+		if h.startGen != gen {
+			h.mu.Unlock()
+			return
+		}
 		h.cluster.Testing = false
 		if err == nil {
 			h.cluster.TPS, h.cluster.PTPS = out.Timings.Predicted, out.Timings.Prompt
@@ -2065,11 +2103,12 @@ func workKey(file string, ctx int) string {
 var workLine = regexp.MustCompile(`(\S+) compute buffer size =\s+([\d.]+) MiB`)
 
 // workReported is the largest working memory the engine reserved on one device (graphics cards
-// and helpers; the processor's own is small), from its load report.
+// and helpers; the processor's own and pinned host RAM buffers like CUDA_Host are excluded),
+// from its load report.
 func workReported(log string) int64 {
 	var most float64
 	for _, m := range workLine.FindAllStringSubmatch(log, -1) {
-		if m[1] == "CPU" {
+		if m[1] == "CPU" || strings.HasSuffix(m[1], "_Host") {
 			continue
 		}
 		if v, err := strconv.ParseFloat(m[2], 64); err == nil && v > most {

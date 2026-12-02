@@ -95,6 +95,14 @@ type fitOutcome struct {
 // purpose, or the memory is the graphics chip's (a Mac).
 const hostBudget = "@host"
 
+// unifiedBudget is the key in fitStart's budget for a unified-memory head (Apple Silicon),
+// where Metal reports its full wired ceiling as "free" even under OS memory pressure.
+const unifiedBudget = "@unified"
+
+// unifiedMarginMiB keeps extra breathing room on Apple Silicon unified memory so WindowServer
+// and macOS compositor never starve when Metal allocates compute and KV buffers.
+const unifiedMarginMiB = 768
+
 // fitStart checks a one-computer start against the engine's own report and, if it does not
 // fit, finds the closest start that does: first a smaller prompt batch (a little slower
 // reading, same conversation size), then, when the size was chosen automatically, a smaller
@@ -276,6 +284,7 @@ func cardShortMiB(res MeasureRes, extra int64, budget map[string]int64) int64 {
 // computer's own memory misses.
 func shortParts(res MeasureRes, extra int64, budget map[string]int64) (card, host int64) {
 	var short int64
+	var localUnified int64
 	first := true
 	perNode := map[string]int64{}
 	for _, d := range res.Devices {
@@ -284,8 +293,11 @@ func shortParts(res MeasureRes, extra int64, budget map[string]int64) (card, hos
 			if d.Total <= 0 || d.Free >= d.Total {
 				continue // its engine reports all its memory as free: only the budget says
 			}
-		} else if d.Total <= 0 {
-			continue
+		} else {
+			localUnified += d.Self
+			if d.Total <= 0 {
+				continue
+			}
 		}
 		need := d.Self + cardMarginMiB
 		if d.Node == "" && first {
@@ -294,6 +306,16 @@ func shortParts(res MeasureRes, extra int64, budget map[string]int64) (card, hos
 		}
 		if need > d.Free {
 			short = max(short, need-d.Free)
+		}
+	}
+	// On Apple Silicon unified memory, Metal reports the full recommended working set as free
+	// regardless of what macOS and other apps currently hold. Enforce the real offered budget
+	// across both GPU and Host allocations plus unifiedMarginMiB so a 16 GB Mac cannot be driven
+	// into a Metal OOM panic.
+	if ub := budget[unifiedBudget]; ub > 0 && localUnified > 0 {
+		need := localUnified + res.Host.Self + extra + unifiedMarginMiB
+		if need > ub {
+			short = max(short, need-ub)
 		}
 	}
 	for n, self := range perNode {
