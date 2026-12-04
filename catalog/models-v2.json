@@ -1,6 +1,6 @@
 {
  "version": 1,
- "updated": "2026-12-03T11:35Z",
+ "updated": "2026-12-04T17:57Z",
  "source": "Hugging Face public API (downloads, likes and trending as Hugging Face reports them)",
  "picks": [
   {
@@ -125,187 +125,199 @@
  ],
  "trending": [
   {
-   "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
-   "downloads": 962541,
-   "likes": 1097,
-   "created": "2026-11-24"
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "downloads": 0,
+   "likes": 1193,
+   "created": "2026-12-03"
   },
   {
-   "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
-   "downloads": 261617,
-   "likes": 464,
-   "created": "2026-11-26"
+   "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+   "downloads": 962541,
+   "likes": 1200,
+   "created": "2026-11-24"
   },
   {
    "repo": "unsloth/Inkling-2-Mini-GGUF",
    "downloads": 5151924,
-   "likes": 1714,
+   "likes": 1804,
    "created": "2026-11-20"
+  },
+  {
+   "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+   "downloads": 261617,
+   "likes": 527,
+   "created": "2026-11-26"
   },
   {
    "repo": "alesha-pro/Looped-Qwen3.8-Flash-Next",
    "downloads": 0,
-   "likes": 197,
+   "likes": 274,
    "created": "2026-12-01"
   },
   {
-   "repo": "ccore/Inkling-2-Mini-3D-Coder",
-   "downloads": 79933,
-   "likes": 151,
-   "created": "2026-11-29"
+   "repo": "orcarouter/Qwen4-35B-A3B-abliterated-GGUF",
+   "downloads": 0,
+   "likes": 208,
+   "created": "2026-12-04"
   },
   {
-   "repo": "oracomputing/Inkling-2-Mini-Ora-GGUF",
-   "downloads": 19010,
-   "likes": 145,
-   "created": "2026-11-30"
-  },
-  {
-   "repo": "ai-sage/GigaChat4-37B-A4B-GGUF",
-   "downloads": 81847,
-   "likes": 158,
-   "created": "2026-11-22"
+   "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+   "downloads": 7,
+   "likes": 76,
+   "created": "2026-11-18"
   },
   {
    "repo": "DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NEO-CODER-MAX-MTP-GGUF",
    "downloads": 2016937,
-   "likes": 3480,
+   "likes": 3547,
    "created": "2026-09-01"
   },
   {
-   "repo": "AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-GGUF",
-   "downloads": 89556,
-   "likes": 193,
-   "created": "2026-11-24"
+   "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+   "downloads": 0,
+   "likes": 100,
+   "created": "2026-12-04"
   },
   {
-   "repo": "nokeepai/Inkling-2-Mini-Unbound-GGUF",
-   "downloads": 384883,
-   "likes": 145,
-   "created": "2026-11-21"
+   "repo": "oracomputing/Inkling-2-Mini-Ora-GGUF",
+   "downloads": 19010,
+   "likes": 190,
+   "created": "2026-11-30"
   },
   {
-   "repo": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
-   "downloads": 4645610,
-   "likes": 2469,
-   "created": "2026-08-16"
+   "repo": "ccore/Inkling-2-Mini-3D-Coder",
+   "downloads": 79933,
+   "likes": 191,
+   "created": "2026-11-29"
   },
   {
-   "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-   "downloads": 6103273,
-   "likes": 1800,
-   "created": "2026-08-26"
+   "repo": "ggml-org/Qwen4-35B-A3B-GGUF-old",
+   "downloads": 0,
+   "likes": 54,
+   "created": "2026-12-04"
   }
  ],
  "new": [
   {
    "repo": "mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF",
    "downloads": 1427103,
-   "likes": 271,
+   "likes": 285,
    "created": "2026-11-12"
-  },
-  {
-   "repo": "mradermacher/gemma-4-31B-it-ARA-heretic-GGUF",
-   "downloads": 317817,
-   "likes": 270,
-   "created": "2026-11-07"
   },
   {
    "repo": "nari-labs/Qwen3.8-27B-NariQ-GGUF",
    "downloads": 67686,
-   "likes": 252,
+   "likes": 255,
    "created": "2026-11-20"
   },
   {
-   "repo": "DavidAU/Qwen3.8-27B-Ultimate-Heretic-Uncensored-Turbo-Brilliance-50x-AGI-NEO-GGUF",
-   "downloads": 213829,
-   "likes": 196,
-   "created": "2026-11-04"
+   "repo": "AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-GGUF",
+   "downloads": 89556,
+   "likes": 209,
+   "created": "2026-11-24"
   },
   {
    "repo": "sensenova/SenseNova-Loop-9B-GGUF",
    "downloads": 185441,
-   "likes": 173,
+   "likes": 176,
    "created": "2026-11-18"
   },
   {
-   "repo": "DavidAU/Qwen3.8-40B-Ultimate-Heretic-Uncensored-Turbo-Brilliance-50x-AGI-NEO-GGUF",
-   "downloads": 96571,
-   "likes": 128,
-   "created": "2026-11-10"
+   "repo": "nokeepai/Inkling-2-Mini-Unbound-GGUF",
+   "downloads": 384883,
+   "likes": 174,
+   "created": "2026-11-21"
   },
   {
-   "repo": "OBLITERATUS/Inkling-2-Mini-OBLITERATED",
-   "downloads": 13805,
-   "likes": 124,
-   "created": "2026-11-26"
+   "repo": "ai-sage/GigaChat4-37B-A4B-GGUF",
+   "downloads": 81847,
+   "likes": 168,
+   "created": "2026-11-22"
   },
   {
    "repo": "sergiogmn/Inkling-2-Mini-Cyber-GGUF",
    "downloads": 100013,
-   "likes": 121,
+   "likes": 136,
+   "created": "2026-11-26"
+  },
+  {
+   "repo": "DavidAU/Qwen3.8-40B-Ultimate-Heretic-Uncensored-Turbo-Brilliance-50x-AGI-NEO-GGUF",
+   "downloads": 96571,
+   "likes": 129,
+   "created": "2026-11-10"
+  },
+  {
+   "repo": "caveman-so/caveling-2-mini-GGUF",
+   "downloads": 61104,
+   "likes": 127,
+   "created": "2026-11-30"
+  },
+  {
+   "repo": "OBLITERATUS/Inkling-2-Mini-OBLITERATED",
+   "downloads": 13805,
+   "likes": 127,
    "created": "2026-11-26"
   },
   {
    "repo": "Abiray/Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-GGUF",
    "downloads": 28502,
-   "likes": 114,
+   "likes": 118,
    "created": "2026-11-29"
-  },
-  {
-   "repo": "AtomicChat/Inkling-2-Mini-GGUF",
-   "downloads": 274888,
-   "likes": 114,
-   "created": "2026-11-20"
   },
   {
    "repo": "AngelSlim/Hy4-flash-GGUF",
    "downloads": 279762,
-   "likes": 111,
+   "likes": 113,
    "created": "2026-11-16"
-  },
-  {
-   "repo": "caveman-so/caveling-2-mini-GGUF",
-   "downloads": 61104,
-   "likes": 104,
-   "created": "2026-11-30"
   }
  ],
  "popular": [
   {
    "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
    "downloads": 8197885,
-   "likes": 1225,
+   "likes": 1229,
    "created": "2026-09-07"
+  },
+  {
+   "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+   "downloads": 6103273,
+   "likes": 1831,
+   "created": "2026-08-26"
   },
   {
    "repo": "ornith-ai/Ornith-1.5-9B-GGUF",
    "downloads": 4977204,
-   "likes": 1097,
+   "likes": 1622,
    "created": "2026-08-19"
+  },
+  {
+   "repo": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
+   "downloads": 4645610,
+   "likes": 2520,
+   "created": "2026-08-16"
   },
   {
    "repo": "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF",
    "downloads": 4121037,
-   "likes": 1042,
+   "likes": 1050,
    "created": "2026-10-02"
   },
   {
    "repo": "ornith-ai/Ornith-1.5-35B-A3B-GGUF",
    "downloads": 3758785,
-   "likes": 842,
+   "likes": 1103,
    "created": "2026-08-18"
   },
   {
    "repo": "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF",
    "downloads": 3281574,
-   "likes": 270,
+   "likes": 272,
    "created": "2026-09-30"
   },
   {
    "repo": "Serveurperso/YuE2-GGUF",
    "downloads": 3178212,
-   "likes": 23,
+   "likes": 24,
    "created": "2026-09-12"
   },
   {
@@ -317,32 +329,20 @@
   {
    "repo": "Qwen/Qwen3-VL-8B-Instruct-GGUF",
    "downloads": 2954137,
-   "likes": 223,
+   "likes": 224,
    "created": "2025-10-31"
   },
   {
    "repo": "unsloth/Qwen3.5-9B-GGUF",
    "downloads": 2706223,
-   "likes": 1137,
+   "likes": 1142,
    "created": "2026-02-28"
   },
   {
    "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
    "downloads": 2696248,
-   "likes": 628,
+   "likes": 632,
    "created": "2026-10-23"
-  },
-  {
-   "repo": "byteshape/Qwen3.8-27B-GGUF",
-   "downloads": 2352260,
-   "likes": 217,
-   "created": "2026-08-18"
-  },
-  {
-   "repo": "prism-ml/Ternary-Bonsai-2-9B-gguf",
-   "downloads": 2215004,
-   "likes": 228,
-   "created": "2026-09-23"
   }
  ],
  "lists": [
