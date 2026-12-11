@@ -13,6 +13,7 @@ package main
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -41,12 +42,22 @@ type PushConfig struct {
 var apnsMu sync.Mutex
 var apnsJWT struct {
 	token string
-	at    time.Time
+	iat   int64 // wall-clock Unix seconds (monotonic clocks pause across OS sleep)
 	key   string
+}
+
+func invalidateAPNsJWT() {
+	apnsMu.Lock()
+	apnsJWT.token = ""
+	apnsJWT.iat = 0
+	apnsMu.Unlock()
 }
 
 // apnsToken signs the short-lived token Apple asks for (ES256, renewed every 40 minutes).
 func apnsToken(pc PushConfig) (string, error) {
+	if strings.TrimSpace(pc.KeyID) == "" || strings.TrimSpace(pc.TeamID) == "" {
+		return "", errors.New("push key ID and team ID are required")
+	}
 	apnsMu.Lock()
 	defer apnsMu.Unlock()
 	// The signed token stands for this exact key file, key id and team: a corrected team or
@@ -56,7 +67,8 @@ func apnsToken(pc PushConfig) (string, error) {
 		stamp = st.ModTime().String()
 	}
 	cacheKey := pc.KeyID + "|" + pc.TeamID + "|" + pc.KeyPath + "|" + stamp
-	if apnsJWT.token != "" && apnsJWT.key == cacheKey && time.Since(apnsJWT.at) < 40*time.Minute {
+	nowUnix := time.Now().Unix()
+	if apnsJWT.token != "" && apnsJWT.key == cacheKey && nowUnix-apnsJWT.iat >= 0 && nowUnix-apnsJWT.iat < 40*60 {
 		return apnsJWT.token, nil
 	}
 	raw, err := os.ReadFile(pc.KeyPath)
@@ -72,12 +84,12 @@ func apnsToken(pc PushConfig) (string, error) {
 		return "", fmt.Errorf("the push key could not be read: %w", err)
 	}
 	key, ok := k.(*ecdsa.PrivateKey)
-	if !ok {
-		return "", errors.New("the push key is not an Apple push key")
+	if !ok || key.Curve != elliptic.P256() {
+		return "", errors.New("the push key is not an Apple P-256 push key")
 	}
 	enc := base64.RawURLEncoding
 	hdr, _ := json.Marshal(map[string]string{"alg": "ES256", "kid": pc.KeyID})
-	claims, _ := json.Marshal(map[string]any{"iss": pc.TeamID, "iat": time.Now().Unix()})
+	claims, _ := json.Marshal(map[string]any{"iss": pc.TeamID, "iat": nowUnix})
 	signing := enc.EncodeToString(hdr) + "." + enc.EncodeToString(claims)
 	sum := sha256.Sum256([]byte(signing))
 	r, s, err := ecdsa.Sign(rand.Reader, key, sum[:])
@@ -87,7 +99,7 @@ func apnsToken(pc PushConfig) (string, error) {
 	sig := make([]byte, 64)
 	r.FillBytes(sig[:32])
 	s.FillBytes(sig[32:])
-	apnsJWT.token, apnsJWT.at, apnsJWT.key = signing+"."+enc.EncodeToString(sig), time.Now(), cacheKey
+	apnsJWT.token, apnsJWT.iat, apnsJWT.key = signing+"."+enc.EncodeToString(sig), nowUnix, cacheKey
 	return apnsJWT.token, nil
 }
 
@@ -146,13 +158,13 @@ func (h *Host) pushAlert(q *Question, task string) (sent int, first error) {
 	if c.Push == nil || c.Push.KeyPath == "" {
 		return 0, nil
 	}
-	body := q.Title
+	body := trimTo(strings.TrimSpace(q.Title), 200)
 	if q.Detail != "" && q.Kind != "plan" {
 		body += "\n" + trimTo(strings.TrimSpace(q.Detail), 180)
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"aps": map[string]any{
-			"alert":              map[string]string{"title": "Potluck needs you", "subtitle": task, "body": body},
+			"alert":              map[string]string{"title": "Potluck needs you", "subtitle": trimTo(strings.TrimSpace(task), 120), "body": trimTo(body, 600)},
 			"category":           "POTLUCK_QUESTION",
 			"sound":              "default",
 			"interruption-level": "time-sensitive",
@@ -189,7 +201,7 @@ func (h *Host) pushTaskEnd(s *Session) {
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"aps": map[string]any{
-			"alert":     map[string]string{"title": head, "subtitle": title, "body": trimTo(strings.TrimSpace(body), 240)},
+			"alert":     map[string]string{"title": head, "subtitle": trimTo(strings.TrimSpace(title), 120), "body": trimTo(strings.TrimSpace(body), 240)},
 			"category":  "POTLUCK_DONE",
 			"sound":     "default",
 			"thread-id": id,
@@ -202,13 +214,20 @@ func (h *Host) pushTaskEnd(s *Session) {
 // pushSend sends one alert to every paired phone that takes alerts.
 func (h *Host) pushSend(payload []byte, collapse string, problem func(error)) (sent int, first error) {
 	c := h.cfg.Get()
+	if c.Push == nil || c.Push.KeyPath == "" {
+		return 0, nil
+	}
+	pc := *c.Push
+	if len(collapse) > 64 {
+		collapse = collapse[:64]
+	}
 	report := func(err error) {
 		problem(err)
 		if first == nil {
 			first = err
 		}
 	}
-	tok, err := apnsToken(*c.Push)
+	tok, err := apnsToken(pc)
 	if err != nil {
 		report(err)
 		return 0, first
@@ -218,7 +237,14 @@ func (h *Host) pushSend(payload []byte, collapse string, problem func(error)) (s
 			continue
 		}
 		env := p.PushEnv
-		res, b, err := h.apnsSend(env, p.PushToken, tok, c.Push.Topic, collapse, payload)
+		res, b, err := h.apnsSend(env, p.PushToken, tok, pc.Topic, collapse, payload)
+		if err == nil && res == 403 && strings.Contains(string(b), "ExpiredProviderToken") {
+			invalidateAPNsJWT()
+			if fresh, terr := apnsToken(pc); terr == nil {
+				tok = fresh
+				res, b, err = h.apnsSend(env, p.PushToken, tok, pc.Topic, collapse, payload)
+			}
+		}
 		if err == nil && res == 400 && strings.Contains(string(b), "BadDeviceToken") {
 			// A token from the other push server (a test build talks to Apple's sandbox, an App
 			// Store build to production). Try the other one and remember which worked.
@@ -226,7 +252,7 @@ func (h *Host) pushSend(payload []byte, collapse string, problem func(error)) (s
 			if env == "development" {
 				other = "production"
 			}
-			if r2, b2, err2 := h.apnsSend(other, p.PushToken, tok, c.Push.Topic, collapse, payload); err2 == nil && r2 == 200 {
+			if r2, b2, err2 := h.apnsSend(other, p.PushToken, tok, pc.Topic, collapse, payload); err2 == nil && r2 == 200 {
 				h.cfg.Update(func(c *Config) { c.editPhone(id, func(p *PhoneKey) { p.PushEnv = other }) })
 				sent++
 				continue
@@ -247,6 +273,11 @@ func (h *Host) pushSend(payload []byte, collapse string, problem func(error)) (s
 		} else {
 			report(fmt.Errorf("Apple refused the alert (%d): %s", res, strings.TrimSpace(string(b))))
 		}
+	}
+	if sent > 0 && first == nil {
+		h.mu.Lock()
+		h.pushErr = ""
+		h.mu.Unlock()
 	}
 	return sent, first
 }

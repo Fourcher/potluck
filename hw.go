@@ -126,9 +126,20 @@ func (n NodeInfo) throttled() string {
 	return ""
 }
 
+var (
+	cpuSpeedLimitRe = regexp.MustCompile(`CPU_Speed_Limit\s*=\s*(\d+)`)
+	vmStatPageRe    = regexp.MustCompile(`page size of (\d+) bytes`)
+	vmStatKeyRes    = []*regexp.Regexp{
+		regexp.MustCompile(`Pages free:\s+(\d+)`),
+		regexp.MustCompile(`Pages inactive:\s+(\d+)`),
+		regexp.MustCompile(`Pages speculative:\s+(\d+)`),
+	}
+	memPressureFreeRe = regexp.MustCompile(`free percentage: (\d+)%`)
+)
+
 // speedLimit reads macOS's processor speed cap from "pmset -g therm" (CPU_Speed_Limit = 20).
 func speedLimit(out string) int {
-	if m := regexp.MustCompile(`CPU_Speed_Limit\s*=\s*(\d+)`).FindStringSubmatch(out); m != nil {
+	if m := cpuSpeedLimitRe.FindStringSubmatch(out); m != nil {
 		v, _ := strconv.Atoi(m[1])
 		return v
 	}
@@ -359,7 +370,11 @@ func linuxAMDGPUs(musl bool) []GPU {
 		used, _ := strconv.ParseUint(strings.TrimSpace(readFile(filepath.Join(c, "mem_info_vram_used"))), 10, 64)
 		g := GPU{Name: "AMD Radeon graphics card", Vendor: "amd", VRAMTotal: total}
 		if total >= 3<<30 && vulkanReady(musl) {
-			g.Usable, g.Backend, g.VRAMFree = true, "vulkan", total-used
+			var free uint64
+			if total > used {
+				free = total - used
+			}
+			g.Usable, g.Backend, g.VRAMFree = true, "vulkan", free
 		}
 		out = append(out, g)
 	}
@@ -440,12 +455,12 @@ func (n *NodeInfo) refresh(dataDir string) {
 	case "darwin":
 		out := run(3*time.Second, "vm_stat")
 		page := uint64(4096)
-		if m := regexp.MustCompile(`page size of (\d+) bytes`).FindStringSubmatch(out); m != nil {
+		if m := vmStatPageRe.FindStringSubmatch(out); m != nil {
 			page, _ = strconv.ParseUint(m[1], 10, 64)
 		}
 		var pages uint64
-		for _, key := range []string{"Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"} {
-			if m := regexp.MustCompile(key + `:\s+(\d+)`).FindStringSubmatch(out); m != nil {
+		for _, re := range vmStatKeyRes {
+			if m := re.FindStringSubmatch(out); m != nil {
 				v, _ := strconv.ParseUint(m[1], 10, 64)
 				pages += v
 			}
@@ -454,7 +469,7 @@ func (n *NodeInfo) refresh(dataDir string) {
 		n.SpeedLimit = speedLimit(run(3*time.Second, "pmset", "-g", "therm"))
 		// macOS can reclaim far more than those page counts suggest (compressed and cached
 		// memory); its own "free percentage" is the better guide when it is higher.
-		if m := regexp.MustCompile(`free percentage: (\d+)%`).FindStringSubmatch(run(3*time.Second, "memory_pressure")); m != nil {
+		if m := memPressureFreeRe.FindStringSubmatch(run(3*time.Second, "memory_pressure")); m != nil {
 			pct, _ := strconv.ParseUint(m[1], 10, 64)
 			if est := n.RAMTotal / 100 * pct; est > n.RAMAvail {
 				n.RAMAvail = est

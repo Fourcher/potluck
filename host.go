@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -87,9 +89,10 @@ type Node struct {
 	LastSeen   time.Time `json:"lastSeen"`
 	// LinkMs is the average round trip to this computer over the last couple of minutes,
 	// jitter included. 0 until measured.
-	LinkMs float64 `json:"linkMs"`
-	rtts   []float64
-	peer   *Peer
+	LinkMs     float64 `json:"linkMs"`
+	rtts       []float64
+	peer       *Peer
+	refreshing bool
 }
 
 // Pending is a computer that asked to join and waits for a click.
@@ -194,6 +197,7 @@ type Host struct {
 	mqueue    *modelQueue  // FIFO queue for main model requests (queue.go), under mu
 	startGen  int
 	startDone chan struct{}
+	yielded   bool // set by Yield() so crewKeep/helperLoop stay off until explicitly resumed
 	shareMu   sync.Mutex
 	shareSrvs map[string]*http.Server // by address
 }
@@ -203,13 +207,14 @@ func newHost(a *Agent, id *Identity, cfg *ConfigStore) *Host {
 	h.cluster.Phase = "idle"
 	cfg.Update(func(c *Config) {
 		if c.JoinSecret == "" {
-			c.JoinSecret = randomHex(8)
+			c.JoinSecret = randomHex(16)
 		}
 		// The engine version follows the program: a new Potluck brings the engine it was
 		// tested with (b12728 for Inkling 2 models), and every computer installs the same one.
 		c.EngineTag = engineTag
 	})
 	setHFKey(cfg.Get().HFKey)
+	setThinkBackstop(cfg.Get().ThinkBudget)
 	self := &Node{Info: a.Info(), Online: true, IsMain: true}
 	h.nodes[id.FP] = self
 	a.dialTunnel = h.openTunnel
@@ -306,15 +311,23 @@ func (h *Host) serveConn(c *tls.Conn) {
 		}
 		pipe(c, t)
 	case "accept":
+		if !h.trusted(fp) {
+			c.Close()
+			return
+		}
 		h.mu.Lock()
 		ch := h.tunnels[hello.Session]
 		delete(h.tunnels, hello.Session)
 		h.mu.Unlock()
-		if !h.trusted(fp) || ch == nil || writeLine(c, HelloReply{OK: true}) != nil {
+		if ch == nil || writeLine(c, HelloReply{OK: true}) != nil {
 			c.Close()
 			return
 		}
-		ch <- c
+		select {
+		case ch <- c:
+		case <-time.After(5 * time.Second):
+			c.Close()
+		}
 	default:
 		c.Close()
 	}
@@ -327,7 +340,7 @@ func (h *Host) serveControl(c *tls.Conn, fp string, hello Hello) {
 		name = "Computer " + fp[:4]
 	}
 	ok := h.trusted(fp)
-	if !ok && hello.Secret != "" && hello.Secret == cfg.JoinSecret {
+	if !ok && hello.Secret != "" && cfg.JoinSecret != "" && subtle.ConstantTimeCompare([]byte(hello.Secret), []byte(cfg.JoinSecret)) == 1 {
 		ok = true // came with a USB kit or join link made on this computer
 	}
 	if !ok {
@@ -343,6 +356,11 @@ func (h *Host) serveControl(c *tls.Conn, fp string, hello Hello) {
 		h.pending[fp] = p
 		h.mu.Unlock()
 		if writeLine(c, HelloReply{OK: true, State: "pending", Code: p.Code, Name: cfg.Name}) != nil {
+			h.mu.Lock()
+			if h.pending[fp] == p {
+				delete(h.pending, fp)
+			}
+			h.mu.Unlock()
 			c.Close()
 			return
 		}
@@ -411,6 +429,7 @@ func (h *Host) serveControl(c *tls.Conn, fp string, hello Hello) {
 		n.peer.Close()
 	}
 	n.peer, n.Online, n.LastSeen = peer, true, time.Now()
+	n.NoGPU, n.rtts, n.LinkMs = false, nil, 0
 	if n.Info.ID == "" {
 		n.Info = NodeInfo{ID: fp, Name: name, OS: hello.OS}
 	}
@@ -436,8 +455,10 @@ func (h *Host) call(id, method string, in, out any, timeout time.Duration) error
 	h.mu.Lock()
 	n := h.nodes[id]
 	var peer *Peer
+	var name string
 	if n != nil {
 		peer = n.peer
+		name = n.Info.Name
 	}
 	h.mu.Unlock()
 	if n == nil {
@@ -459,12 +480,27 @@ func (h *Host) call(id, method string, in, out any, timeout time.Duration) error
 		return nil
 	}
 	if peer == nil {
-		return fmt.Errorf("%s is not connected", n.Info.Name)
+		return fmt.Errorf("%s is not connected", name)
 	}
 	return peer.Call(method, in, out, timeout)
 }
 
 func (h *Host) refreshNode(id string) {
+	h.mu.Lock()
+	n := h.nodes[id]
+	if n == nil || n.refreshing {
+		h.mu.Unlock()
+		return
+	}
+	n.refreshing = true
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		if n := h.nodes[id]; n != nil {
+			n.refreshing = false
+		}
+		h.mu.Unlock()
+	}()
 	if id != h.id.FP {
 		// Time a request that costs the helper nothing: that is the connection alone.
 		t := time.Now()
@@ -495,7 +531,7 @@ func (h *Host) refreshNode(id string) {
 			peer = n.peer
 		}
 		h.mu.Unlock()
-		if peer != nil && peer.Quiet() > 25*time.Second {
+		if peer != nil && peer.Quiet() > 45*time.Second {
 			peer.Close()
 		}
 		return
@@ -602,7 +638,7 @@ func (h *Host) openTunnel(to, target string) (net.Conn, error) {
 		return net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), 5*time.Second)
 	}
 	session := randomHex(12)
-	ch := make(chan net.Conn, 1)
+	ch := make(chan net.Conn)
 	h.mu.Lock()
 	h.tunnels[session] = ch
 	h.mu.Unlock()
@@ -766,7 +802,7 @@ func (h *Host) applyShare() {
 	h.mu.Lock()
 	old := h.chatSrv
 	handler := h.chatHandler(rp)
-	srv := &http.Server{Addr: addr, Handler: handler}
+	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 120 * time.Second}
 	h.chatSrv, h.chatAPI = srv, handler
 	h.mu.Unlock()
 	go h.applyNetShare()
@@ -775,7 +811,9 @@ func (h *Host) applyShare() {
 			_ = old.Close()
 			time.Sleep(300 * time.Millisecond)
 		}
-		_ = srv.ListenAndServe()
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("chat server on %s stopped: %v", addr, err)
+		}
 	}()
 }
 
@@ -1344,6 +1382,7 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 	prev := h.startDone
 	finished := make(chan struct{})
 	h.startDone = finished
+	h.yielded = false
 	h.paused, h.pausedInfo, h.pauseWhy = nil, nil, "" // what runs now was chosen: no old model comes back
 	h.cluster = ClusterState{Phase: "starting", Model: &model, Since: time.Now()}
 	h.mu.Unlock()
@@ -1458,6 +1497,9 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 	if err != nil {
 		return fmt.Errorf("could not read the model: %w", err)
 	}
+	if model.Vision != nil {
+		info.OtherBytes += model.Vision.Size // the image add-on is held by the computer running the model
+	}
 	auto := ctxSize <= 0
 	if auto {
 		ctxSize = h.autoCtx(info, model.File, solo, model.Node)
@@ -1465,9 +1507,6 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 	h.mu.Lock()
 	h.lastCtx = ctxSize
 	info.PlanCtx = ctxSize // plans count the context cache for this size
-	if model.Vision != nil {
-		info.OtherBytes += model.Vision.Size // the image add-on is held by the computer running the model
-	}
 	info.WorkSeen = h.cfg.Get().WorkSeen[workKey(model.File, ctxSize)]
 	h.lastInfo = info
 	h.mu.Unlock()
@@ -1529,7 +1568,15 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		var replan sync.Map
 		if err := parallelDo(parts, func(p part) error {
 			h.mu.Lock()
-			ni, noGPU := h.nodes[p.id].Info, h.nodes[p.id].NoGPU
+			n := h.nodes[p.id]
+			if n == nil {
+				h.mu.Unlock()
+				return errors.New("that computer was removed while starting")
+			}
+			ni, noGPU := n.Info, n.NoGPU
+			if len(ni.GPUs) > 0 {
+				ni.GPUs = slices.Clone(ni.GPUs)
+			}
 			h.mu.Unlock()
 			if noGPU {
 				for i := range ni.GPUs {
@@ -1775,12 +1822,14 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		return err
 	}
 	deadline := time.Now().Add(3 * time.Hour)
+	var offlineSince time.Time
 	for {
 		if ctx.Err() != nil {
 			return errors.New("stopped")
 		}
 		var st AgentStatus
 		if err := h.call(plan.Head, "status", nil, &st, 20*time.Second); err == nil {
+			offlineSince = time.Time{}
 			if st.Ready {
 				// Trust, but verify: the engine's own report must show the helpers holding
 				// something when the plan gave them layers.
@@ -1824,6 +1873,14 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 					return err
 				}
 				err := errors.New("the AI engine stopped while loading: " + why)
+				done(err)
+				return err
+			}
+		} else {
+			if offlineSince.IsZero() {
+				offlineSince = time.Now()
+			} else if time.Since(offlineSince) > 60*time.Second {
+				err := fmt.Errorf("lost contact with %s while loading: %w", h.nodeName(plan.Head), err)
 				done(err)
 				return err
 			}
@@ -2009,12 +2066,16 @@ func (h *Host) Benchmark(id string) (*Profile, error) {
 	h.mu.Lock()
 	n := h.nodes[id]
 	busy := n != nil && n.Role != "" && h.cluster.Phase != "idle"
+	name := ""
+	if n != nil {
+		name = n.Info.Name
+	}
 	h.mu.Unlock()
 	if n == nil {
 		return nil, errors.New("unknown computer")
 	}
 	if busy {
-		return nil, errors.New(n.Info.Name + " is lending to the running model; stop it first, so the measurement is fair")
+		return nil, errors.New(name + " is lending to the running model; stop it first, so the measurement is fair")
 	}
 	var p Profile
 	if err := h.call(id, "bench", nil, &p, 2*time.Minute); err != nil {

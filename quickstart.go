@@ -142,8 +142,8 @@ func tierRepos(biggest, total int64, activeNodes int, rec string, picks []Catalo
 
 // quickChoice picks the model QuickStart runs (see there).
 func (h *Host) quickChoice(ctx context.Context) (QuickChoice, error) {
-	if m, ok := h.quickLocal(ctx); ok {
-		return QuickChoice{Model: m, Local: true, Verdict: "one", Note: "Already on " + h.nodeName(m.Node) + ", so nothing to download."}, nil
+	if m, verdict, ok := h.quickLocal(ctx); ok {
+		return QuickChoice{Model: m, Local: true, Verdict: verdict, Note: "Already on " + h.nodeName(m.Node) + ", so nothing to download."}, nil
 	}
 	var picks []CatalogPick
 	if c := h.catalog(); c != nil {
@@ -175,7 +175,7 @@ func (h *Host) quickChoice(ctx context.Context) (QuickChoice, error) {
 		if ctx.Err() != nil {
 			break
 		}
-		files, err := hfFiles(repo)
+		files, err := hfFilesCtx(ctx, repo)
 		if err != nil {
 			continue
 		}
@@ -203,9 +203,15 @@ func (h *Host) quickChoice(ctx context.Context) (QuickChoice, error) {
 		}
 		info.PlanCtx = 8192 // judged at the usual size; the start picks the size that fits
 		solo := ""
-		if f.Verdict == "one" {
+		verdict := f.Verdict
+		if verdict == "one" {
 			if p := h.bestSolo(info, ""); p != nil {
 				solo = p.Head
+			} else if p := h.plan(info, ""); p.Fits {
+				verdict = "pool"
+			} else {
+				planErr = errors.New(p.Reason)
+				continue
 			}
 		} else if p := h.plan(info, ""); !p.Fits {
 			// The size check only adds memory up; the planner knows what cannot be split (a
@@ -221,7 +227,7 @@ func (h *Host) quickChoice(ctx context.Context) (QuickChoice, error) {
 				}
 			}
 		}
-		return QuickChoice{Model: m, Solo: solo, Verdict: f.Verdict, Note: f.Note, Blurb: blurb, Download: m.Size}, nil
+		return QuickChoice{Model: m, Solo: solo, Verdict: verdict, Note: f.Note, Blurb: blurb, Download: m.Size}, nil
 	}
 	if ctx.Err() != nil {
 		return QuickChoice{}, errors.New("looking for a model that fits took too long; try again")
@@ -240,8 +246,9 @@ func (h *Host) quickChoice(ctx context.Context) (QuickChoice, error) {
 
 // quickLocal is a model already on one of the computers that runs well as it is: the last one
 // used if it is still there, otherwise the largest that fits without the disk.
-func (h *Host) quickLocal(ctx context.Context) (ModelRef, bool) {
+func (h *Host) quickLocal(ctx context.Context) (ModelRef, string, bool) {
 	var best ModelRef
+	var bestVerdict string
 	var bestSize int64
 	last, known := h.cfg.Get().LastModel, h.cfg.Get().Known
 	for _, c := range h.chatModels() {
@@ -261,12 +268,16 @@ func (h *Host) quickLocal(ctx context.Context) (ModelRef, bool) {
 		if !p.Fits || p.Overflow > 0 {
 			continue
 		}
+		verdict := "one"
+		if len(p.Shares) > 1 {
+			verdict = "pool"
+		}
 		if last != nil && last.File == c.File {
-			return m, true
+			return m, verdict, true
 		}
 		if c.Size > bestSize {
-			best, bestSize = m, c.Size
+			best, bestVerdict, bestSize = m, verdict, c.Size
 		}
 	}
-	return best, bestSize > 0
+	return best, bestVerdict, bestSize > 0
 }

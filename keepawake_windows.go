@@ -42,8 +42,10 @@ func keepAwake(on bool) {
 				if want {
 					flags |= esSystemRequired
 				}
-				_, _, _ = proc.Call(flags)
-				cur = want
+				r, _, _ := proc.Call(flags)
+				if r != 0 {
+					cur = want
+				}
 			}
 		}()
 	})

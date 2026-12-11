@@ -167,31 +167,45 @@ func findBin(root string, names ...string) string {
 }
 
 func simpleDownload(ctx context.Context, u, dest, sha string) error {
-	req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
+	_, err := simpleDownloadHash(ctx, u, dest, sha)
+	return err
+}
+
+func simpleDownloadHash(ctx context.Context, u, dest, sha string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		return "", err
+	}
 	req.Header.Set("User-Agent", userAgent)
 	res, err := dlClient.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return fmt.Errorf("%s answered %s", hostOf(u), res.Status)
+		return "", fmt.Errorf("%s answered %s", hostOf(u), res.Status)
 	}
 	f, err := os.Create(dest)
 	if err != nil {
-		return err
+		return "", err
 	}
 	h := sha256.New()
 	_, err = io.Copy(io.MultiWriter(f, h), res.Body)
-	f.Close()
+	cerr := f.Close()
 	if err != nil {
-		return err
-	}
-	if sha != "" && !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), sha) {
 		_ = os.Remove(dest)
-		return fmt.Errorf("checksum mismatch for %s", filepath.Base(dest))
+		return "", err
 	}
-	return nil
+	if cerr != nil {
+		_ = os.Remove(dest)
+		return "", cerr
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if sha != "" && !strings.EqualFold(got, sha) {
+		_ = os.Remove(dest)
+		return "", fmt.Errorf("checksum mismatch for %s", filepath.Base(dest))
+	}
+	return got, nil
 }
 
 // ensureRuntime installs the llama.cpp build described by spec and returns its folder.
@@ -238,6 +252,7 @@ func (a *Agent) ensureRuntime(ctx context.Context, spec RuntimeSpec, note func(s
 				var gz *gzip.Reader
 				if gz, err = gzip.NewReader(f); err == nil {
 					err = extractTar(gz, dir, nil)
+					_ = gz.Close()
 				}
 				f.Close()
 			}
@@ -298,7 +313,10 @@ func (a *Agent) ensureGlibc(ctx context.Context, note func(string)) error {
 		return errors.New("this Linux uses musl and its processor type is not supported yet")
 	}
 	const mirror = "https://deb.debian.org/debian/"
-	req, _ := http.NewRequestWithContext(ctx, "GET", mirror+"dists/stable/main/binary-"+arch+"/Packages.gz", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", mirror+"dists/stable/main/binary-"+arch+"/Packages.gz", nil)
+	if err != nil {
+		return err
+	}
 	req.Header.Set("User-Agent", userAgent)
 	res, err := dlClient.Do(req)
 	if err != nil {
@@ -312,6 +330,7 @@ func (a *Agent) ensureGlibc(ctx context.Context, note func(string)) error {
 	if err != nil {
 		return err
 	}
+	defer gz.Close()
 	want := map[string]bool{"libc6": true, "libstdc++6": true, "libgcc-s1": true, "libgomp1": true}
 	type pkg struct{ file, sha string }
 	found := map[string]pkg{}
@@ -337,6 +356,9 @@ func (a *Agent) ensureGlibc(ctx context.Context, note func(string)) error {
 		case strings.HasPrefix(line, "SHA256: "):
 			cur.sha = strings.TrimPrefix(line, "SHA256: ")
 		}
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("reading the Debian package list: %w", err)
 	}
 	flush()
 	_ = os.RemoveAll(dir)
@@ -380,6 +402,9 @@ func extractDebLibs(data []byte, lib string) error {
 		var size int
 		if _, err := fmt.Sscan(strings.TrimSpace(string(hdr[48:58])), &size); err != nil {
 			return err
+		}
+		if size < 0 {
+			return errors.New("corrupt .deb header")
 		}
 		off += 60
 		if off+size > len(data) {
@@ -435,6 +460,7 @@ type proc struct {
 	cmd     *exec.Cmd
 	stopped bool
 	running bool
+	stopCh  chan struct{}
 	done    chan struct{}
 }
 
@@ -452,7 +478,12 @@ func (p *proc) Stop() {
 		return
 	}
 	p.mu.Lock()
-	p.stopped = true
+	if !p.stopped {
+		p.stopped = true
+		if p.stopCh != nil {
+			close(p.stopCh)
+		}
+	}
 	cmd := p.cmd // nil once it has ended: its process number may belong to another program by now
 	p.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
@@ -473,13 +504,17 @@ func (p *proc) Stop() {
 
 // engineCmd prepares one of the engine's programs to run on this computer.
 func (a *Agent) engineCmd(bin string, args ...string) *exec.Cmd {
+	return a.engineCmdContext(context.Background(), bin, args...)
+}
+
+func (a *Agent) engineCmdContext(ctx context.Context, bin string, args ...string) *exec.Cmd {
 	binDir := filepath.Dir(bin)
 	var cmd *exec.Cmd
 	if ld := glibcLoader(filepath.Join(a.dir, "runtime", "glibc")); ld != "" && a.info.Musl {
 		full := append([]string{"--library-path", filepath.Dir(ld) + ":" + binDir, bin}, args...)
-		cmd = exec.Command(ld, full...)
+		cmd = exec.CommandContext(ctx, ld, full...)
 	} else {
-		cmd = exec.Command(bin, args...)
+		cmd = exec.CommandContext(ctx, bin, args...)
 	}
 	cmd.Dir = binDir // engine backends are looked up next to the program and in the current folder
 	cmd.Env = append(os.Environ(), "LLAMA_CACHE="+filepath.Join(a.dir, "cache"), "HF_HUB_CACHE="+filepath.Join(a.dir, "cache", "hub"))
@@ -496,7 +531,11 @@ func (a *Agent) engineCmd(bin string, args ...string) *exec.Cmd {
 		cmd.Env = append(cmd.Env, a.magnitudeEnv()...)
 	}
 	if runtime.GOOS == "linux" && !a.info.Musl {
-		cmd.Env = append(cmd.Env, "LD_LIBRARY_PATH="+binDir)
+		ld := binDir
+		if prev := os.Getenv("LD_LIBRARY_PATH"); prev != "" {
+			ld = binDir + ":" + prev
+		}
+		cmd.Env = append(cmd.Env, "LD_LIBRARY_PATH="+ld)
 	}
 	hideWindow(cmd)
 	return cmd
@@ -509,33 +548,26 @@ var deviceLine = regexp.MustCompile(`(?m)^\s+([A-Za-z]+\d+): (.+) \((\d+) MiB, (
 // processor. With several candidates it picks the one that matches the card found in the
 // hardware inventory, so graphics built into the processor are passed over.
 func (a *Agent) gpuDeviceName(rt string) string {
-	base := filepath.Base(rt)
-	if !strings.Contains(base, "cuda") && !strings.Contains(base, "vulkan") {
+	a.mu.Lock()
+	var want *GPU
+	if g := a.info.usableGPU(); g != nil {
+		cp := *g
+		want = &cp
+	}
+	a.mu.Unlock()
+	if want == nil || want.Unified {
 		return ""
 	}
-	want := a.info.usableGPU()
-	if want == nil {
+	bin := findBin(rt, "llama-server")
+	if bin == "" {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	cmd := a.engineCmd(findBin(rt, "llama-server"), "--list-devices")
+	cmd := a.engineCmdContext(ctx, bin, "--list-devices")
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
-	if err := cmd.Start(); err != nil {
-		return ""
-	}
-	waitDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = cmd.Process.Kill()
-		case <-waitDone:
-		}
-	}()
-	_ = cmd.Wait()
-	close(waitDone)
-	if ctx.Err() != nil {
+	if err := cmd.Run(); err != nil && ctx.Err() != nil {
 		return ""
 	}
 	out := buf.Bytes()
@@ -562,7 +594,7 @@ func (a *Agent) gpuDeviceName(rt string) string {
 func (a *Agent) startProc(name, rtDir, bin string, args []string, restart, lowPrio bool) (*proc, error) {
 	logDir := filepath.Join(a.dir, "logs")
 	_ = os.MkdirAll(logDir, 0o755)
-	p := &proc{name: name, logPath: filepath.Join(logDir, name+".log"), done: make(chan struct{})}
+	p := &proc{name: name, logPath: filepath.Join(logDir, name+".log"), stopCh: make(chan struct{}), done: make(chan struct{})}
 	logf, err := os.Create(p.logPath)
 	if err != nil {
 		return nil, err
@@ -640,7 +672,11 @@ func (a *Agent) startProc(name, rtDir, bin string, args []string, restart, lowPr
 			}
 			wait := time.Second << (len(ends) - 1) // 1, 2, 4, 8 seconds
 			fmt.Fprintf(logf, "\n[potluck] %s stopped, starting it again in %s\n", name, wait)
-			time.Sleep(wait)
+			select {
+			case <-p.stopCh:
+				return
+			case <-time.After(wait):
+			}
 			p.mu.Lock()
 			stopped = p.stopped
 			p.mu.Unlock()
@@ -664,7 +700,7 @@ func tailFile(path string, maxBytes int64) string {
 	if st, err := f.Stat(); err == nil && st.Size() > maxBytes {
 		_, _ = f.Seek(-maxBytes, io.SeekEnd)
 	}
-	b, _ := io.ReadAll(f)
+	b, _ := io.ReadAll(io.LimitReader(f, maxBytes+4096))
 	return string(b)
 }
 

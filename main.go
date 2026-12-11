@@ -52,7 +52,7 @@ func openBrowser(url string) {
 var (
 	desktopBefore func() bool
 	desktopRun    func(ui string)
-	desktopShow   func(ui string)
+	desktopShow   func(ui string) // blocks until window closes when invoked by second instance
 )
 
 func main() {
@@ -118,7 +118,6 @@ func main() {
 			fmt.Println("Potluck is already running. Opening its control panel.")
 			if desktopShow != nil {
 				desktopShow(ui)
-				select {} // the window keeps this process; closing it ends it
 			} else if !*noBrowser {
 				openBrowser(ui)
 			}
@@ -144,6 +143,11 @@ func main() {
 		cfg.Update(func(c *Config) { c.Name = *name })
 	}
 	app := &App{dir: *dataDir, id: id, cfg: cfg}
+	registerQuitHook(func() {
+		if h := app.getHost(); h != nil {
+			_ = h.Yield(false)
+		}
+	})
 	if *tokenStr != "" {
 		if t, err := parseCompactToken(*tokenStr); err == nil {
 			app.token = t

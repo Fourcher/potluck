@@ -72,8 +72,12 @@ func (a *Agent) startAux(in StartAuxReq) (any, error) {
 	a.auxStart.Lock()
 	defer a.auxStart.Unlock()
 	a.mu.Lock()
-	rt, gpuDev := a.rtDir, a.gpuDev
+	rt, gpuDev := a.auxRtDir, a.auxGPUDev
+	if rt == "" {
+		rt, gpuDev = a.rtDir, a.gpuDev
+	}
 	old := a.aux[name]
+	epoch := a.auxEpoch
 	a.mu.Unlock()
 	if rt == "" {
 		return nil, errors.New("the AI engine is not installed yet")
@@ -113,6 +117,11 @@ func (a *Agent) startAux(in StartAuxReq) (any, error) {
 		return nil, err
 	}
 	a.mu.Lock()
+	if a.auxEpoch != epoch {
+		a.mu.Unlock()
+		p.Stop()
+		return nil, errors.New("stopped while starting")
+	}
 	if a.aux == nil {
 		a.aux = map[string]*auxEngine{}
 	}
@@ -146,9 +155,9 @@ func (a *Agent) auxArgs(in StartAuxReq, model, rt, gpuDev, name string, port, th
 		_ = os.MkdirAll(sub, 0o700)
 		args = append(args, "--slot-save-path", sub)
 	}
-	if base := strings.ToLower(filepath.Base(rt)); in.NGL == 0 {
+	if in.NGL == 0 {
 		args = append(args, "-dev", "none")
-	} else if gpuDev != "" && (strings.Contains(base, "cuda") || strings.Contains(base, "vulkan")) {
+	} else if gpuDev != "" {
 		args = append(args, "-dev", gpuDev)
 	}
 	return args
@@ -156,10 +165,8 @@ func (a *Agent) auxArgs(in StartAuxReq, model, rt, gpuDev, name string, port, th
 
 func (a *Agent) stopAux(name string) {
 	name = auxName(name)
+	// Cancel any in-flight download/runtime jobs immediately before waiting for auxStart.
 	a.mu.Lock()
-	e := a.aux[name]
-	delete(a.aux, name)
-	// Its downloads too: a member stopped while its model was still arriving.
 	for k, c := range a.jobs {
 		if a.jobOwner[k] == "aux:"+name {
 			c()
@@ -168,6 +175,13 @@ func (a *Agent) stopAux(name string) {
 		}
 	}
 	a.mu.Unlock()
+
+	a.auxStart.Lock()
+	a.mu.Lock()
+	e := a.aux[name]
+	delete(a.aux, name)
+	a.mu.Unlock()
+	a.auxStart.Unlock()
 	if e != nil {
 		e.proc.Stop()
 	}
@@ -175,9 +189,22 @@ func (a *Agent) stopAux(name string) {
 
 func (a *Agent) stopAllAux() {
 	a.mu.Lock()
+	a.auxEpoch++
+	for k, c := range a.jobs {
+		if strings.HasPrefix(a.jobOwner[k], "aux:") {
+			c()
+			delete(a.jobs, k)
+			delete(a.jobOwner, k)
+		}
+	}
+	a.mu.Unlock()
+
+	a.auxStart.Lock()
+	a.mu.Lock()
 	all := a.aux
 	a.aux = nil
 	a.mu.Unlock()
+	a.auxStart.Unlock()
 	for _, e := range all {
 		e.proc.Stop()
 	}

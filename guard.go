@@ -84,6 +84,7 @@ func (g *guardScan) forget(live map[*proc]bool) {
 
 func (a *Agent) guardLoop() {
 	bad := 0
+	var auxCooldownUntil time.Time
 	g := newGuardScan()
 	for {
 		time.Sleep(time.Second)
@@ -106,6 +107,7 @@ func (a *Agent) guardLoop() {
 		for _, p := range []*proc{rpc, head} {
 			if line := g.oom(p); line != "" {
 				a.guardStop("the AI engine ran out of memory (" + line + ")")
+				auxCooldownUntil = time.Now().Add(12 * time.Second)
 				bad = 0
 				break
 			}
@@ -132,7 +134,8 @@ func (a *Agent) guardLoop() {
 			if bad >= guardSustain {
 				if rpc.Running() || head.Running() {
 					a.guardStop("this computer ran out of memory (" + detail + ")")
-				} else {
+					auxCooldownUntil = time.Now().Add(12 * time.Second)
+				} else if time.Now().After(auxCooldownUntil) {
 					for name, p := range aux {
 						if p.Running() {
 							a.guardStopAux(name, "this computer ran out of memory ("+detail+")")
@@ -192,8 +195,21 @@ func newOOMLine(p *proc, offsets map[*proc]int64) string {
 	}
 	buf := make([]byte, st.Size()-from)
 	n, _ := f.ReadAt(buf, from)
-	offsets[p] = from + int64(n)
-	for _, line := range strings.Split(string(buf[:n]), "\n") {
+	chunk := string(buf[:n])
+	// While the engine is still running, only advance through the last complete newline so
+	// an OOM message split across two writes is never missed.
+	advance := int64(n)
+	if p.Running() {
+		if nl := strings.LastIndexByte(chunk, '\n'); nl >= 0 {
+			advance = int64(nl + 1)
+			chunk = chunk[:nl+1]
+		} else if int64(n) < 4096 {
+			advance = 0
+			chunk = ""
+		}
+	}
+	offsets[p] = from + advance
+	for _, line := range strings.Split(chunk, "\n") {
 		// Not the guard's own note of why it stopped the engine.
 		if oomInLog.MatchString(line) && !strings.HasPrefix(strings.TrimSpace(line), "[potluck]") {
 			line = strings.TrimSpace(line)

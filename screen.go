@@ -26,8 +26,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var screenMu sync.Mutex
 
 func screenRun(ctx context.Context, name string, args ...string) (string, error) {
 	c, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -53,7 +56,7 @@ const psUser32 = `Add-Type -Name U -Namespace P -MemberDefinition '[DllImport("u
 // returns its path with the screen's size.
 func screenshot(ctx context.Context, dir string) (string, int, int, error) {
 	_ = os.MkdirAll(dir, 0o700)
-	path := filepath.Join(dir, "screen-"+time.Now().Format("150405")+".png")
+	path := filepath.Join(dir, "screen-"+time.Now().Format("20060102-150405.000")+"-"+randomHex(2)+".png")
 	switch runtime.GOOS {
 	case "darwin":
 		if _, err := screenRun(ctx, "screencapture", "-x", "-C", "-t", "png", path); err != nil {
@@ -71,7 +74,8 @@ func screenshot(ctx context.Context, dir string) (string, int, int, error) {
 			}
 		}
 	case "windows":
-		ps := psUser32 + `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $i=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($i); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $i.Save('` + path + `',[System.Drawing.Imaging.ImageFormat]::Png)`
+		safePath := strings.ReplaceAll(path, "'", "''")
+		ps := psUser32 + `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $i=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($i); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $i.Save('` + safePath + `',[System.Drawing.Imaging.ImageFormat]::Png)`
 		if _, err := powershell(ctx, ps); err != nil {
 			return "", 0, 0, err
 		}
@@ -118,10 +122,12 @@ else for (let i = 0; i < n; i++) {
 	return err
 }
 
-var keyCombo = regexp.MustCompile(`^((?:cmd|command|ctrl|control|alt|option|shift|win)\+)*[A-Za-z0-9]+$|^((?:cmd|command|ctrl|control|alt|option|shift|win)\+)*(enter|return|tab|escape|esc|space|backspace|delete|up|down|left|right|home|end|pageup|pagedown|f\d{1,2})$`)
+var keyCombo = regexp.MustCompile(`^((?:cmd|command|ctrl|control|alt|option|shift|win)\+)*([a-z0-9]|enter|return|tab|escape|esc|space|backspace|delete|up|down|left|right|home|end|pageup|pagedown|f(?:[1-9]|1[0-2]))$`)
 
 // screenTool runs one of the agent's screen tools.
 func screenTool(ctx context.Context, data, name string, args map[string]any) (string, string, error) {
+	screenMu.Lock()
+	defer screenMu.Unlock()
 	num := func(k string) int { v, _ := args[k].(float64); return int(v) }
 	str := func(k string) string { v, _ := args[k].(string); return v }
 	x, y := num("x"), num("y")
@@ -136,6 +142,9 @@ func screenTool(ctx context.Context, data, name string, args map[string]any) (st
 		clicks := num("clicks")
 		if clicks < 1 {
 			clicks = 1
+		}
+		if clicks > 5 {
+			clicks = 5
 		}
 		button := str("button")
 		switch runtime.GOOS {
@@ -194,10 +203,18 @@ func screenTool(ctx context.Context, data, name string, args map[string]any) (st
 		key, mods := parts[len(parts)-1], parts[:len(parts)-1]
 		switch runtime.GOOS {
 		case "darwin":
-			codes := map[string]int{"enter": 36, "return": 36, "tab": 48, "space": 49, "backspace": 51, "delete": 117, "escape": 53, "esc": 53, "left": 123, "right": 124, "down": 125, "up": 126, "home": 115, "end": 119, "pageup": 116, "pagedown": 121}
+			codes := map[string]int{
+				"enter": 36, "return": 36, "tab": 48, "space": 49, "backspace": 51, "delete": 117,
+				"escape": 53, "esc": 53, "left": 123, "right": 124, "down": 125, "up": 126,
+				"home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+				"f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+				"f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+			}
 			var ms []string
 			for _, m := range mods {
-				ms = append(ms, map[string]string{"cmd": "command down", "command": "command down", "ctrl": "control down", "control": "control down", "alt": "option down", "option": "option down", "shift": "shift down"}[m])
+				if v := map[string]string{"cmd": "command down", "command": "command down", "win": "command down", "ctrl": "control down", "control": "control down", "alt": "option down", "option": "option down", "shift": "shift down"}[m]; v != "" {
+					ms = append(ms, v)
+				}
 			}
 			using := ""
 			if len(ms) > 0 {
@@ -234,6 +251,11 @@ func screenTool(ctx context.Context, data, name string, args map[string]any) (st
 		amount := num("amount")
 		if amount == 0 {
 			amount = 5
+		}
+		if amount > 50 {
+			amount = 50
+		} else if amount < -50 {
+			amount = -50
 		}
 		switch runtime.GOOS {
 		case "darwin":

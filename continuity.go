@@ -41,8 +41,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var contSaveMu sync.Mutex
 
 type ContProject struct {
 	Name         string    `json:"name"`
@@ -122,8 +125,9 @@ func scanContinuity(home string, folders []string) []*contFound {
 			out = append(out, c)
 		}
 	}
-	// What the person's AI saved for Potluck when it could not hand it over directly.
-	for _, f := range []string{filepath.Join(home, "Downloads", "potluck-import.json"), filepath.Join(home, "potluck-import.json")} {
+	// Do not auto-discover ~/Downloads/potluck-import.json (drive-by browser downloads are untrusted);
+	// explicit import via the control panel or ~/potluck-import.json (home dir) only.
+	if f := filepath.Join(home, "potluck-import.json"); f != "" {
 		if raw := readSmall(f, 16<<20); raw != "" {
 			if c, err := bundleFound([]byte(raw)); err == nil {
 				c.src.Name, c.src.Path = c.src.Name+", saved in "+filepath.Base(filepath.Dir(f)), f
@@ -217,6 +221,7 @@ func mcpFrom(servers map[string]json.RawMessage, scope, source string) []ContCon
 			Command string            `json:"command"`
 			Args    []string          `json:"args"`
 			Env     map[string]string `json:"env"`
+			Headers map[string]string `json:"headers"`
 			URL     string            `json:"url"`
 		}
 		if json.Unmarshal(raw, &s) != nil {
@@ -226,7 +231,16 @@ func mcpFrom(servers map[string]json.RawMessage, scope, source string) []ContCon
 		if s.URL != "" {
 			kind = "mcp-http"
 		}
-		out = append(out, ContConnector{Name: name, Kind: kind, Command: s.Command, Args: s.Args, Env: s.Env, URL: s.URL, Scope: scope, Source: source})
+		env := s.Env
+		if len(s.Headers) > 0 {
+			if env == nil {
+				env = map[string]string{}
+			}
+			for hk, hv := range s.Headers {
+				env["header:"+hk] = hv
+			}
+		}
+		out = append(out, ContConnector{Name: name, Kind: kind, Command: s.Command, Args: s.Args, Env: env, URL: s.URL, Scope: scope, Source: source})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -362,38 +376,95 @@ func scanCodex(home string) *contFound {
 	return c
 }
 
-// codexMCP reads the [mcp_servers.<name>] tables of a Codex config.toml (just the keys used).
+var tomlStrRe = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
+
+func unescapeTOML(s string) string {
+	if u, err := strconv.Unquote(`"` + s + `"`); err == nil {
+		return u
+	}
+	return s
+}
+
+// codexMCP reads the [mcp_servers.<name>] and [mcp_servers.<name>.env] tables of a Codex config.toml.
 func codexMCP(toml string) []ContConnector {
 	var out []ContConnector
-	var cur *ContConnector
-	str := regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
+	byName := map[string]int{}
+	curIdx := -1
+	inEnv := false
+	inArgs := false
 	for _, line := range strings.Split(toml, "\n") {
 		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
 		if strings.HasPrefix(line, "[") {
-			cur = nil
-			if name, ok := strings.CutPrefix(strings.Trim(line, "[]"), "mcp_servers."); ok && !strings.Contains(name, ".") {
-				out = append(out, ContConnector{Name: strings.Trim(name, `"`), Kind: "mcp-stdio", Scope: "global", Source: "codex"})
-				cur = &out[len(out)-1]
+			curIdx, inEnv, inArgs = -1, false, false
+			hdr := strings.Trim(line, "[]")
+			if rest, ok := strings.CutPrefix(hdr, "mcp_servers."); ok {
+				if base, ok2 := strings.CutSuffix(rest, ".env"); ok2 && !strings.Contains(base, ".") {
+					name := strings.Trim(base, `"`)
+					idx, exists := byName[name]
+					if !exists {
+						out = append(out, ContConnector{Name: name, Kind: "mcp-stdio", Scope: "global", Source: "codex"})
+						idx = len(out) - 1
+						byName[name] = idx
+					}
+					curIdx, inEnv = idx, true
+				} else if !strings.Contains(rest, ".") {
+					name := strings.Trim(rest, `"`)
+					idx, exists := byName[name]
+					if !exists {
+						out = append(out, ContConnector{Name: name, Kind: "mcp-stdio", Scope: "global", Source: "codex"})
+						idx = len(out) - 1
+						byName[name] = idx
+					}
+					curIdx = idx
+				}
+			}
+			continue
+		}
+		if curIdx < 0 {
+			continue
+		}
+		cur := &out[curIdx]
+		if inArgs {
+			for _, m := range tomlStrRe.FindAllStringSubmatch(line, -1) {
+				cur.Args = append(cur.Args, unescapeTOML(m[1]))
+			}
+			if strings.Contains(line, "]") {
+				inArgs = false
 			}
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
-		if cur == nil || !ok {
+		if !ok {
 			continue
 		}
 		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if inEnv {
+			if m := tomlStrRe.FindStringSubmatch(v); m != nil {
+				if cur.Env == nil {
+					cur.Env = map[string]string{}
+				}
+				cur.Env[strings.Trim(k, `"`)] = unescapeTOML(m[1])
+			}
+			continue
+		}
 		switch k {
 		case "command":
-			if m := str.FindStringSubmatch(v); m != nil {
-				cur.Command = m[1]
+			if m := tomlStrRe.FindStringSubmatch(v); m != nil {
+				cur.Command = unescapeTOML(m[1])
 			}
 		case "url":
-			if m := str.FindStringSubmatch(v); m != nil {
-				cur.URL, cur.Kind = m[1], "mcp-http"
+			if m := tomlStrRe.FindStringSubmatch(v); m != nil {
+				cur.URL, cur.Kind = unescapeTOML(m[1]), "mcp-http"
 			}
 		case "args":
-			for _, m := range str.FindAllStringSubmatch(v, -1) {
-				cur.Args = append(cur.Args, m[1])
+			for _, m := range tomlStrRe.FindAllStringSubmatch(v, -1) {
+				cur.Args = append(cur.Args, unescapeTOML(m[1]))
+			}
+			if strings.Contains(v, "[") && !strings.Contains(v, "]") {
+				inArgs = true
 			}
 		}
 	}
@@ -572,6 +643,8 @@ func contName(s string) string {
 
 // saveContinuity writes what was found into <data>/continuity, merging with what is there.
 func saveContinuity(data string, found []*contFound) ([]ContSource, error) {
+	contSaveMu.Lock()
+	defer contSaveMu.Unlock()
 	dir := contDir(data)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -600,7 +673,8 @@ func saveContinuity(data string, found []*contFound) ([]ContSource, error) {
 					profile = profile[:i] + profile[i+len(marker)+end:]
 				}
 			}
-			profile += marker + "\n## " + d.Title + "\n\n" + strings.TrimSpace(d.Text) + "\n\n"
+			safeBody := strings.ReplaceAll(strings.TrimSpace(d.Text), "<!-- from: ", "&lt;!-- from: ")
+			profile += marker + "\n## " + d.Title + "\n\n" + safeBody + "\n\n"
 		}
 		for _, m := range c.memories {
 			scope := safeName(m.Scope)
@@ -698,17 +772,42 @@ func readJSONFile(path string, v any) error {
 	return json.Unmarshal(b, v)
 }
 
-// writeJSONFile writes privately (0600): connectors can carry keys in their settings.
+// writeJSONFile writes privately (0600) and atomically: connectors can carry keys in their settings.
 func writeJSONFile(path string, v any) error {
 	b, err := json.MarshalIndent(v, "", " ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // copyTree copies a folder (a skill and its files), up to max bytes in all.

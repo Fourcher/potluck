@@ -42,6 +42,7 @@ type MCPTool struct {
 type mcpClient struct {
 	conn     ContConnector
 	mu       sync.Mutex
+	writeMu  sync.Mutex // serializes stdio writes without holding cl.mu across blocking I/O
 	cmd      *exec.Cmd
 	stdin    io.WriteCloser
 	pending  map[int64]chan json.RawMessage
@@ -86,10 +87,15 @@ func (m *mcpManager) client(c ContConnector) *mcpClient {
 	key := c.Name + "\x00" + c.Scope
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if cl, ok := m.clients[key]; ok && cl.dead == nil {
-		return cl
+	if cl, ok := m.clients[key]; ok {
+		cl.mu.Lock()
+		dead := cl.dead
+		cl.mu.Unlock()
+		if dead == nil {
+			return cl
+		}
 	}
-	cl := &mcpClient{conn: c, pending: map[int64]chan json.RawMessage{}}
+	cl := &mcpClient{conn: c, pending: map[int64]chan json.RawMessage{}, lastUse: time.Now()}
 	m.clients[key] = cl
 	return cl
 }
@@ -98,17 +104,21 @@ func (m *mcpManager) client(c ContConnector) *mcpClient {
 func (m *mcpManager) idleLoop() {
 	for {
 		time.Sleep(time.Minute)
+		var toClose []*mcpClient
 		m.mu.Lock()
 		for k, cl := range m.clients {
 			cl.mu.Lock()
-			idle := time.Since(cl.lastUse) > 10*time.Minute && cl.busy.Load() == 0
+			idle := !cl.lastUse.IsZero() && time.Since(cl.lastUse) > 10*time.Minute && cl.busy.Load() == 0
 			cl.mu.Unlock()
 			if idle {
-				cl.close(errors.New("stopped after ten minutes unused"))
+				toClose = append(toClose, cl)
 				delete(m.clients, k)
 			}
 		}
 		m.mu.Unlock()
+		for _, cl := range toClose {
+			cl.close(errors.New("stopped after ten minutes unused"))
+		}
 	}
 }
 
@@ -141,6 +151,7 @@ func (cl *mcpClient) start() error {
 	for k, v := range c.Env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
+	hideWindow(cmd)
 	ownGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -155,7 +166,9 @@ func (cl *mcpClient) start() error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("could not start %s (%s): %w", c.Name, c.Command, err)
 	}
+	cl.mu.Lock()
 	cl.cmd, cl.stdin = cmd, stdin
+	cl.mu.Unlock()
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 1<<20), 64<<20)
@@ -191,8 +204,29 @@ func (cl *mcpClient) deliver(line []byte) {
 		ID     *json.RawMessage `json:"id"`
 		Method string           `json:"method"`
 	}
-	if json.Unmarshal(line, &msg) != nil || msg.ID == nil || msg.Method != "" {
-		return // notifications and requests from the server are not needed here
+	if json.Unmarshal(line, &msg) != nil || msg.ID == nil {
+		return // notifications need no reply
+	}
+	if msg.Method != "" {
+		// Server-initiated JSON-RPC request: answer ping and reply Method not found to others
+		// so MCP servers never stall waiting for a response.
+		var reply []byte
+		if msg.Method == "ping" {
+			reply, _ = json.Marshal(map[string]any{"jsonrpc": "2.0", "id": *msg.ID, "result": map[string]any{}})
+		} else {
+			reply, _ = json.Marshal(map[string]any{"jsonrpc": "2.0", "id": *msg.ID, "error": map[string]any{"code": -32601, "message": "method not supported"}})
+		}
+		go func(b []byte) {
+			cl.mu.Lock()
+			in := cl.stdin
+			cl.mu.Unlock()
+			if in != nil {
+				cl.writeMu.Lock()
+				_, _ = in.Write(append(b, '\n'))
+				cl.writeMu.Unlock()
+			}
+		}(reply)
+		return
 	}
 	var id int64
 	if json.Unmarshal(*msg.ID, &id) != nil {
@@ -228,12 +262,25 @@ func (cl *mcpClient) call(ctx context.Context, method string, params any) (json.
 		ch := make(chan json.RawMessage, 1)
 		cl.mu.Lock()
 		if cl.dead != nil {
+			err := cl.dead
 			cl.mu.Unlock()
-			return nil, cl.dead
+			return nil, err
+		}
+		in := cl.stdin
+		if in == nil {
+			cl.mu.Unlock()
+			return nil, errors.New("connector not started")
 		}
 		cl.pending[id] = ch
-		_, err := cl.stdin.Write(append(req, '\n'))
 		cl.mu.Unlock()
+		defer func() {
+			cl.mu.Lock()
+			delete(cl.pending, id)
+			cl.mu.Unlock()
+		}()
+		cl.writeMu.Lock()
+		_, err := in.Write(append(req, '\n'))
+		cl.writeMu.Unlock()
 		if err != nil {
 			return nil, err
 		}
@@ -268,13 +315,18 @@ func (cl *mcpClient) call(ctx context.Context, method string, params any) (json.
 func (cl *mcpClient) notify(method string) {
 	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method})
 	if cl.conn.Kind == "mcp-http" {
-		_, _ = cl.httpPost(context.Background(), b)
+		if res, err := cl.httpPost(context.Background(), b); err == nil && res != nil {
+			_ = res.Body.Close()
+		}
 		return
 	}
 	cl.mu.Lock()
-	defer cl.mu.Unlock()
-	if cl.stdin != nil {
-		_, _ = cl.stdin.Write(append(b, '\n'))
+	in := cl.stdin
+	cl.mu.Unlock()
+	if in != nil {
+		cl.writeMu.Lock()
+		_, _ = in.Write(append(b, '\n'))
+		cl.writeMu.Unlock()
 	}
 }
 
@@ -288,8 +340,11 @@ func (cl *mcpClient) httpPost(ctx context.Context, body []byte) (*http.Response,
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("MCP-Protocol-Version", mcpProtocol)
-	if cl.session != "" {
-		req.Header.Set("Mcp-Session-Id", cl.session)
+	cl.mu.Lock()
+	sess := cl.session
+	cl.mu.Unlock()
+	if sess != "" {
+		req.Header.Set("Mcp-Session-Id", sess)
 	}
 	for k, v := range cl.conn.Env { // remote connectors keep their headers here, e.g. Authorization
 		if strings.HasPrefix(k, "header:") {
@@ -306,7 +361,15 @@ func (cl *mcpClient) httpCall(ctx context.Context, body []byte, id int64) (json.
 	}
 	defer res.Body.Close()
 	if s := res.Header.Get("Mcp-Session-Id"); s != "" {
+		cl.mu.Lock()
 		cl.session = s
+		cl.mu.Unlock()
+	}
+	if res.StatusCode == http.StatusNotFound {
+		cl.mu.Lock()
+		cl.session = ""
+		cl.initDone = false
+		cl.mu.Unlock()
 	}
 	if res.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 2000))
@@ -314,16 +377,39 @@ func (cl *mcpClient) httpCall(ctx context.Context, body []byte, id int64) (json.
 	}
 	if strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
 		sc := bufio.NewScanner(res.Body)
-		sc.Buffer(make([]byte, 1<<20), 64<<20)
-		for sc.Scan() {
-			if data, ok := strings.CutPrefix(sc.Text(), "data:"); ok {
-				var m struct {
-					ID json.RawMessage `json:"id"`
-				}
-				if json.Unmarshal([]byte(data), &m) == nil && string(m.ID) == fmt.Sprint(id) {
-					return json.RawMessage(strings.TrimSpace(data)), nil
+		sc.Buffer(make([]byte, 64<<10), 64<<20)
+		var eventData []string
+		checkEvent := func() (json.RawMessage, bool) {
+			if len(eventData) == 0 {
+				return nil, false
+			}
+			joined := strings.TrimSpace(strings.Join(eventData, "\n"))
+			eventData = eventData[:0]
+			var m struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if json.Unmarshal([]byte(joined), &m) == nil {
+				var got int64
+				if json.Unmarshal(m.ID, &got) == nil && got == id {
+					return json.RawMessage(joined), true
 				}
 			}
+			return nil, false
+		}
+		for sc.Scan() {
+			line := sc.Text()
+			if line == "" {
+				if raw, ok := checkEvent(); ok {
+					return raw, nil
+				}
+				continue
+			}
+			if data, ok := strings.CutPrefix(line, "data:"); ok {
+				eventData = append(eventData, strings.TrimSpace(data))
+			}
+		}
+		if raw, ok := checkEvent(); ok {
+			return raw, nil
 		}
 		return nil, fmt.Errorf("%s closed the stream without answering", cl.conn.Name)
 	}
@@ -466,6 +552,9 @@ func (cl *mcpClient) callTool(ctx context.Context, name string, args json.RawMes
 	}
 	out := strings.Join(parts, "\n")
 	if res.IsError {
+		if strings.TrimSpace(out) == "" {
+			out = cl.conn.Name + " reported an error"
+		}
 		return "", errors.New(out)
 	}
 	return out, nil

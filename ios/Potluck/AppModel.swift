@@ -49,6 +49,11 @@ final class AppModel {
     /// Questions tasks are waiting on (Potluck's sessions), refreshed with the status.
     var questions: [TaskQuestion] = []
     var models: [ModelEntry] = []
+    /// Optional model ID when chatting with a Crew member or external AI setup (e.g. "crew:..." or "ext:...").
+    var selectedModelID: String?
+    var selectedModelTitle: String?
+    /// Pending task ID to open when the user taps a POTLUCK_DONE notification.
+    var openTaskID: String?
 
     // Chats, kept on this phone only
     var chats: [Conversation] = []
@@ -59,15 +64,29 @@ final class AppModel {
     private var sendTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
+    private var pendingPushToken: String?
+    private var registeredPushToken: String?
 
     init() {
         think = UserDefaults.standard.bool(forKey: "think")
-        if let d = UserDefaults.standard.data(forKey: "computer"), let c = try? JSONDecoder().decode(Computer.self, from: d),
-           let key = Keychain.load(account: c.id) {
-            computer = c
-            client = PotluckClient(computer: c, key: key)
-        }
+        loadSavedComputer()
         loadChats()
+    }
+
+    private func loadSavedComputer() {
+        guard computer == nil,
+              let d = UserDefaults.standard.data(forKey: "computer"),
+              let c = try? JSONDecoder().decode(Computer.self, from: d),
+              let key = Keychain.load(account: c.id) else { return }
+        computer = c
+        client = PotluckClient(computer: c, key: key)
+    }
+
+    /// Re-checks Keychain when returning to foreground (handles pre-unlock background launch).
+    func ensureComputerLoaded() {
+        if computer == nil {
+            loadSavedComputer()
+        }
     }
 
     var current: Conversation? {
@@ -78,15 +97,19 @@ final class AppModel {
 
     func pair(_ code: PairingCode) async throws {
         let (c, key) = try await PotluckClient.pair(code, phoneName: UIDevice.current.name)
-        if let old = computer { Keychain.delete(account: old.id) }
-        Keychain.save(key, account: c.id)
+        try Keychain.save(key, account: c.id)
+        if let old = computer, old.id != c.id { Keychain.delete(account: old.id) }
         UserDefaults.standard.set(try JSONEncoder().encode(c), forKey: "computer")
         client?.close()
         computer = c
         client = PotluckClient(computer: c, key: key)
         notPaired = false
+        selectedModelID = nil
+        selectedModelTitle = nil
+        registeredPushToken = nil
         link = .connecting
         startPolling()
+        if let tok = pendingPushToken { registerPush(token: tok) }
     }
 
     /// Try Potluck without a computer: a clearly labelled demo that explains how it works.
@@ -96,6 +119,8 @@ final class AppModel {
         computer = c
         client = PotluckClient(computer: c, key: "")
         notPaired = false
+        selectedModelID = nil
+        selectedModelTitle = nil
         link = .connecting
         startPolling()
     }
@@ -105,13 +130,19 @@ final class AppModel {
     func forget() {
         stop()
         pollTask?.cancel()
+        pollTask = nil
         if let c = computer { Keychain.delete(account: c.id) }
         UserDefaults.standard.removeObject(forKey: "computer")
         client?.close()
         client = nil
         computer = nil
         state = nil
+        questions = []
         models = []
+        notPaired = false
+        selectedModelID = nil
+        selectedModelTitle = nil
+        registeredPushToken = nil
     }
 
     // MARK: status
@@ -130,6 +161,9 @@ final class AppModel {
                         _ = try await client.connect()
                         connected = true
                         self.saveLastAddr()
+                        if let tok = self.pendingPushToken, tok != self.registeredPushToken {
+                            self.registerPush(token: tok)
+                        }
                     }
                     let s = try await client.state()
                     if s != self.state { self.state = s }
@@ -161,9 +195,10 @@ final class AppModel {
     }
 
     /// Answers from a notification button, when the app may not even be open. The phone may
-    /// just be waking up its network, so it tries a few times. It returns whether the answer
-    /// reached the computer; if not, the question stays, so it can be answered again.
+    /// just be waking up its network or moving between Wi-Fi and Tailscale, so it fails over
+    /// addresses and tries a few times.
     func answer(session: String, question: String, text: String) async -> Bool {
+        ensureComputerLoaded()
         guard let client else { return false }
         for wait in [0, 2, 5] {
             if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
@@ -172,7 +207,12 @@ final class AppModel {
                 try await client.answer(session: session, question: question, answer: text)
                 questions.removeAll { $0.id == question }
                 return true
+            } catch PotluckError.notPaired {
+                notPaired = true
+                return false
             } catch {
+                // Fail over to another address (e.g. Tailscale) on transport failure.
+                client.addr = nil
                 continue
             }
         }
@@ -180,10 +220,22 @@ final class AppModel {
     }
 
     func registerPush(token: String) {
+        pendingPushToken = token
+        guard token != registeredPushToken, let client, !isDemo else { return }
         let dev = Self.pushIsDevelopment
-        Task {
-            if client?.addr == nil { _ = try? await client?.connect() }
-            try? await client?.registerPush(token: token, development: dev)
+        Task { [weak self] in
+            do {
+                if client.addr == nil { _ = try await client.connect() }
+                try await client.registerPush(token: token, development: dev)
+                self?.registeredPushToken = token
+            } catch {
+                // Retry once after reconnecting across addresses (Wi-Fi <-> Tailscale).
+                client.addr = nil
+                if (try? await client.connect()) != nil,
+                   (try? await client.registerPush(token: token, development: dev)) != nil {
+                    self?.registeredPushToken = token
+                }
+            }
         }
     }
 
@@ -217,7 +269,14 @@ final class AppModel {
 
     func switchTo(_ m: ModelEntry) async throws {
         guard let client else { return }
-        try await client.switchModel(m, ctx: max(state?.ctx ?? 8192, 8192))
+        if m.node.hasPrefix("ext:") || m.node.hasPrefix("crew:") {
+            selectedModelID = m.file
+            selectedModelTitle = "\(m.nodeName): \(m.title)"
+            return
+        }
+        selectedModelID = nil
+        selectedModelTitle = nil
+        try await client.switchModel(m, ctx: 0)
         refreshNow()
     }
 
@@ -284,21 +343,43 @@ final class AppModel {
         update(id) { $0.messages.append(reply) }
         streaming = id
         let think = self.think
+        let chosenModel = self.selectedModelID
         sendTask = Task { [weak self] in
+            var pendingContent = ""
+            var pendingReasoning = ""
+            var lastFlush = ContinuousClock.now
+            let flush: @MainActor () -> Void = { [weak self] in
+                guard let self, !pendingContent.isEmpty || !pendingReasoning.isEmpty else { return }
+                let addC = pendingContent, addR = pendingReasoning
+                pendingContent = ""; pendingReasoning = ""
+                self.update(id) { c in
+                    guard let i = c.messages.lastIndex(where: { $0.id == reply.id }) else { return }
+                    c.messages[i].reasoning += addR
+                    c.messages[i].content += addC
+                }
+                lastFlush = .now
+            }
             do {
-                for try await ev in client.chat(messages: history, think: think) {
+                for try await ev in client.chat(messages: history, think: think, model: chosenModel) {
                     guard let self else { return }
-                    self.update(id) { c in
-                        guard let i = c.messages.lastIndex(where: { $0.id == reply.id }) else { return }
-                        switch ev {
-                        case .reasoning(let r): c.messages[i].reasoning += r
-                        case .content(let t): c.messages[i].content += t
-                        case .stats(let s): c.messages[i].stats = s
+                    switch ev {
+                    case .reasoning(let r): pendingReasoning += r
+                    case .content(let t): pendingContent += t
+                    case .stats(let s):
+                        flush()
+                        self.update(id) { c in
+                            if let i = c.messages.lastIndex(where: { $0.id == reply.id }) { c.messages[i].stats = s }
                         }
                     }
+                    if ContinuousClock.now - lastFlush >= .milliseconds(50) {
+                        flush()
+                    }
                 }
+                flush()
             } catch is CancellationError {
+                flush()
             } catch {
+                flush()
                 self?.update(id) { c in
                     if let i = c.messages.lastIndex(where: { $0.id == reply.id }) { c.messages[i].error = error.localizedDescription }
                 }
@@ -310,7 +391,7 @@ final class AppModel {
                     c.messages[i].error = "Stopped."
                 }
             }
-            self.streaming = nil
+            if self.streaming == id { self.streaming = nil }
             self.scheduleSave()
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
@@ -371,6 +452,24 @@ final class AppModel {
 
     /// Reads the saved chats if they could not be read at launch (the app is now open).
     func ensureChatsLoaded() { if !chatsLoaded { readSavedChats() } }
+
+    /// Writes chats immediately under a short iOS background task assertion (used when backgrounding).
+    func saveNow() {
+        if !chatsLoaded { readSavedChats() }
+        guard chatsLoaded else { return }
+        saveTask?.cancel()
+        saveTask = nil
+        let snapshot = chats.filter { !$0.messages.isEmpty }
+        let url = chatsURL
+        var bgID: UIBackgroundTaskIdentifier = .invalid
+        bgID = UIApplication.shared.beginBackgroundTask(withName: "SaveChats") {
+            if bgID != .invalid { UIApplication.shared.endBackgroundTask(bgID); bgID = .invalid }
+        }
+        if let d = try? JSONEncoder().encode(snapshot) {
+            try? d.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+        if bgID != .invalid { UIApplication.shared.endBackgroundTask(bgID); bgID = .invalid }
+    }
 
     func scheduleSave() {
         if !chatsLoaded { readSavedChats() }

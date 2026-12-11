@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -38,10 +39,13 @@ func (h *Host) shareKey() string {
 	return k
 }
 
-// RotateShareKey replaces the key: every device and app using the old one is locked out.
+// RotateShareKey replaces the key atomically: every device and app using the old one is locked out.
 func (h *Host) RotateShareKey() string {
-	h.cfg.Update(func(c *Config) { c.ShareKey = "" })
-	return h.shareKey()
+	b := make([]byte, 18)
+	_, _ = rand.Read(b)
+	k := "pl-" + hex.EncodeToString(b)
+	h.cfg.Update(func(c *Config) { c.ShareKey = k })
+	return k
 }
 
 // shareURLs: where other devices reach Potluck, best first.
@@ -74,7 +78,7 @@ func (h *Host) applyNetShare() {
 		if err != nil {
 			return nil, err
 		}
-		srv := &http.Server{Handler: h.shareHandler(), ReadHeaderTimeout: 20 * time.Second}
+		srv := &http.Server{Handler: h.shareHandler(), ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 120 * time.Second}
 		go func() { _ = srv.Serve(ln) }()
 		return srv, nil
 	})
@@ -135,7 +139,13 @@ func (h *Host) shareHandler() http.Handler {
 				// request from an app (a POST) would lose its body to a redirect: let it
 				// through with the key it brought.
 				if r.Method == http.MethodGet || r.Method == http.MethodHead {
-					http.Redirect(w, r, r.URL.String(), http.StatusSeeOther)
+					// Sanitize redirect path so protocol-relative URLs like //evil.com cannot open-redirect.
+					cleanPath := path.Clean("/" + strings.TrimLeft(r.URL.Path, "/\\"))
+					target := cleanPath
+					if r.URL.RawQuery != "" {
+						target += "?" + r.URL.RawQuery
+					}
+					http.Redirect(w, r, target, http.StatusSeeOther)
 					return
 				}
 				r.Header.Set("Authorization", "Bearer "+k)

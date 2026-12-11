@@ -23,30 +23,40 @@ struct WelcomeView: View {
                 }
             }
             Divider()
-            if !engine.checked {
-                HStack { ProgressView().controlSize(.small); Text("Starting Potluck…") }
-                if !engine.problem.isEmpty { Text(engine.problem).foregroundStyle(.red) }
-            } else if engine.role.isEmpty {
-                chooseRole
-            } else if engine.role == "helper" {
-                helperStatus
-            } else {
-                firstModel
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !engine.checked {
+                        HStack { ProgressView().controlSize(.small); Text("Starting Potluck…") }
+                        if !engine.problem.isEmpty { Text(engine.problem).foregroundStyle(.red) }
+                    } else if engine.role.isEmpty {
+                        chooseRole
+                    } else if engine.role == "helper" {
+                        helperStatus
+                    } else {
+                        firstModel
+                    }
+                    if !error.isEmpty { Text(error).foregroundStyle(.red).font(.callout) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if !error.isEmpty { Text(error).foregroundStyle(.red).font(.callout) }
-            Spacer(minLength: 0)
-            if engine.checked, !engine.role.isEmpty {
+            if engine.checked, !engine.role.isEmpty, engine.role != "helper" {
                 Divider()
                 HStack(spacing: 8) {
                     Image(systemName: "sparkles").foregroundStyle(Color.accentColor)
                     TextField("Or just ask Potluck: \"set up my other computers\", \"use my D drive\"…", text: $ask)
                         .textFieldStyle(.roundedBorder)
-                        .onSubmit { let t = ask; ask = ""; helper.send(t); openWindow(id: "helper") }
+                        .onSubmit {
+                            let t = ask.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !t.isEmpty else { return }
+                            ask = ""
+                            helper.send(t)
+                            openWindow(id: "helper")
+                        }
                 }
             }
         }
         .padding(28)
-        .frame(width: 640, height: 470)
+        .frame(minWidth: 620, idealWidth: 640, minHeight: 460, idealHeight: 500)
     }
 
     // Step 1: what is this computer for?
@@ -192,32 +202,37 @@ enum MoveToApplications {
         a.addButton(withTitle: "Not now")
         a.showsSuppressionButton = true
         a.suppressionButton?.title = "Don't ask again"
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         let r = a.runModal()
         if a.suppressionButton?.state == .on { UserDefaults.standard.set(true, forKey: "noMoveOffer") }
         guard r == .alertFirstButtonReturn else { return }
         let dest = URL(fileURLWithPath: "/Applications/Potluck.app")
-        let fm = FileManager.default
-        do {
-            if fm.fileExists(atPath: dest.path) {
-                try fm.trashItem(at: dest, resultingItemURL: nil)
+        Task {
+            do {
+                try await Task.detached {
+                    let fm = FileManager.default
+                    if fm.fileExists(atPath: dest.path) {
+                        try fm.trashItem(at: dest, resultingItemURL: nil)
+                    }
+                    try fm.copyItem(at: here, to: dest)
+                    // The copy is the one the person chose to keep: open it as an ordinary app.
+                    let x = Process()
+                    x.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+                    x.arguments = ["-dr", "com.apple.quarantine", dest.path]
+                    try? x.run(); x.waitUntilExit()
+                }.value
+                let pid = ProcessInfo.processInfo.processIdentifier
+                let relaunch = Process()
+                relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+                relaunch.arguments = ["-c", "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done; /usr/bin/open \"$2\"", "relaunch", String(pid), dest.path]
+                try relaunch.run()
+                NSApp.terminate(nil)
+            } catch {
+                let e = NSAlert()
+                e.messageText = "Potluck could not move itself"
+                e.informativeText = "Drag Potluck into the Applications folder yourself. (\(error.localizedDescription))"
+                e.runModal()
             }
-            try fm.copyItem(at: here, to: dest)
-            // The copy is the one the person chose to keep: open it as an ordinary app.
-            let x = Process()
-            x.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-            x.arguments = ["-dr", "com.apple.quarantine", dest.path]
-            try? x.run(); x.waitUntilExit()
-            let relaunch = Process()
-            relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-            relaunch.arguments = ["-c", "sleep 1; /usr/bin/open \"\(dest.path)\""]
-            try relaunch.run()
-            NSApp.terminate(nil)
-        } catch {
-            let e = NSAlert()
-            e.messageText = "Potluck could not move itself"
-            e.informativeText = "Drag Potluck into the Applications folder yourself. (\(error.localizedDescription))"
-            e.runModal()
         }
     }
 }

@@ -37,7 +37,9 @@ final class PotluckEngine {
     static let chatURL = URL(string: "http://127.0.0.1:7720/")!
 
     private var process: Process?
-    private var timer: Timer?
+    private var pollTask: Task<Void, Never>?
+    private var isStarting = false
+    private var paused = false
     var onNewQuestion: ((Question) -> Void)?
     private var seenQuestions = Set<String>()
 
@@ -50,21 +52,38 @@ final class PotluckEngine {
     var binary: URL? { Bundle.main.url(forResource: "potluck", withExtension: nil) }
 
     func begin() {
+        paused = false
         Task { await ensureRunning() }
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.refresh() }
+        startPolling()
+    }
+
+    private func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, let self, !self.paused else { break }
+                await self.refresh()
+            }
         }
     }
 
     /// Starts Potluck if nothing answers on this computer yet.
     func ensureRunning() async {
+        guard !isStarting else { return }
+        isStarting = true
+        paused = false
+        defer { isStarting = false }
         if await ping() {
             await refresh()
             // A Potluck program of another version is still answering (left by an update, or
             // by a copy of the app installed by hand): end it and start this app's own, or the
             // panel, the chat and every server change stay on the old version.
             let mine = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-            guard !version.isEmpty, !mine.isEmpty, version != mine else { return }
+            guard !version.isEmpty, !mine.isEmpty, version != mine else {
+                if pollTask == nil || pollTask?.isCancelled == true { startPolling() }
+                return
+            }
             _ = try? await post(Self.panelURL.appendingPathComponent("api/quit"), [:])
             for _ in 0..<40 {
                 try? await Task.sleep(for: .milliseconds(250))
@@ -79,7 +98,12 @@ final class PotluckEngine {
         try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         if let h = try? FileHandle(forWritingTo: logURL) { p.standardOutput = h; p.standardError = h }
-        p.terminationHandler = { [weak self] _ in Task { @MainActor in self?.process = nil } }
+        p.terminationHandler = { [weak self, weak p] _ in
+            Task { @MainActor in
+                guard let self, let p, self.process === p else { return }
+                self.process = nil
+            }
+        }
         do {
             try p.run()
             process = p
@@ -89,17 +113,33 @@ final class PotluckEngine {
             return
         }
         for _ in 0..<40 {
+            if !p.isRunning {
+                let tail = (try? String(contentsOf: logURL, encoding: .utf8))?
+                    .split(whereSeparator: \.isNewline).suffix(3).joined(separator: " ") ?? ""
+                problem = tail.isEmpty ? "Potluck stopped right after starting." : "Potluck stopped: \(tail)"
+                break
+            }
             try? await Task.sleep(for: .milliseconds(250))
             if await ping() { break }
         }
         await refresh()
+        if pollTask == nil || pollTask?.isCancelled == true { startPolling() }
     }
 
     /// Stops Potluck on this computer (the models on the other computers stop with it).
     func shutDown() async {
-        _ = try? await post(Self.panelURL.appendingPathComponent("api/quit"), [:])
-        try? await Task.sleep(for: .milliseconds(800))
-        process?.terminate()
+        paused = true
+        pollTask?.cancel()
+        pollTask = nil
+        _ = try? await post(Self.panelURL.appendingPathComponent("api/quit"), [:], timeout: 3)
+        let p = process
+        for _ in 0..<12 {
+            if p == nil || p?.isRunning == false { break }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        if let p, p.isRunning {
+            p.terminate()
+        }
         process = nil
         running = false
     }
@@ -111,9 +151,15 @@ final class PotluckEngine {
         guard let s = try? await getJSON(Self.panelURL.appendingPathComponent("api/state")),
               let main = s["main"] as? [String: Any] else { return }
         let cluster = main["cluster"] as? [String: Any]
-        guard var m = (cluster?["model"] as? [String: Any]) ?? (main["lastModel"] as? [String: Any]) else { return }
-        m["ctx"] = (main["lastCtx"] as? Int) ?? 16384
-        m["solo"] = ""
+        guard var m = (cluster?["model"] as? [String: Any]) ?? (main["asleep"] as? [String: Any]) ?? (main["lastModel"] as? [String: Any]) else { return }
+        m["ctx"] = (main["lastCtx"] as? Int) ?? 0
+        var solo = ""
+        if let plan = cluster?["plan"] as? [String: Any], let head = plan["head"] as? String {
+            if (plan["magnitude"] as? Bool) == true { solo = "magnitude:" + head }
+            else if (plan["stream"] as? Bool) == true { solo = "stream:" + head }
+            else if (plan["solo"] as? Bool) == true { solo = head }
+        }
+        m["solo"] = solo
         _ = try? await post(Self.panelURL.appendingPathComponent("api/start"), m)
     }
 
@@ -184,10 +230,12 @@ final class PotluckEngine {
            let data = try? JSONSerialization.data(withJSONObject: list),
            let qs = try? JSONDecoder().decode([Question].self, from: data) {
             waiting = qs
+            let activeIDs = Set(qs.map(\.id))
             for q in qs where !seenQuestions.contains(q.id) {
                 seenQuestions.insert(q.id)
                 onNewQuestion?(q)
             }
+            seenQuestions.formIntersection(activeIDs)
         }
     }
 
@@ -210,6 +258,13 @@ final class PotluckEngine {
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.setValue("1", forHTTPHeaderField: "X-Potluck") // Potluck's own pages and apps send this
         r.httpBody = try JSONSerialization.data(withJSONObject: body)
-        return try await URLSession.shared.data(for: r).0
+        let (d, resp) = try await URLSession.shared.data(for: r)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+        if code >= 400 {
+            let msg = ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?["error"] as? String
+                ?? HTTPURLResponse.localizedString(forStatusCode: code)
+            throw NSError(domain: "Potluck", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        return d
     }
 }

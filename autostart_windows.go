@@ -45,8 +45,34 @@ func setAutostart(on bool, dir string) error {
 	}
 	line := `"` + exe + `"`
 	for _, a := range autostartArgs(dir) {
-		if strings.ContainsAny(a, " \t") {
-			a = `"` + a + `"`
+		if strings.ContainsAny(a, " \t\"") {
+			// Escape trailing backslashes before the closing quote per Windows argv rules.
+			var b strings.Builder
+			b.WriteByte('"')
+			bs := 0
+			for i := 0; i < len(a); i++ {
+				switch a[i] {
+				case '\\':
+					bs++
+				case '"':
+					for j := 0; j < bs*2+1; j++ {
+						b.WriteByte('\\')
+					}
+					b.WriteByte('"')
+					bs = 0
+				default:
+					for j := 0; j < bs; j++ {
+						b.WriteByte('\\')
+					}
+					bs = 0
+					b.WriteByte(a[i])
+				}
+			}
+			for j := 0; j < bs*2; j++ {
+				b.WriteByte('\\')
+			}
+			b.WriteByte('"')
+			a = b.String()
 		}
 		line += " " + a
 	}

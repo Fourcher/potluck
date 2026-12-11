@@ -190,6 +190,8 @@ func TestPirateDownloadAtomicPartCleanup(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
+	allowPrivateWebSeeds = true
+	t.Cleanup(func() { allowPrivateWebSeeds = false })
 	h := &Host{a: &Agent{dir: dir}, cfg: loadConfig(dir)}
 	magnet := "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=broken-model.gguf&ws=" + url.QueryEscape(srv.URL+"/broken-model.gguf")
 	// Force no BT client in PATH so we test pure web-seed failure cleanup.

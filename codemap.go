@@ -341,17 +341,18 @@ func codeDefinition(root, name string, max int) (string, error) {
 		}
 		hits = hits[:20]
 	}
+	limited := max > 0
 	left := max
 	for _, h := range hits {
-		if left > 0 && left < 20 {
+		if limited && left < 20 {
 			fmt.Fprintf(&sb, "\n%s %s in %s (lines %d-%d): not shown, to fit the model's memory; read it with read_file.\n", h.Kind, h.Name, h.File, h.Line, h.End)
 			continue
 		}
 		n := h.End - h.Line + 1
-		if left > 0 && n > left {
+		if limited && n > left {
 			n = left
 		}
-		if left > 0 {
+		if limited {
 			left -= n
 		}
 		code, err := projectFS(FSReq{Op: "read", Root: root, Path: h.File, Start: h.Line, Max: n})
@@ -385,6 +386,7 @@ func codeReferences(root, name string) (string, error) {
 	}
 	var hits []hit
 	total := 0
+	scanBuf := make([]byte, 64<<10)
 	for _, rel := range files {
 		if !codeExts[strings.ToLower(filepath.Ext(rel))] {
 			continue
@@ -398,7 +400,7 @@ func codeReferences(root, name string) (string, error) {
 			continue
 		}
 		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 1<<20), 1<<20)
+		sc.Buffer(scanBuf, 1<<20)
 		for n := 1; sc.Scan(); n++ {
 			line := sc.Text()
 			if !re.MatchString(line) {

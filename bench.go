@@ -69,8 +69,12 @@ func runBenchmark(info NodeInfo, dataDir string) Profile {
 	if g := info.usableGPU(); g != nil {
 		p.GPU = g.Name
 	}
-	p.MemGBs1 = memReadSpeed(1, info.RAMTotal, 1500*time.Millisecond)
-	p.MemGBs = memReadSpeed(runtime.NumCPU(), info.RAMTotal, 2500*time.Millisecond)
+	memCap := info.RAMTotal
+	if info.RAMAvail > 0 && (memCap == 0 || info.RAMAvail < memCap) {
+		memCap = info.RAMAvail
+	}
+	p.MemGBs1 = memReadSpeed(1, memCap, 1500*time.Millisecond)
+	p.MemGBs = memReadSpeed(runtime.NumCPU(), memCap, 2500*time.Millisecond)
 	p.DiskMBs, p.DiskNote = diskReadSpeed(filepath.Join(dataDir, "models"), info.RAMAvail, 4*time.Second)
 	p.Seconds = math.Round(time.Since(start).Seconds()*10) / 10
 	return p
@@ -276,7 +280,9 @@ func bytesPerWord(file string, size int64) int64 {
 	return size
 }
 
-func isIQuant(file string) bool { return regexp.MustCompile(`(?i)[-.]IQ[123]`).MatchString(file) }
+var iQuantRe = regexp.MustCompile(`(?i)[-.]IQ[123]`)
+
+func isIQuant(file string) bool { return iQuantRe.MatchString(file) }
 
 // cardSaving is the share of each word's time a computer's own graphics card saves by
 // holding the part of a mixture-of-experts model that every word uses (Potluck's layout for
@@ -403,6 +409,9 @@ func estimateFile(f StoreFile, nodes []PlanNode, profiles map[string]*Profile) [
 			}
 			// The part of each word's reads that misses memory comes from the drive.
 			mem := float64(n.CPUBytes)
+			if n.Unified && n.GPUBytes > 0 {
+				mem = float64(n.GPUBytes)
+			}
 			miss := 1 - mem/float64(f.Size)
 			if miss < 0.1 {
 				miss = 0.1

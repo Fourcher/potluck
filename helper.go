@@ -167,7 +167,12 @@ func (h *Host) startHelper(gen int) error {
 	h.helperMu.Unlock()
 	h.helperNote("Getting the AI engine ready on " + name)
 	h.mu.Lock()
-	ni := h.nodes[node].Info
+	nd := h.nodes[node]
+	if nd == nil {
+		h.mu.Unlock()
+		return errors.New("that computer was removed")
+	}
+	ni := nd.Info
 	h.mu.Unlock()
 	spec, err := h.runtimeSpec(ni, true)
 	if err != nil {
@@ -250,7 +255,10 @@ func (h *Host) helperLoop() {
 				h.helperMu.Unlock()
 			}
 		}
-		if i%4 == 0 && !h.cfg.Get().HelperOff && time.Now().After(restAfterGuard) {
+		h.mu.Lock()
+		yielded := h.yielded
+		h.mu.Unlock()
+		if !yielded && i%4 == 0 && !h.cfg.Get().HelperOff && time.Now().After(restAfterGuard) {
 			if p := h.HelperStatus().Phase; p == "off" {
 				h.EnsureHelper()
 			}
@@ -266,7 +274,10 @@ func (h *Host) StopHelper() {
 	h.helper = helperState{Phase: "off"}
 	h.helperGen++ // a setup still running stops at its next step
 	h.helperMu.Unlock()
-	h.stopHelperEngines(node)
+	h.stopHelperEngines("")
+	if node != "" {
+		_ = h.call(node, "stop_aux", nil, nil, 20*time.Second)
+	}
 }
 
 // stopHelperEngines stops the helper's engine on every connected computer except keep. An
@@ -284,9 +295,6 @@ func (h *Host) stopHelperEngines(keep string) {
 	h.mu.Unlock()
 	for _, id := range ids {
 		_ = h.call(id, "stop_aux", nil, nil, 20*time.Second)
-	}
-	if keep != "" {
-		_ = h.call(keep, "stop_aux", nil, nil, 20*time.Second)
 	}
 }
 
@@ -356,12 +364,15 @@ func (h *Host) helperRoute(w http.ResponseWriter, r *http.Request, shared bool) 
 // proxyAux passes a request to an extra engine (the helper or a crew member) on a computer.
 func (h *Host) proxyAux(w http.ResponseWriter, r *http.Request, node, target string, onFail func()) {
 	u, _ := url.Parse("http://aux.invalid")
-	rp := httputil.NewSingleHostReverseProxy(u)
-	rp.Transport = &http.Transport{
+	tr := &http.Transport{
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return h.openTunnel(node, target)
 		},
 	}
+	defer tr.CloseIdleConnections()
+	rp := httputil.NewSingleHostReverseProxy(u)
+	rp.Transport = tr
 	rp.FlushInterval = 50 * time.Millisecond
 	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
 		if onFail != nil {

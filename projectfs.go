@@ -48,13 +48,27 @@ func inRoot(root, rel string) (string, error) {
 	return inRoots(root, nil, false, rel)
 }
 
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
 // inRoots resolves a path inside root, or inside any configured extra directory, or anywhere
 // reachable when unrestricted (Policy.All) is enabled.
 func inRoots(root string, extra []string, unrestricted bool, rel string) (string, error) {
+	root = expandHome(strings.TrimSpace(root))
 	if root == "" || !filepath.IsAbs(root) {
 		return "", errors.New("which project? (an absolute folder path)")
 	}
 	root = filepath.Clean(root)
+	rel = expandHome(rel)
 	p := rel
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(root, rel)
@@ -65,7 +79,7 @@ func inRoots(root string, extra []string, unrestricted bool, rel string) (string
 			return true
 		}
 		check := func(dir string) bool {
-			dir = filepath.Clean(dir)
+			dir = filepath.Clean(expandHome(dir))
 			if real {
 				if r, err := filepath.EvalSymlinks(dir); err == nil {
 					dir = r
@@ -77,6 +91,7 @@ func inRoots(root string, extra []string, unrestricted bool, rel string) (string
 			return true
 		}
 		for _, ex := range extra {
+			ex = expandHome(strings.TrimSpace(ex))
 			if ex != "" && filepath.IsAbs(ex) && check(ex) {
 				return true
 			}
@@ -102,12 +117,23 @@ func inRoots(root string, extra []string, unrestricted bool, rel string) (string
 }
 
 func within(root, p string) bool {
+	if root == string(os.PathSeparator) {
+		return strings.HasPrefix(p, root)
+	}
 	return p == root || strings.HasPrefix(p, root+string(os.PathSeparator))
 }
 
-// realPath resolves every link in p. For a file not made yet, it resolves the nearest
-// folder that exists and adds the rest of the path back.
+// realPath resolves every link in p, including dangling symlinks whose final target does not
+// exist yet. For a missing path component that is not a symlink, it resolves the nearest
+// ancestor that exists and adds the rest of the path back.
 func realPath(p string) (string, error) {
+	return realPathHops(p, 0)
+}
+
+func realPathHops(p string, hops int) (string, error) {
+	if hops > 40 {
+		return "", errors.New("too many symbolic links")
+	}
 	rest := ""
 	for {
 		r, err := filepath.EvalSymlinks(p)
@@ -116,6 +142,25 @@ func realPath(p string) (string, error) {
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			return "", err
+		}
+		// EvalSymlinks returns ErrNotExist for a dangling symlink even though the link entry
+		// itself exists. Follow the link target so writes cannot escape the project root.
+		if fi, lerr := os.Lstat(p); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			target, rerr := os.Readlink(p)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(p), target)
+			}
+			resolved, rerr := realPathHops(filepath.Clean(target), hops+1)
+			if rerr != nil {
+				return "", rerr
+			}
+			if rest != "" {
+				return filepath.Join(resolved, rest), nil
+			}
+			return resolved, nil
 		}
 		parent := filepath.Dir(p)
 		if parent == p {
@@ -290,6 +335,7 @@ func projectFS(in FSReq) (string, error) {
 			}
 		}
 		var hits []string
+		scanBuf := make([]byte, 64<<10)
 		for _, rel := range files {
 			if len(hits) >= 2000 {
 				break
@@ -299,7 +345,7 @@ func projectFS(in FSReq) (string, error) {
 				continue
 			}
 			sc := bufio.NewScanner(f)
-			sc.Buffer(make([]byte, 1<<20), 1<<20)
+			sc.Buffer(scanBuf, 1<<20)
 			for n := 1; sc.Scan(); n++ {
 				line := sc.Text()
 				if n == 1 && !isText([]byte(line)) {
@@ -364,8 +410,11 @@ func projectFS(in FSReq) (string, error) {
 		} else {
 			s = strings.Replace(s, in.Old, in.New, 1)
 		}
-		st, _ := os.Stat(p)
-		if err := os.WriteFile(p, []byte(s), st.Mode().Perm()); err != nil {
+		mode := os.FileMode(0o644)
+		if st, err := os.Stat(p); err == nil {
+			mode = st.Mode().Perm()
+		}
+		if err := os.WriteFile(p, []byte(s), mode); err != nil {
 			return "", err
 		}
 		count := 1
@@ -390,7 +439,7 @@ type ProjectInfo struct {
 }
 
 func projectInfo(data, root string) (ProjectInfo, error) {
-	root = filepath.Clean(root)
+	root = filepath.Clean(expandHome(strings.TrimSpace(root)))
 	st, err := os.Stat(root)
 	if err != nil || !st.IsDir() {
 		return ProjectInfo{}, fmt.Errorf("%s is not a folder on this computer", root)

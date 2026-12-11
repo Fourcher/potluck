@@ -10,8 +10,10 @@
 # through the macOS firewall, but still triggers the "unidentified developer" warning.
 set -e
 cd "$(dirname "$0")"
-VERSION="${1:-1.10.0}"
+DEFAULT_VER="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
+VERSION="${1:-${DEFAULT_VER:-1.14.0}}"
 mkdir -p dist
+rm -f dist/Potluck-mac.dmg dist/Potluck-*-mac.zip
 for t in windows/amd64 windows/arm64 darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
   os=${t%/*}; arch=${t#*/}; out="dist/potluck-$os-$arch"; [ "$os" = windows ] && out="$out.exe"
   GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "$out" .
@@ -34,7 +36,11 @@ if [ "$(uname -s)" = Darwin ] && command -v codesign >/dev/null 2>&1; then
   ID="${POTLUCK_SIGN_ID:--}"
   # Go signs Apple Silicon programs itself but leaves Intel ones unsigned, and macOS will not
   # honour a firewall permission for unsigned code.
-  codesign -s "$ID" -f dist/potluck-darwin-amd64 dist/potluck-darwin-arm64 2>/dev/null
+  if [ "$ID" = - ]; then
+    codesign -s - -f dist/potluck-darwin-amd64 dist/potluck-darwin-arm64
+  else
+    codesign -s "$ID" -f --options runtime --timestamp dist/potluck-darwin-amd64 dist/potluck-darwin-arm64
+  fi
   echo "signed the Mac programs ($([ "$ID" = - ] && echo "local signature" || echo "$ID"))"
 
   # Potluck.app: the native app (macos/: menu bar item, chat and control panel windows,
@@ -57,7 +63,7 @@ if [ "$(uname -s)" = Darwin ] && command -v codesign >/dev/null 2>&1; then
     cp "$f" "$APP/Contents/Resources/kit/"
   done
   if [ "$ID" = - ]; then
-    codesign -s - -f --deep "$APP" 2>/dev/null
+    codesign -s - -f --deep --entitlements macos/Potluck.entitlements "$APP"
   else
     # Inside out: every program in the app gets its own hardened, timestamped signature first
     # (codesign --deep skips programs under Resources, and Apple's check rejects unsigned ones).
@@ -100,8 +106,17 @@ if [ "$(uname -s)" = Darwin ] && command -v codesign >/dev/null 2>&1; then
 fi
 
 # Checksums for everything a release offers (the installers and updaters check them).
-(cd dist && rm -f SHA256SUMS.txt && for f in Potluck-mac.dmg Potluck-*-mac.zip Potluck-windows.exe Potluck-windows-arm.exe install.sh \
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1"
+  else
+    sha256sum "$1"
+  fi
+}
+(cd dist && rm -f SHA256SUMS.txt && for f in Potluck-mac.dmg "Potluck-$VERSION-mac.zip" Potluck-windows.exe Potluck-windows-arm.exe install.sh \
     potluck-windows-amd64.exe potluck-windows-arm64.exe potluck-darwin-arm64 potluck-darwin-amd64 potluck-linux-amd64 potluck-linux-arm64; do
-  [ -f "$f" ] && shasum -a 256 "$f"
+  if [ -f "$f" ]; then
+    sha256_file "$f"
+  fi
 done > SHA256SUMS.txt)
 echo "wrote dist/SHA256SUMS.txt"

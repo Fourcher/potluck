@@ -152,6 +152,8 @@ type Agent struct {
 	info      NodeInfo
 	rtDir     string
 	gpuDev    string // the engine's name for this computer's graphics card, "" if none is used
+	auxRtDir  string // optional solo/aux engine dir, isolated from pooled cluster rtDir
+	auxGPUDev string
 	rpc, head *proc
 	// headLog: the last head engine's log, kept after a stop so the reason it ended can still be read.
 	headLog   string
@@ -160,11 +162,13 @@ type Agent struct {
 	rpcPort   int
 	apiPort   int
 	aux       map[string]*auxEngine // extra engines: the helper and crew members (aux.go)
+	auxEpoch  uint64                // incremented by stopAllAux so stale starts abort
 	listeners []net.Listener
 	jobs      map[string]context.CancelFunc // jobs in progress (jobCtx)
 	jobOwner  map[string]string             // whose each job is: "" the main model, "aux:<slot>" an extra engine
 	rtMu      sync.Mutex                    // one engine install at a time (ensureRuntime)
 	auxStart  sync.Mutex                    // serialize aux slot starts so concurrent requests never leak an engine
+	procStart sync.Mutex                    // serialize main head/rpc starts and Stop so engines/listeners never leak
 	status    string
 	done      int64
 	total     int64
@@ -191,13 +195,19 @@ type Agent struct {
 // dialPeer reaches a program on another computer: directly when the two can talk to each
 // other, through the main computer otherwise.
 func (a *Agent) dialPeer(to, target string) (net.Conn, error) {
-	if a.introduce != nil && to != a.id.FP && os.Getenv("POTLUCK_NO_DIRECT") != "1" {
-		if c, err := a.direct.Connect(to, target, a.introduce); err == nil {
+	a.mu.Lock()
+	intro, dial := a.introduce, a.dialTunnel
+	a.mu.Unlock()
+	if intro != nil && to != a.id.FP && os.Getenv("POTLUCK_NO_DIRECT") != "1" {
+		if c, err := a.direct.Connect(to, target, intro); err == nil {
 			a.setLink(to, "direct")
 			return c, nil
 		}
 	}
-	c, err := a.dialTunnel(to, target)
+	if dial == nil {
+		return nil, errors.New("tunnel not connected")
+	}
+	c, err := dial(to, target)
 	if err == nil {
 		a.setLink(to, "relay")
 	}
@@ -224,24 +234,35 @@ func newAgent(dir string, id *Identity, cfg *ConfigStore) *Agent {
 
 // Info returns a fresh snapshot of this computer.
 func (a *Agent) Info() NodeInfo {
-	probeMetal(a.dir, a.cfg.Get().EnginePath)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.info.refresh(a.dir)
 	c := a.cfg.Get()
-	if c.Name != "" {
-		a.info.Name = c.Name
-	}
-	a.info.Limits = c.Limits
-	if active, _ := localHoldActive(time.Now()); active {
-		a.info.Limits.Enabled = false
-	}
-	a.info.MagnitudePath = magnitudeBin(c.MagnitudePath, a.dir)
-	out := a.info
+	probeMetal(a.dir, c.EnginePath)
+	a.mu.Lock()
+	snap := a.info
 	if len(a.info.GPUs) > 0 {
-		out.GPUs = append([]GPU(nil), a.info.GPUs...)
+		snap.GPUs = append([]GPU(nil), a.info.GPUs...)
 	}
-	return out
+	a.mu.Unlock()
+
+	// Run external hardware probes lock-free so guardLoop (1s OOM check) and localPort
+	// are never blocked behind slow vm_stat / pmset / nvidia-smi calls.
+	snap.refresh(a.dir)
+	c = a.cfg.Get()
+	if c.Name != "" {
+		snap.Name = c.Name
+	}
+	snap.Limits = c.Limits
+	if active, _ := localHoldActive(time.Now()); active {
+		snap.Limits.Enabled = false
+	}
+	snap.MagnitudePath = magnitudeBin(c.MagnitudePath, a.dir)
+
+	a.mu.Lock()
+	a.info = snap
+	if len(snap.GPUs) > 0 {
+		a.info.GPUs = append([]GPU(nil), snap.GPUs...)
+	}
+	a.mu.Unlock()
+	return snap
 }
 
 // ProgressNote is sent to the main computer while a long job runs.
@@ -463,7 +484,10 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 
 	case "bench":
 		// Measure this computer and keep the result beside its other data.
-		if a.head.Running() || a.rpc.Running() {
+		a.mu.Lock()
+		busy := a.head.Running() || a.rpc.Running()
+		a.mu.Unlock()
+		if busy {
 			return nil, errors.New("this computer is lending to a running model; measure it when the model is stopped")
 		}
 		p := runBenchmark(a.Info(), a.dir)
@@ -515,12 +539,20 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 		if err := json.Unmarshal(raw, &spec); err != nil {
 			return nil, err
 		}
+		isAux := strings.HasPrefix(spec.For, "aux:")
 		if spec.Solo {
 			if le := a.localEngine(); le != "" {
 				dir := filepath.Dir(le)
 				dev := a.gpuDeviceName(dir)
 				a.mu.Lock()
-				a.rtDir, a.gpuDev, a.localRT = dir, dev, true
+				if isAux {
+					a.auxRtDir, a.auxGPUDev = dir, dev
+					if a.rtDir == "" {
+						a.rtDir, a.gpuDev, a.localRT = dir, dev, true
+					}
+				} else {
+					a.rtDir, a.gpuDev, a.localRT = dir, dev, true
+				}
 				a.mu.Unlock()
 				a.note(fmt.Sprintf("Using the AI engine already on this computer (version %d)", engineBuild(le)), 0, 0)
 				return map[string]string{"dir": dir, "gpuDevice": dev, "local": le}, nil
@@ -532,7 +564,14 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 		}
 		dev := a.gpuDeviceName(dir)
 		a.mu.Lock()
-		a.rtDir, a.gpuDev, a.localRT = dir, dev, false
+		if isAux {
+			a.auxRtDir, a.auxGPUDev = dir, dev
+			if a.rtDir == "" {
+				a.rtDir, a.gpuDev, a.localRT = dir, dev, false
+			}
+		} else {
+			a.rtDir, a.gpuDev, a.localRT = dir, dev, false
+		}
 		a.mu.Unlock()
 		a.pruneEngines(dir)
 		a.note("AI engine ready", 0, 0)
@@ -729,6 +768,14 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 		}
 		a.mu.Lock()
 		busy := a.head.Running()
+		if !busy {
+			for _, e := range a.aux {
+				if e != nil && e.proc.Running() && filepath.Base(e.file) == filepath.Base(in.File) {
+					busy = true
+					break
+				}
+			}
+		}
 		a.mu.Unlock()
 		if busy {
 			return nil, errors.New("stop the running model first")
@@ -742,6 +789,19 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 			_ = os.Remove(base + suffix)
 		}
 		return a.Storage(), nil
+
+	case "delete_slot":
+		var in struct {
+			File string `json:"file"`
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		name := filepath.Base(strings.TrimSpace(in.File))
+		if name != "" && name != "." && name != ".." && strings.HasSuffix(name, ".bin") {
+			_ = os.Remove(filepath.Join(a.dir, "slot-cache", name))
+		}
+		return nil, nil
 
 	case "prune_cache":
 		// This computer is not a helper for the model that is starting: drop any share left
@@ -757,6 +817,14 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 	case "clear_cache":
 		a.mu.Lock()
 		busy := a.rpc.Running() || a.head.Running()
+		if !busy {
+			for _, e := range a.aux {
+				if e != nil && e.proc.Running() {
+					busy = true
+					break
+				}
+			}
+		}
 		a.mu.Unlock()
 		if busy {
 			return nil, errors.New("stop the running model first")
@@ -774,6 +842,8 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 }
 
 func (a *Agent) startRPC() (any, error) {
+	a.procStart.Lock()
+	defer a.procStart.Unlock()
 	a.mu.Lock()
 	rt, old, gpuDev := a.rtDir, a.rpc, a.gpuDev
 	a.mu.Unlock()
@@ -869,7 +939,7 @@ func (a *Agent) headArgs(in StartHeadReq, model, rt, gpuDev string, rpcList []st
 	if len(rpcList) > 0 {
 		args = append(args, "--rpc", strings.Join(rpcList, ","))
 	}
-	if base := filepath.Base(rt); strings.Contains(base, "cuda") || strings.Contains(base, "vulkan") {
+	if gpuDev != "" || strings.Contains(filepath.Base(rt), "cuda") || strings.Contains(filepath.Base(rt), "vulkan") {
 		// Name every device to use, in the plan's order: the helpers' devices, then the one
 		// local card. Otherwise the engine would also pick up graphics built into the
 		// processor or a second card the plan does not know about.
@@ -899,6 +969,8 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 	if in.Stream {
 		return a.startStream(in)
 	}
+	a.procStart.Lock()
+	defer a.procStart.Unlock()
 	a.mu.Lock()
 	rt, old, gpuDev := a.rtDir, a.head, a.gpuDev
 	oldL := a.listeners
@@ -920,7 +992,7 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 	mmproj := ""
 	if in.Vision != nil && in.Vision.URL != "" {
 		dst := filepath.Join(a.dir, "models", filepath.Base(in.Vision.File))
-		if err := downloadFile(withHFKey(context.Background(), in.HFKey), in.Vision.URL, dst, in.Vision.Size, in.Vision.SHA256, 8, nil); err != nil {
+		if err := downloadFile(withHFKey(a.jobCtx("vision"), in.HFKey), in.Vision.URL, dst, in.Vision.Size, in.Vision.SHA256, 8, nil); err != nil {
 			return nil, fmt.Errorf("the model's image add-on: %w", err)
 		}
 		mmproj = dst
@@ -970,9 +1042,12 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 
 // startStream runs a model with InferSSD on this computer alone.
 func (a *Agent) startStream(in StartHeadReq) (any, error) {
+	a.procStart.Lock()
+	defer a.procStart.Unlock()
 	a.mu.Lock()
 	dir, old, oldL := a.streamDir, a.head, a.listeners
 	a.listeners = nil
+	a.vision = false
 	a.mu.Unlock()
 	bin := streamBin(dir)
 	if dir == "" || bin == "" {
@@ -991,10 +1066,17 @@ func (a *Agent) startStream(in StartHeadReq) (any, error) {
 		return nil, err
 	}
 	info := a.Info()
+	if unsafe, why := metalPressureUnsafe(info); unsafe {
+		return nil, errors.New(why)
+	}
 	// The pedal sets how much memory InferSSD's caches may take. The rest of the model stays
 	// on the disk and is read as needed.
-	cpu, gpu, _ := offer(info, 0)
-	budget := cpu >> 20
+	cpu, gpu, unified := offer(info, 0)
+	budgetBytes := cpu
+	if unified && gpu > budgetBytes {
+		budgetBytes = gpu
+	}
+	budget := budgetBytes >> 20
 	if budget < 1024 {
 		budget = 1024
 	}
@@ -1059,6 +1141,7 @@ func (a *Agent) Stop() {
 	rpc, head, ls := a.rpc, a.head, a.listeners
 	a.rpc, a.head, a.listeners, a.links = nil, nil, nil, nil
 	a.apiPort, a.rpcPort = 0, 0
+	a.vision = false
 	a.status, a.done, a.total = "", 0, 0
 	a.mu.Unlock()
 	head.Stop()
@@ -1193,6 +1276,9 @@ func (a *Agent) localHeader(file string) (*ModelInfo, error) {
 	names := []string{file}
 	if m := localSplit.FindStringSubmatch(file); m != nil {
 		n, _ := strconv.Atoi(m[2])
+		if n < 1 || n > 256 {
+			return nil, fmt.Errorf("invalid split model part count (%d)", n)
+		}
 		names = nil
 		for i := 1; i <= n; i++ {
 			names = append(names, localSplit.ReplaceAllString(file, fmt.Sprintf("-%05d-of-%s.gguf", i, m[2])))

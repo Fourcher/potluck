@@ -219,6 +219,7 @@ func (a *Agent) ensureStream(ctx context.Context, p StreamPackage, note func(str
 			var gz *gzip.Reader
 			if gz, err = gzip.NewReader(f); err == nil {
 				err = extractTar(gz, dir, nil)
+				_ = gz.Close()
 			}
 			f.Close()
 		}

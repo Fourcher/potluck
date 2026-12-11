@@ -21,7 +21,23 @@ var (
 	enginesMu   sync.Mutex
 	enginesFile string
 	engines     = map[int]string{} // pid -> program path
+	quitHook    func()
 )
+
+func registerQuitHook(fn func()) {
+	enginesMu.Lock()
+	quitHook = fn
+	enginesMu.Unlock()
+}
+
+func runQuitHook() {
+	enginesMu.Lock()
+	fn := quitHook
+	enginesMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
 
 func enginesPath(dataDir string) string { return filepath.Join(dataDir, "logs", "engines.pid") }
 
@@ -73,7 +89,19 @@ func saveEnginesLocked() {
 	for pid, path := range engines {
 		b.WriteString(strconv.Itoa(pid) + " " + path + "\n")
 	}
-	_ = os.MkdirAll(filepath.Dir(enginesFile), 0o755)
+	dir := filepath.Dir(enginesFile)
+	_ = os.MkdirAll(dir, 0o755)
+	if f, err := os.CreateTemp(dir, ".engines-*.tmp"); err == nil {
+		tmp := f.Name()
+		_, werr := f.WriteString(b.String())
+		cerr := f.Close()
+		if werr == nil && cerr == nil {
+			if os.Rename(tmp, enginesFile) == nil {
+				return
+			}
+		}
+		_ = os.Remove(tmp)
+	}
 	_ = os.WriteFile(enginesFile, []byte(b.String()), 0o644)
 }
 
@@ -100,6 +128,7 @@ func stopEnginesOnQuit() {
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
 		<-ch
+		runQuitHook()
 		killAllEngines()
 		os.Exit(0)
 	}()

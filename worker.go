@@ -184,10 +184,11 @@ func (w *Helper) SetManual(addr string) {
 
 // Forget drops the pairing so this computer can join a different main computer.
 func (w *Helper) Forget() {
-	w.cfg.Update(func(c *Config) { c.MainFP, c.MainAddr, c.MainName = "", "", "" })
+	w.cfg.Update(func(c *Config) { c.MainFP, c.MainAddr, c.MainName, c.MainAlts = "", "", "", nil })
 	w.mu.Lock()
 	p := w.peer
 	w.token = nil
+	w.manual = ""
 	w.mu.Unlock()
 	if p != nil {
 		p.Close()
@@ -331,6 +332,7 @@ func discover(wait time.Duration, wantFP string) []string {
 	_ = pc.SetReadDeadline(time.Now().Add(wait))
 	var found []string
 	buf := make([]byte, 2048)
+	seen := map[string]bool{}
 	for {
 		n, addr, err := pc.ReadFrom(buf)
 		if err != nil {
@@ -340,10 +342,17 @@ func discover(wait time.Duration, wantFP string) []string {
 		if json.Unmarshal(buf[:n], &b) != nil || b.Potluck != "here" {
 			continue
 		}
+		if b.Port < 1 || b.Port > 65535 {
+			continue
+		}
 		if wantFP != "" && !strings.HasPrefix(b.FP, wantFP) && !strings.HasPrefix(wantFP, b.FP) {
 			continue
 		}
-		found = append(found, net.JoinHostPort(addr.(*net.UDPAddr).IP.String(), strconv.Itoa(b.Port)))
+		ep := net.JoinHostPort(addr.(*net.UDPAddr).IP.String(), strconv.Itoa(b.Port))
+		if !seen[ep] {
+			seen[ep] = true
+			found = append(found, ep)
+		}
 	}
 }
 
@@ -413,7 +422,7 @@ func (w *Helper) dial(addr, wantFP string) (*tls.Conn, string, error) {
 		c.Close()
 		return nil, "", err
 	}
-	if wantFP != "" && !strings.HasPrefix(fp, wantFP) {
+	if wantFP != "" && ((len(wantFP) != 32 && len(wantFP) != 64) || !strings.HasPrefix(fp, wantFP)) {
 		c.Close()
 		return nil, "", fmt.Errorf("the computer at %s is not the main computer this one is paired with", addr)
 	}
@@ -459,7 +468,7 @@ func (w *Helper) session(addr, wantFP, secret string) error {
 		}
 	})
 	peer := newPeer(c)
-	// The main computer checks in every few seconds. If it goes silent the path is broken
+	// Both sides send keepalives every 12s. If the link goes silent past 45s the path is broken
 	// (seen between two Macs on the same Wi-Fi): hang up and try its next address.
 	var silent atomic.Bool
 	go func() {
@@ -468,7 +477,7 @@ func (w *Helper) session(addr, wantFP, secret string) error {
 			case <-peer.closed:
 				return
 			case <-time.After(5 * time.Second):
-				if peer.Quiet() > 25*time.Second {
+				if peer.Quiet() > 45*time.Second {
 					silent.Store(true)
 					fmt.Printf("%s the link to %s went silent, trying another path\n", time.Now().Format("15:04:05"), addr)
 					peer.Close()
@@ -477,6 +486,7 @@ func (w *Helper) session(addr, wantFP, secret string) error {
 			}
 		}
 	}()
+	w.a.mu.Lock()
 	w.a.dialTunnel = func(to, target string) (net.Conn, error) {
 		t, _, err := w.dial(addr, fp)
 		if err != nil {
@@ -504,6 +514,7 @@ func (w *Helper) session(addr, wantFP, secret string) error {
 		return append([]string{res.Addr}, res.Addrs...), nil
 	}
 	w.a.notify = peer.Notify
+	w.a.mu.Unlock()
 	peer.OnReq = func(method string, data json.RawMessage) (any, error) {
 		if method == "open_tunnel" {
 			var in struct{ Session, Target string }
@@ -548,7 +559,9 @@ func (w *Helper) session(addr, wantFP, secret string) error {
 	w.mu.Lock()
 	w.peer = nil
 	w.mu.Unlock()
+	w.a.mu.Lock()
 	w.a.notify = nil
+	w.a.mu.Unlock()
 	if silent.Load() {
 		w.mu.Lock()
 		if w.quiet == nil {

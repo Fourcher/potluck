@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -159,11 +161,50 @@ func (p *Peer) Close() {
 	p.once.Do(func() { close(p.closed); _ = p.c.Close() })
 }
 
+const maxControlLineBytes = 16 << 20
+
+func readBoundedLine(r *bufio.Reader, max int) ([]byte, error) {
+	var out []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(out)+len(frag) > max {
+			return nil, errors.New("control message too large")
+		}
+		out = append(out, frag...)
+		if err == nil {
+			return out, nil
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err == io.EOF && len(out) > 0 && bytes.HasSuffix(out, []byte{'\n'}) {
+			return out, nil
+		}
+		return nil, err
+	}
+}
+
 // Run reads messages until the connection ends.
 func (p *Peer) Run() {
 	defer p.Close()
+	// Lightweight keepalive keeps peer.Quiet() accurate even when hardware inventory
+	// polls back off to 30s during active model runs; older peers ignore unknown events.
+	go func() {
+		t := time.NewTicker(12 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-p.closed:
+				return
+			case <-t.C:
+				if err := p.send(Msg{T: "evt", M: "keepalive"}); err != nil {
+					return
+				}
+			}
+		}
+	}()
 	for {
-		line, err := p.r.ReadBytes('\n')
+		line, err := readBoundedLine(p.r, maxControlLineBytes)
 		if err != nil {
 			return
 		}
@@ -188,11 +229,18 @@ func (p *Peer) Run() {
 		case "res":
 			p.mu.Lock()
 			ch := p.pend[m.ID]
+			delete(p.pend, m.ID)
 			p.mu.Unlock()
 			if ch != nil {
-				ch <- m
+				select {
+				case ch <- m:
+				default:
+				}
 			}
 		case "evt":
+			if m.M == "keepalive" {
+				continue
+			}
 			if p.OnEvt != nil {
 				p.OnEvt(m.M, m.D)
 			}

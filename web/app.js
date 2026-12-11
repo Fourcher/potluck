@@ -1,6 +1,20 @@
 "use strict";
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const safeURL = u => /^https?:\/\//i.test(String(u || "").trim()) ? String(u).trim() : "";
+const safePNGData = u => /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(String(u || "")) ? String(u) : "";
+const headName = pl => (pl && pl.shares && pl.shares[0] && pl.shares[0].name) || "this computer";
+async function copyToClipboard(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch (e) {
+    const t = document.createElement("textarea");
+    t.value = text; t.setAttribute("readonly", ""); t.style.cssText = "position:fixed;top:-1000px";
+    document.body.appendChild(t); t.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e2) { ok = false; }
+    t.remove();
+    return ok;
+  }
+}
 const gb = b => (b >= 1073741824 ? (b / 1073741824).toFixed(1) + " GB" : Math.round((b || 0) / 1048576) + " MB");
 const COLORS = ["var(--c0)", "var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)", "var(--c5)"];
 
@@ -9,6 +23,7 @@ let tab = location.hash.slice(1) || "computers";
 let holdUntil = 0;                  // do not redraw while someone is dragging a slider or typing
 let store = { source: "hf", q: "", results: null, loading: false, error: "", files: {}, open: {} };
 let sheet = null;                   // plan preview
+let planSeq = 0;                    // monotonic request sequence for openPlan
 let kit = { drives: null, msg: "" };
 let logText = "";
 let disk = { data: null, loading: false, sums: {} };   // what Potluck keeps on each computer's disk
@@ -268,7 +283,8 @@ function viewComputers() {
       <div class="card"><h3>With a USB stick</h3>
         <p class="muted small">Makes a folder on the stick with everything needed. Plug it into the spare computer and double-click "Join". No typing, no account, no downloads.</p>
         <div class="row"><select id="kitdrive" aria-label="Drive">${(kit.drives || []).map(d => `<option>${esc(d)}</option>`).join("")}<option value="">Another folder…</option></select>
-        <button class="btn" data-a="kit">Make setup kit</button></div>
+        <button class="btn" data-a="kit">Make setup kit</button>
+        <button class="btn quiet sm" data-a="kitrefresh" title="Look again for USB drives">Refresh</button></div>
         <p class="small" id="kitmsg">${esc(kit.msg)}</p></div>
     </div>
     ${phonesView()}
@@ -277,7 +293,7 @@ function viewComputers() {
 
 // ---------- phones ----------
 let phones = { list: null, code: null, error: "" };
-function loadPhones() { api("/api/phones").then(r => { phones.list = r.phones || []; phones.push = r.push; if (!phones.list.some(p => p.pairing)) phones.code = null; draw(true); }).catch(e => { phones.error = e.message; draw(true); }); }
+function loadPhones(force) { api("/api/phones").then(r => { phones.list = r.phones || []; phones.push = r.push; if (!phones.list.some(p => p.pairing)) phones.code = null; draw(!!force); }).catch(e => { phones.error = e.message; draw(!!force); }); }
 function phonesView() {
   if (!phones.list || Date.now() - (phones.at || 0) > 15000) { phones.at = Date.now(); phones.list = phones.list || []; loadPhones(); }
   const paired = phones.list.filter(p => !p.pairing);
@@ -289,11 +305,12 @@ function phonesView() {
   // One QR at a time: first the app's App Store page, then (once they have the app) the pairing code.
   const c = phones.code;
   const step = phones.step || "app";
-  const code = !c ? "" : step === "app" && c.appQR ? `<div class="row" style="gap:18px;align-items:flex-start;margin-top:10px"><img src="${c.appQR}" alt="QR code for the Potluck app on the App Store" width="220" height="220" style="image-rendering:pixelated;background:#fff;border-radius:8px;padding:6px">
+  const appQR = c && safePNGData(c.appQR), pairQR = c && safePNGData(c.qr), appURL = c && safeURL(c.appURL);
+  const code = !c ? "" : step === "app" && appQR ? `<div class="row" style="gap:18px;align-items:flex-start;margin-top:10px"><img src="${esc(appQR)}" alt="QR code for the Potluck app on the App Store" width="220" height="220" style="image-rendering:pixelated;background:#fff;border-radius:8px;padding:6px">
       <div class="small"><p><b>Step 1: get the Potluck app.</b> Point your iPhone's camera at this code to open the Potluck app on the App Store, then install it.</p>
-      <p class="muted" style="margin-top:6px">Or search the App Store for "Potluck: Private Home AI", or open <a href="${esc(c.appURL)}" target="_blank" rel="noopener">${esc(c.appURL)}</a> on the phone.</p>
+      <p class="muted" style="margin-top:6px">Or search the App Store for "Potluck: Private Home AI"${appURL ? `, or open <a href="${esc(appURL)}" target="_blank" rel="noopener">${esc(appURL)}</a> on the phone` : ""}.</p>
       <p style="margin-top:10px"><button class="btn sm" data-a="phonestep" data-step="pair">I have the app: show the pairing code</button> <button class="btn sm quiet" data-a="phonestop">Cancel</button></p></div></div>`
-    : `<div class="row" style="gap:18px;align-items:flex-start;margin-top:10px"><img src="${c.qr}" alt="Pairing code" width="220" height="220" style="image-rendering:pixelated;background:#fff;border-radius:8px;padding:6px">
+    : `<div class="row" style="gap:18px;align-items:flex-start;margin-top:10px">${pairQR ? `<img src="${esc(pairQR)}" alt="Pairing code" width="220" height="220" style="image-rendering:pixelated;background:#fff;border-radius:8px;padding:6px">` : ""}
       <div class="small"><p><b>Step 2: pair.</b> In the Potluck app on your iPhone, tap "Scan the pairing code" and point the camera at this code.</p>
       <p class="muted" style="margin-top:6px">It works once, for ${c.minutes} minutes. The phone will reach this computer at ${c.addrs.map(esc).join(" or ")}${c.addrs.some(a => a.startsWith("100.")) ? " (the 100. address works away from home through Tailscale)" : ""}.</p>
       <p class="muted" style="margin-top:6px">No camera handy? Copy this link into the app instead:</p>
@@ -357,11 +374,11 @@ function pushView() {
     ${p.error ? `<div class="err">${esc(p.error)}</div>` : ""}
     <details data-pushadv ${(phones.advOpen ?? p.set) ? "open" : ""} style="margin-top:8px"><summary class="small">Advanced: use your own Apple push key</summary>
     <p class="muted small" style="margin-top:6px">With a push key, Potluck alerts your phone even when the app is closed, and you can answer Yes, No or reply from the alert itself. Apple only delivers alerts signed with a push key from the developer account the app was built with: in your Apple developer account, open Certificates, Identifiers &amp; Profiles, then Keys, make a key with "Apple Push Notifications service", and download its .p8 file.</p>
-    ${p.set ? `<p class="small" style="margin-top:6px">Alerts are on (key ${esc(p.keyID)}, team ${esc(p.teamID)}). <button class="link" data-a="pushtest">Send a test alert</button> · <button class="link" data-a="pushoff">Turn alerts off</button>${p.testAnswer ? `<br>Your phone answered the test: <b>${esc(p.testAnswer)}</b>` : ""}${p.error ? `<br><span style="color:var(--warn)">${esc(p.error)}</span>` : ""}</p>` : `
+    ${p.set ? `<p class="small" style="margin-top:6px">Alerts are on (key ${esc(p.keyID)}, team ${esc(p.teamID)}). <button class="link" data-a="pushtest">Send a test alert</button> · <button class="link" data-a="pushoff">Turn alerts off</button>${p.testAnswer ? `<br>Your phone answered the test: <b>${esc(p.testAnswer)}</b>` : ""}</p>` : `
     <div class="row small" style="margin-top:8px;gap:8px;flex-wrap:wrap">
-      <input data-push="keyPath" placeholder="Full path of the .p8 file" style="flex:2;min-width:240px">
-      <input data-push="keyID" placeholder="Key ID (10 letters)" style="flex:1;min-width:120px">
-      <input data-push="teamID" placeholder="Team ID" style="flex:1;min-width:110px">
+      <input data-push="keyPath" placeholder="Full path of the .p8 file" aria-label="Full path of the .p8 push key file" style="flex:2;min-width:240px">
+      <input data-push="keyID" placeholder="Key ID (10 letters)" aria-label="Apple Push Key ID" style="flex:1;min-width:120px">
+      <input data-push="teamID" placeholder="Team ID" aria-label="Apple Team ID" style="flex:1;min-width:110px">
       <button class="btn sm" data-a="pushon">Turn alerts on</button>
     </div>`}</details>`;
 }
@@ -407,7 +424,7 @@ function modelCard(mod) {
   return `<div class="model${mod.recommended ? " recommended" : ""}"><div class="row spread"><div><h3>${mod.recommended ? `<span class="badge main" title="Potluck's recommended model to start with">★ Recommended</span> ` : ""}${esc(mod.repo)}</h3>${mod.blurb ? `<p class="muted small">${esc(mod.blurb)}</p>` : ""}
       ${mod.goodFor && mod.goodFor.length ? `<p class="small">${mod.goodFor.map(g => `<span class="badge">${esc(g)}</span>`).join(" ")}</p>` : ""}
       ${mod.downloads || mod.likes ? `<p class="muted small">${mod.downloads ? mod.downloads.toLocaleString() + " downloads" : ""}${mod.likes ? " · " + mod.likes.toLocaleString() + " likes" : ""}${mod.created ? " · released " + esc(mod.created) : ""} · <a href="https://huggingface.co/${esc(mod.repo)}" target="_blank" rel="noopener">model page</a></p>` : ""}
-      ${mod.sources && mod.sources.length ? `<p class="muted small">${mod.sources.map(u => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u.replace(/^https?:\/\//, "").split("/").slice(0, 2).join("/"))}</a>`).join(" · ")}</p>` : ""}</div>
+      ${mod.sources && mod.sources.length ? (() => { const links = mod.sources.map(safeURL).filter(Boolean).map(u => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u.replace(/^https?:\/\//, "").split("/").slice(0, 2).join("/"))}</a>`); return links.length ? `<p class="muted small">${links.join(" · ")}</p>` : ""; })() : ""}</div>
       <div class="row">${fit}${best ? `<button class="btn sm" data-a="plan" data-repo="${esc(mod.repo)}" data-file="${esc(best.file)}">Set up best fit (${gb(best.size)})</button>` : ""}
       <button class="btn sm ghost" data-a="files" data-repo="${esc(mod.repo)}">${open ? "Hide sizes" : files ? `All ${files.length} sizes` : "Show sizes"}</button></div></div>${rows}</div>`;
 }
@@ -431,7 +448,7 @@ function shelf(list) {
 let lists = null, listsLoading = false;
 function listsView() {
   if (lists === null) {
-    if (!listsLoading) { listsLoading = true; api("/api/lists").then(r => { lists = r || []; }).catch(() => { lists = []; }).finally(() => { listsLoading = false; draw(true); }); }
+    if (!listsLoading) { listsLoading = true; api("/api/lists").then(r => { lists = r || []; }).catch(() => { lists = []; }).finally(() => { listsLoading = false; draw(); }); }
     return "";
   }
   if (!lists.length) return "";
@@ -453,9 +470,9 @@ function listsView() {
 
 // The person's other AI setups (connections.go).
 let conns = null, connsLoading = false;
-function loadConns() {
+function loadConns(force) {
   if (connsLoading) return; connsLoading = true;
-  api("/api/connections").then(r => { conns = r || { connections: [], found: [] }; }).catch(e => { conns = { connections: [], found: [], error: e.message }; }).finally(() => { connsLoading = false; draw(true); });
+  api("/api/connections").then(r => { conns = r || { connections: [], found: [] }; }).catch(e => { conns = { connections: [], found: [], error: e.message }; }).finally(() => { connsLoading = false; draw(!!force); });
 }
 function connsView() {
   if (conns === null) { loadConns(); return `<h2>Your other AI setups</h2><p class="muted">Looking…</p>`; }
@@ -482,7 +499,7 @@ function viewModels() {
     <h2>Get a model</h2>
     <p class="muted">Every size is checked against the computers you have connected right now.</p>
     <div class="tools">
-      <div class="seg"><button class="${pf ? "" : "on"}" data-a="source" data-source="hf">Hugging Face</button><button class="${pf ? "on" : ""}" data-a="source" data-source="pirateface">PirateFace</button></div>
+      <div class="seg" role="group" aria-label="Model source"><button class="${pf ? "" : "on"}" aria-pressed="${!pf}" data-a="source" data-source="hf">Hugging Face</button><button class="${pf ? "on" : ""}" aria-pressed="${pf}" data-a="source" data-source="pirateface">PirateFace</button></div>
       <input type="search" id="q" placeholder="Search models, e.g. qwen 27b" value="${esc(store.q)}" aria-label="Search models">
       <button class="btn" data-a="search">Search</button>
     </div>
@@ -530,10 +547,10 @@ function diskView() {
 
 // ---------- models already on this computer ----------
 
-function loadFound(deep) {
-  found.loading = true; found.deep = !!deep; found.error = ""; draw(true);
-  api("/api/discover", { deep: !!deep }).then(r => { found.data = r; found.loading = false; draw(true); })
-    .catch(e => { found.loading = false; found.error = e.message; draw(true); });
+function loadFound(deep, force) {
+  found.loading = true; found.deep = !!deep; found.error = ""; draw(!!force);
+  api("/api/discover", { deep: !!deep }).then(r => { found.data = r; found.loading = false; draw(!!force); })
+    .catch(e => { found.loading = false; found.error = e.message; draw(!!force); });
 }
 
 function foundView() {
@@ -622,30 +639,33 @@ function details(inner) {
 
 function viewSheet() {
   if (!sheet) return "";
-  if (sheet.loading) return `<div class="sheet"><div class="card"><p>Reading the model's blueprint and working out a layout…</p></div></div>`;
+  if (sheet.loading) return `<div class="sheet" role="dialog" aria-modal="true" aria-label="Model layout"><div class="card"><p>Reading the model's blueprint and working out a layout…</p></div></div>`;
   const p = sheet.plan, solo = sheet.solo, stream = sheet.stream, mag = sheet.magnitude, m = sheet.model, info = sheet.info;
   const isLocal = m.source === "local";
   const go = isLocal ? "Run it" : "Download and run";
   const ctx = `<label class="small">Conversation memory <select id="ctx"><option value="0" selected>Automatic (as long as fits without slowing down)</option><option value="8192">8,192 tokens</option><option value="16384">16,384</option><option value="32768">32,768</option><option value="65536">65,536</option><option value="131072">131,072</option><option value="262144">262,144</option></select></label>`;
   let body;
   if (p.fits) {
+    const pName = esc(headName(p));
     const verdict = p.needsPool ? `<div class="banner" style="border-color:var(--ok);background:var(--ok-soft)"><b>Too big for the memory of any one of your computers. Runs across ${p.machines} of them together.</b></div>`
-      : `<div class="note">Fits in ${esc(p.shares[0].name)}'s memory, so it runs there${p.machines > 1 ? " with help from the others" : ""}.</div>`;
+      : `<div class="note">Fits in ${pName}'s memory, so it runs there${p.machines > 1 ? " with help from the others" : ""}.</div>`;
     body = `${verdict}${p.kvKeyQ8 ? `<p class="small muted">To fit, Potluck stores the conversation memory a little more compactly. Answers are practically the same.</p>` : ""}${details(planBar(p))}
       <div class="row" style="margin-top:16px">${ctx}<button class="btn" data-a="start">${go}</button></div>
-      <p class="muted small">${isLocal ? "The file is already on " + esc(p.shares[0].name) + (p.machines > 1 ? ". Helpers receive their share from it over your network, which is slower the first time than a download." : ", so nothing is downloaded.")
+      <p class="muted small">${isLocal ? "The file is already on " + pName + (p.machines > 1 ? ". Helpers receive their share from it over your network, which is slower the first time than a download." : ", so nothing is downloaded.")
         : "Each computer downloads its own share. The first start takes as long as the download; later starts take a few minutes."}</p>`;
     if (p.needsPool && solo && solo.fits) {
-      body += `<h2 style="font-size:16px">Or: ${esc(solo.shares[0].name)} alone, with help from its disk</h2>
-        <p class="muted small">The model is about ${gb(solo.overflow)} bigger than ${esc(solo.shares[0].name)}'s free memory. It can keep most of it in memory and read the rest from disk as needed.
+      const sName = esc(headName(solo));
+      body += `<h2 style="font-size:16px">Or: ${sName} alone, with help from its disk</h2>
+        <p class="muted small">The model is about ${gb(solo.overflow)} bigger than ${sName}'s free memory. It can keep most of it in memory and read the rest from disk as needed.
         No network in the way: with an SSD and this kind of model that can match or beat pooling; with a hard disk it is slow. Try both and compare with "Measure speed".</p>
-        <button class="btn ghost" data-a="start" data-solo="${esc(solo.head)}">Run on ${esc(solo.shares[0].name)} alone</button>`;
+        <button class="btn ghost" data-a="start" data-solo="${esc(solo.head)}">Run on ${sName} alone</button>`;
     }
   } else if (solo && solo.fits) {
+    const sName = esc(headName(solo));
     body = `<div class="note"><b>Does not fit in your computers' pooled memory.</b> ${esc(p.reason)}</div>
-      <h2 style="font-size:16px">It can still run on ${esc(solo.shares[0].name)}${solo.overflow > 0 ? ", with help from its disk" : ""}</h2>
+      <h2 style="font-size:16px">It can still run on ${sName}${solo.overflow > 0 ? ", with help from its disk" : ""}</h2>
       <p class="muted small">${solo.overflow > 0 ? `About ${gb(solo.overflow)} of it will not fit in memory and is read from disk as needed. Fine with an SSD, slow with a hard disk.` : "It needs nearly all the memory this computer has; close big apps first if it is slow."}</p>${details(planBar(solo))}
-      <div class="row" style="margin-top:16px">${ctx}<button class="btn" data-a="start" data-solo="${esc(solo.head)}">${go} on ${esc(solo.shares[0].name)}</button></div>`;
+      <div class="row" style="margin-top:16px">${ctx}<button class="btn" data-a="start" data-solo="${esc(solo.head)}">${go} on ${sName}</button></div>`;
   } else if ((stream && stream.fits) || (mag && mag.fits)) {
     body = `<div class="note"><b>Too big for your computers' memory, pooled or alone.</b> ${esc(p.reason)}</div>`;
   } else {
@@ -654,7 +674,7 @@ function viewSheet() {
   // Third way, for the model families InferSSD knows: one computer streams the experts from
   // its disk. It reaches far bigger models, at a few words a second on a fast drive.
   if (stream && stream.fits) {
-    const n = esc(stream.shares[0].name), alone = !p.fits && !(solo && solo.fits);
+    const n = esc(headName(stream)), alone = !p.fits && !(solo && solo.fits);
     body += `<h2 style="font-size:16px">${alone ? "It can run on " + n + " by streaming from its disk" : "Or: stream it from " + n + "'s disk"}</h2>
       <p class="muted small">Uses the InferSSD engine: the part of the model used for every word stays in memory, and the experts each word needs are read from ${n}'s drive as they are needed${stream.overflow > 0 ? `, about ${gb(stream.overflow)} more than its free memory` : ""}.
       Expect a few words a second with a fast (NVMe) SSD and less with an older one; a hard disk is far too slow. The first start measures the drive for a few minutes. Runs on that one computer: the others are not used.${alone ? "" : " For a model that fits the options above, they are usually faster: streaming pays off when a model is far bigger than memory, on a computer with a fast drive and a modern graphics card (measured on a 4-core PC with an old 4 GB card: about 1 word a second, against 2 to 3 with the option above)."}</p>
@@ -663,13 +683,13 @@ function viewSheet() {
   }
   // Fourth way, optional Magnitude MoE expert-streaming backend on one computer.
   if (mag && mag.fits) {
-    const n = esc(mag.shares[0].name), onlyOpt = !p.fits && !(solo && solo.fits) && !(stream && stream.fits);
+    const n = esc(headName(mag)), onlyOpt = !p.fits && !(solo && solo.fits) && !(stream && stream.fits);
     body += `<h2 style="font-size:16px">${onlyOpt ? "It can run on " + n + " with Magnitude" : "Or: run on " + n + " with Magnitude"}</h2>
       <p class="muted small">Uses the Magnitude single-device MoE engine: shared weights and active experts stay in ${n}'s memory while cold experts stream on demand from disk${mag.overflow > 0 ? ` (about ${gb(mag.overflow)} above its free memory)` : ""}. Runs on that one computer without network pooling.</p>
       ${onlyOpt ? `<div class="row" style="margin-top:12px">${ctx}<button class="btn" data-a="start" data-solo="magnitude:${esc(mag.head)}">${go} with Magnitude</button></div>`
         : `<button class="btn ghost" data-a="start" data-solo="magnitude:${esc(mag.head)}">Run with Magnitude on ${n}</button>`}`;
   }
-  return `<div class="sheet" data-a="closesheet"><div class="card" data-stop>
+  return `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(m.title || m.file)}" data-a="closesheet"><div class="card" data-stop>
     <div class="row spread"><h1 style="font-size:21px">${esc(m.title || m.file)}</h1><button class="link" data-a="closesheet">Close</button></div>
     <p class="muted small">${gb(m.size)} · ${esc(isLocal ? "already on one of your computers" : m.repo || "direct link")}</p>
     ${body}
@@ -677,10 +697,17 @@ function viewSheet() {
 }
 
 async function openPlan(model) {
-  sheet = { loading: true }; draw();
-  try { const r = await api("/api/plan", model); sheet = r; }
-  catch (e) { sheet = null; toast(e.message); }
-  draw();
+  const seq = ++planSeq;
+  sheet = { loading: true }; draw(true);
+  try {
+    const r = await api("/api/plan", model);
+    if (seq !== planSeq || !sheet) return;
+    sheet = r;
+  } catch (e) {
+    if (seq !== planSeq) return;
+    sheet = null; toast(e.message);
+  }
+  draw(true);
 }
 
 // ---------- main computer: running ----------
@@ -689,21 +716,21 @@ function viewRun() { return viewRunMain() + crewView() + aiCard(); }
 
 // ---------- the crew: extra models, each on one computer (crew.go) ----------
 let crew = { list: null, at: 0, storage: null, msg: "" };
-function loadCrew() {
+function loadCrew(force) {
   crew.at = Date.now();
   Promise.all([api("/api/crew"), crew.storage ? Promise.resolve(crew.storage) : api("/api/storage")])
-    .then(([c, st]) => { crew.list = c.crew || []; crew.storage = st; draw(true); }).catch(e => { crew.msg = e.message; draw(true); });
+    .then(([c, st]) => { crew.list = c.crew || []; crew.storage = st; draw(!!force); }).catch(e => { crew.msg = e.message; draw(!!force); });
 }
 function crewView() {
   if (!S.main) return "";
-  if (crew.list === null || Date.now() - crew.at > 5000) loadCrew();
+  if (crew.list === null || Date.now() - crew.at > 5000) loadCrew(false);
   const nodes = (S.main.nodes || []).filter(n => n.online && n.info.limits && n.info.limits.enabled);
   const list = (crew.list || []).map(c => `<div class="file"><span class="q">${esc(c.name)}</span><span class="small muted">${esc(c.nodeName)}</span>
       <span class="n small">${esc((c.model.title || c.model.file || "").replace(/\.gguf$/, ""))} · ${c.phase === "running" ? `<span class="badge ok">Running</span>` : c.phase === "error" ? `<span class="badge bad">Stopped</span> ${esc(c.error || "")}` : `${esc(c.note || "Starting")}…`}</span>
       <button class="btn sm quiet" data-a="crewstop" data-name="${esc(c.name)}">Stop</button></div>`).join("");
   // Models already on each computer, to start one without downloading.
   const local = [];
-  for (const [id, rep] of Object.entries(crew.storage || {})) for (const m of (rep.models || [])) if (m.complete && !/-0000[2-9]-of-/.test(m.file)) local.push({ id, file: m.file, size: m.size });
+  for (const [id, rep] of Object.entries(crew.storage || {})) for (const m of (rep.models || [])) if (m.complete && !m.addOn && !/-(?!00001)\d{5}-of-\d{5}\.gguf$/.test(m.file)) local.push({ id, file: m.file, size: m.size });
   const nodeOpts = nodes.map(n => `<option value="${esc(n.info.id)}">${esc(n.info.name)}</option>`).join("");
   const modelOpts = local.map(m => `<option value="${esc(m.id + "|" + m.file)}">${esc(m.file.replace(/\.gguf$/, ""))} (${gb(m.size)}, on ${esc(((S.main.nodes || []).find(n => n.info.id === m.id) || { info: { name: "?" } }).info.name)})</option>`).join("");
   return `<div class="card" style="margin-top:16px"><h3>Crew: more models at once</h3>
@@ -766,8 +793,9 @@ function viewRunMain() {
       <p style="margin-top:16px"><button class="btn" data-a="again">Try again</button> <button class="btn ghost" data-a="stop">Dismiss</button></p>`;
   }
   const p = c.plan || {};
+  const pHead = esc(headName(p));
   return `<div class="row spread"><div><h1>${title} is running</h1>
-      <p class="muted">${p.magnitude ? `Running on ${esc(p.shares[0].name)} with Magnitude.` : p.stream ? `Running on ${esc(p.shares[0].name)}, streaming from its disk with InferSSD.` : p.solo ? `Running on ${esc(p.shares[0].name)} alone${p.overflow > 0 ? `, reading about ${gb(p.overflow)} of it from disk as needed` : ""}.` : p.needsPool ? `Too big for the memory of any one of your computers. Pooled across ${p.machines}.` : `Running on ${p.machines || 1} ${p.machines > 1 ? "computers" : "computer"}.`}</p></div>
+      <p class="muted">${p.magnitude ? `Running on ${pHead} with Magnitude.` : p.stream ? `Running on ${pHead}, streaming from its disk with InferSSD.` : p.solo ? `Running on ${pHead} alone${p.overflow > 0 ? `, reading about ${gb(p.overflow)} of it from disk as needed` : ""}.` : p.needsPool ? `Too big for the memory of any one of your computers. Pooled across ${p.machines}.` : `Running on ${p.machines || 1} ${p.machines > 1 ? "computers" : "computer"}.`}</p></div>
       <div class="row"><a class="btn" href="${esc(m.chatURL)}" target="_blank" rel="noopener">Open chat</a><button class="btn ghost" data-a="stop">Stop</button></div></div>
     ${m.stale ? `<div class="banner"><div class="row spread"><div>A pedal changed on a computer that is part of this model. It takes effect when the model is laid out again.</div><button class="btn" data-a="again">Apply now</button></div></div>` : ""}
     ${planBar(p)}
@@ -820,12 +848,18 @@ function draw(force) {
   if (!S) return;
   const tabs = $("#tabs"), pill = $("#pill");
   tabs.hidden = !S.main; pill.hidden = !S.main && !S.helper;
+  const askBtn = $(".ask-btn");
+  if (askBtn) { askBtn.hidden = !S.main; if (!S.main) { const askBox = $(".ask"); if (askBox) askBox.classList.remove("open"); } }
   let html;
   if (S.main) {
     const c = S.main.cluster;
     pill.className = "pill " + (c.phase === "running" ? "ok" : c.phase === "error" ? "bad" : c.phase === "idle" ? "" : "busy");
     pill.textContent = c.phase === "running" ? "Model running" : c.phase === "starting" ? "Getting ready…" : c.phase === "error" ? "Needs attention" : c.phase === "stopping" ? "Stopping…" : "Idle";
-    for (const b of tabs.children) b.classList.toggle("on", b.dataset.tab === tab);
+    for (const b of tabs.children) {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle("on", on);
+      if (on) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+    }
     html = (tab === "models" ? viewModels() : tab === "run" ? viewRun() : viewComputers()) + viewSheet();
   } else if (S.helper) {
     const ph = S.helper.link.phase;
@@ -839,13 +873,27 @@ function draw(force) {
   html += `<footer class="muted small">Potluck ${esc(S.version)}${where ? ` · everything it stores is in ${esc(where)}` : ""} · <button class="link" data-a="quit">Quit Potluck</button></footer>`;
   if (!force && busy()) return;
   const app = $("#app"), y = window.scrollY;
+  const openDetails = new Set();
+  app.querySelectorAll("details[open]").forEach(d => {
+    const key = d.dataset.pushadv !== undefined ? "pushadv" : (d.querySelector("summary") ? d.querySelector("summary").textContent.trim().slice(0, 80) : "");
+    if (key) openDetails.add(key);
+  });
   app.innerHTML = html;
+  if (openDetails.size) {
+    app.querySelectorAll("details").forEach(d => {
+      const key = d.dataset.pushadv !== undefined ? "pushadv" : (d.querySelector("summary") ? d.querySelector("summary").textContent.trim().slice(0, 80) : "");
+      if (key && openDetails.has(key)) d.open = true;
+    });
+  }
   window.scrollTo(0, y);
 }
 
+let refreshTimer = null;
 async function refresh() {
+  clearTimeout(refreshTimer);
   try { S = await api("/api/state"); draw(); }
   catch (e) { $("#pill").hidden = false; $("#pill").className = "pill bad"; $("#pill").textContent = "Potluck is not running"; }
+  finally { refreshTimer = setTimeout(refresh, 1500); }
 }
 
 // ---------- actions ----------
@@ -878,6 +926,9 @@ const actions = {
     kit.msg = "Writing…"; draw(true);
     api("/api/kit", { path }).then(r => { kit.msg = `Done. The kit is in ${r.dir}.` + (r.missing && r.missing.length ? ` Not included (program missing): ${r.missing.join(", ")}.` : ""); draw(true); })
       .catch(e => { kit.msg = e.message; draw(true); });
+  },
+  kitrefresh() {
+    api("/api/kit").then(r => { kit.drives = r.drives || []; toast(kit.drives.length ? `Found ${kit.drives.length} drive(s).` : "No USB drives found."); draw(true); }).catch(e => toast(e.message));
   },
   source(t) { store.source = t.dataset.source; store.results = null; store.q = $("#q") ? $("#q").value : store.q; draw(true); },
   search() { store.q = $("#q").value; store.results = null; draw(true); },
@@ -916,34 +967,34 @@ const actions = {
   stop() { logText = ""; act(() => api("/api/stop", {})); },
   test() { act(() => api("/api/test", {})); },
   planlocal(t) { openPlan({ source: "local", node: t.dataset.node, file: t.dataset.file }); },
-  phonepair() { phones.error = ""; api("/api/phones", { action: "pair" }).then(r => { phones.code = r; phones.step = phones.list && phones.list.some(p => !p.pairing) ? "pair" : "app"; loadPhones(); }).catch(e => { phones.error = e.message; draw(true); }); },
+  phonepair() { phones.error = ""; api("/api/phones", { action: "pair" }).then(r => { phones.code = r; phones.step = phones.list && phones.list.some(p => !p.pairing) ? "pair" : "app"; loadPhones(true); }).catch(e => { phones.error = e.message; draw(true); }); },
   phonestep(t) { phones.step = t.dataset.step; draw(true); },
-  phonestop() { phones.code = null; api("/api/phones", { action: "stop" }).then(loadPhones).catch(e => toast(e.message)); },
+  phonestop() { phones.code = null; api("/api/phones", { action: "stop" }).then(() => loadPhones(true)).catch(e => toast(e.message)); },
   pushon() {
     const v = k => (document.querySelector(`[data-push=${k}]`) || {}).value || "";
-    api("/api/phones", { action: "push", keyPath: v("keyPath").trim(), keyID: v("keyID").trim(), teamID: v("teamID").trim() }).then(() => { toast("Alerts are on. Your phone hears about every question from now on."); loadPhones(); }).catch(e => toast(e.message));
+    api("/api/phones", { action: "push", keyPath: v("keyPath").trim(), keyID: v("keyID").trim(), teamID: v("teamID").trim() }).then(() => { toast("Alerts are on. Your phone hears about every question from now on."); loadPhones(true); }).catch(e => toast(e.message));
   },
   connadd(t) {
     const name = t.dataset.name || $("#conn-name").value, baseURL = t.dataset.url || $("#conn-url").value, key = t.dataset.url ? "" : $("#conn-key").value;
     if (!baseURL.trim()) return toast("Type the server's address first.");
-    api("/api/connections", { action: "add", name, baseURL, key }).then(r => { toast(`Added ${r.name}. Its models are in the chat's model menu.`); conns = null; draw(true); }).catch(e => toast(e.message));
+    api("/api/connections", { action: "add", name, baseURL, key }).then(r => { toast(`Added ${r.name}. Its models are in the chat's model menu.`); conns = null; loadConns(true); }).catch(e => toast(e.message));
   },
-  connrm(t) { if (confirm("Remove this connection? Its models leave Potluck's chat.")) api("/api/connections", { action: "remove", id: t.dataset.id }).then(() => { conns = null; draw(true); }).catch(e => toast(e.message)); },
+  connrm(t) { if (confirm("Remove this connection? Its models leave Potluck's chat.")) api("/api/connections", { action: "remove", id: t.dataset.id }).then(() => { conns = null; loadConns(true); }).catch(e => toast(e.message)); },
   crewstart() {
     const node = $("#crew-node").value, pick = $("#crew-model").value, repo = $("#crew-repo").value.trim(), file = $("#crew-file").value.trim();
     let body;
-    if (pick) { const [id, f] = pick.split("|"); body = { action: "start", node: id, file: f }; }
+    if (pick) { const sep = pick.indexOf("|"); body = { action: "start", node: pick.slice(0, sep), file: pick.slice(sep + 1) }; }
     else if (repo && file) body = { action: "start", node, repo, file };
     else return toast("Pick a downloaded model, or type a Hugging Face repo and file.");
     crew.msg = "";
-    api("/api/crew", body).then(r => { toast("Starting " + r.name + "…"); loadCrew(); }).catch(e => { crew.msg = e.message; draw(true); });
+    api("/api/crew", body).then(r => { toast("Starting " + r.name + "…"); loadCrew(true); }).catch(e => { crew.msg = e.message; draw(true); });
   },
-  crewstop(t) { api("/api/crew", { action: "stop", name: t.dataset.name }).then(loadCrew).catch(e => toast(e.message)); },
-  copytext(t) { navigator.clipboard.writeText(t.dataset.text).then(() => toast("Copied.")).catch(() => toast(t.dataset.text)); },
+  crewstop(t) { api("/api/crew", { action: "stop", name: t.dataset.name }).then(() => loadCrew(true)).catch(e => toast(e.message)); },
+  async copytext(t) { const ok = await copyToClipboard(t.dataset.text); toast(ok ? "Copied." : t.dataset.text); },
   newsharekey() { if (confirm("Make a new key? Devices and apps using the old key stop working until you give them the new one.")) act(() => api("/api/share", { rotate: true })); },
-  pushtest() { api("/api/phones", { action: "test" }).then(() => { toast("Test alert sent. Answer it on your phone."); setTimeout(loadPhones, 8000); setTimeout(loadPhones, 30000); }).catch(e => toast(e.message)); },
-  pushoff() { api("/api/phones", { action: "push", keyPath: "" }).then(loadPhones).catch(e => toast(e.message)); },
-  phoneforget(t) { if (confirm("Remove this phone? It will need to be paired again to connect.")) api("/api/phones", { action: "forget", id: t.dataset.id }).then(loadPhones).catch(e => toast(e.message)); },
+  pushtest() { api("/api/phones", { action: "test" }).then(() => { toast("Test alert sent. Answer it on your phone."); setTimeout(() => loadPhones(false), 8000); setTimeout(() => loadPhones(false), 30000); }).catch(e => toast(e.message)); },
+  pushoff() { api("/api/phones", { action: "push", keyPath: "" }).then(() => loadPhones(true)).catch(e => toast(e.message)); },
+  phoneforget(t) { if (confirm("Remove this phone? It will need to be paired again to connect.")) api("/api/phones", { action: "forget", id: t.dataset.id }).then(() => loadPhones(true)).catch(e => toast(e.message)); },
   async usefound(t) {
     try {
       const r = await api("/api/use_found", { path: t.dataset.path });
@@ -953,8 +1004,8 @@ const actions = {
     } catch (e) { toast(e.message); }
   },
   forgetfound(t) { api("/api/storage", { node: t.dataset.node, action: "delete_model", file: t.dataset.file }).then(() => { loadDisk(); found.data = null; }).catch(e => toast(e.message)); },
-  founddeep() { loadFound(true); },
-  foundagain() { loadFound(false); },
+  founddeep() { loadFound(true, true); },
+  foundagain() { loadFound(false, true); },
   adddir() { const v = $("#adddir").value.trim(); if (v) act(() => api("/api/local", { modelDirs: [...(S.main.modelDirs || []), v] }).then(() => loadFound(false))); },
   deldir(t) { act(() => api("/api/local", { modelDirs: (S.main.modelDirs || []).filter(x => x !== t.dataset.dir) }).then(() => loadFound(false))); },
   listopen(t) { store.source = "hf"; store.q = t.dataset.q; store.results = null; draw(true); window.scrollTo(0, 0); },
@@ -990,22 +1041,15 @@ const actions = {
   },
   delmodel(t) { if (confirm(`Delete ${t.dataset.file} from ${t.dataset.name}? You can download it again later.`)) api("/api/storage", { node: t.dataset.node, action: "delete_model", file: t.dataset.file }).then(loadDisk).catch(e => toast(e.message)); },
   clearcache(t) { if (confirm(`Clear ${t.dataset.name}'s share of the model? It is downloaded again the next time it is needed.`)) api("/api/storage", { node: t.dataset.node, action: "clear_cache" }).then(loadDisk).catch(e => toast(e.message)); },
-  quit() { if (confirm("Quit Potluck on this computer? Any running model stops.")) api("/api/quit", {}).then(() => { $("#app").innerHTML = `<p class="muted center">Potluck has quit. You can close this tab.</p>`; S = null; }); },
-  magnet(t) { navigator.clipboard.writeText(t.dataset.magnet).then(() => toast("Torrent link copied. Paste it into your torrent app."), () => toast("Could not copy. Your browser blocked it.")); },
+  quit() { if (confirm("Quit Potluck on this computer? Any running model stops.")) api("/api/quit", {}).then(() => { clearTimeout(refreshTimer); $("#app").innerHTML = `<p class="muted center">Potluck has quit. You can close this tab.</p>`; S = null; }); },
+  async magnet(t) { const ok = await copyToClipboard(t.dataset.magnet); toast(ok ? "Torrent link copied. Paste it into your torrent app." : "Could not copy. Your browser blocked it."); },
   async aicopy() {
     if (!ai.text) await loadAI();
     // Copy right away, inside the click, from the text already here (it is at most 15 s old).
-    let ok = false;
-    try { await navigator.clipboard.writeText(ai.text); ok = true; } catch (e) {
-      const t = document.createElement("textarea");
-      t.value = ai.text; t.setAttribute("readonly", ""); t.style.cssText = "position:fixed;top:-1000px";
-      document.body.appendChild(t); t.select();
-      try { ok = document.execCommand("copy"); } catch (e2) { ok = false; }
-      t.remove();
-    }
+    const ok = await copyToClipboard(ai.text);
     if (!ok) { ai.open = true; draw(true); toast("Your browser blocked copying. Select the text below and copy it."); return; }
     ai.copied = true; draw(true); toast("Copied. Paste it into your AI.");
-    setTimeout(() => { ai.copied = false; draw(true); }, 3000);
+    setTimeout(() => { ai.copied = false; draw(); }, 3000);
     loadAI();
   },
   aishow() { ai.open = !ai.open; draw(true); },
@@ -1029,13 +1073,10 @@ const actions = {
   },
   async contcopy() {
     if (!cont.data) await loadCont();
-    const text = (cont.data && cont.data.prompt) || ""; let ok = false;
-    try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
-      const t = document.createElement("textarea"); t.value = text; t.style.cssText = "position:fixed;top:-1000px"; document.body.appendChild(t); t.select();
-      try { ok = document.execCommand("copy"); } catch (e2) { ok = false; } t.remove();
-    }
+    const text = (cont.data && cont.data.prompt) || "";
+    const ok = await copyToClipboard(text);
     if (!ok) { cont.showPrompt = true; draw(true); toast("Your browser blocked copying. Select the text and copy it."); return; }
-    cont.copied = true; draw(true); toast("Copied. Paste it into a chat with your AI."); setTimeout(() => { cont.copied = false; draw(true); }, 3000);
+    cont.copied = true; draw(true); toast("Copied. Paste it into a chat with your AI."); setTimeout(() => { cont.copied = false; draw(); }, 3000);
   },
   contshow() { cont.showPrompt = !cont.showPrompt; draw(true); },
   contforget() { if (confirm("Forget everything brought over from your earlier AI setup? Your original files are not touched.")) api("/api/continuity", { action: "forget" }).then(() => { cont.msg = ""; return loadCont(); }).catch(e => toast(e.message)); },
@@ -1092,7 +1133,6 @@ document.addEventListener("keydown", e => {
 window.addEventListener("hashchange", () => { const h = location.hash.slice(1); if (h && h !== tab) { tab = h; draw(true); } });
 
 refresh();
-setInterval(refresh, 1500);
 
 // ---------- Ask Potluck: the built-in helper (helper.go) ----------
 // A small model of Potluck's own sets Potluck up and answers questions, using Potluck's own
@@ -1102,7 +1142,7 @@ setInterval(refresh, 1500);
     recommend_model: "Compared models for your computers", install_model: "Starting a model", stop_model: "Stopping the model",
     add_computer_steps: "Looked up how to add a computer", pair_phone: "Made a phone pairing code", add_ai_connection: "Connecting your other AI app" };
   const EXAMPLES = ["Install the best model my computers can run", "Help me add my other computers", "Put Potluck on another drive", "Connect my iPhone"];
-  let id = null, timer = null, last = null;
+  let id = null, timer = null, last = null, fails = 0;
   // Bold, code and list bullets; everything escaped first.
   const lightMd = t => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>").replace(/^\s*[-*] /gm, "• ");
   const css = document.createElement("style");
@@ -1115,7 +1155,7 @@ setInterval(refresh, 1500);
   .ask-in{display:flex;gap:8px;padding:10px;border-top:1px solid var(--line)}.ask-in textarea{flex:1;resize:none;font:inherit;border:1px solid var(--line);border-radius:8px;padding:8px;background:var(--bg);color:var(--ink)}`;
   document.head.appendChild(css);
   const btn = document.createElement("button");
-  btn.className = "ask-btn"; btn.textContent = "Ask Potluck"; btn.setAttribute("aria-expanded", "false");
+  btn.className = "ask-btn"; btn.textContent = "Ask Potluck"; btn.setAttribute("aria-expanded", "false"); btn.hidden = true;
   const box = document.createElement("div");
   box.className = "ask"; box.setAttribute("role", "dialog"); box.setAttribute("aria-label", "Ask Potluck");
   box.innerHTML = `<div class="row spread" style="padding:10px 14px;border-bottom:1px solid var(--line)"><b>Ask Potluck</b><span><button class="link" data-x="new">New</button> · <button class="link" data-x="close">Close</button></span></div>
@@ -1130,16 +1170,24 @@ setInterval(refresh, 1500);
     text = (text || "").trim(); if (!text) return;
     if (!id) log.innerHTML = "";
     log.insertAdjacentHTML("beforeend", `<div class="ask-me">${esc(text)}</div><div class="ask-act" data-wait>Working…</div>`);
-    try { const r = await api("/api/ask", { id, text }); id = r.id; poll(); } catch (e) { log.insertAdjacentHTML("beforeend", `<div class="err">${esc(e.message)}</div>`); }
+    try { const r = await api("/api/ask", { id, text }); id = r.id; fails = 0; poll(); }
+    catch (e) { const w = log.querySelector("[data-wait]"); if (w) w.remove(); log.insertAdjacentHTML("beforeend", `<div class="err">${esc(e.message)}</div>`); }
   };
   const poll = () => { clearTimeout(timer); timer = setTimeout(tick, 900); };
   async function tick() {
     if (!id) return;
-    let s; try { s = await api("/api/ask?id=" + encodeURIComponent(id)); } catch (e) { return poll(); }
-    const key = JSON.stringify([s.messages.length, s.status, s.question && s.question.id, s.helper && s.helper.note]);
+    let s;
+    try { s = await api("/api/ask?id=" + encodeURIComponent(id)); fails = 0; }
+    catch (e) {
+      if (++fails < 5) return poll();
+      log.insertAdjacentHTML("beforeend", `<div class="err">Lost connection to the helper. <button class="link" data-x="retry">Retry</button></div>`);
+      return;
+    }
+    const msgs = Array.isArray(s.messages) ? s.messages : [];
+    const key = JSON.stringify([msgs.length, s.status, s.question && s.question.id, s.helper && s.helper.note]);
     if (key !== last) {
       last = key;
-      log.innerHTML = s.messages.map(m => m.role === "user" ? `<div class="ask-me">${esc(m.content)}</div>`
+      log.innerHTML = msgs.map(m => m.role === "user" ? `<div class="ask-me">${esc(m.content)}</div>`
         : m.role === "assistant" ? (m.content && m.content.trim() ? `<div class="ask-it">${lightMd(m.content.trim())}</div>` : "")
         : m.name && m.name !== "ask_user" ? `<div class="ask-act">✓ ${esc(ACTIONS[m.name] || m.name)}${m.state === "error" ? " (didn't work)" : ""}</div>` : "").join("")
         + (s.status === "working" ? `<div class="ask-act">${s.helper && s.helper.phase !== "ready" ? "Getting the helper ready" + (s.helper.note ? ": " + esc(s.helper.note) : "…") : "Working…"}</div>` : "")
@@ -1155,14 +1203,18 @@ setInterval(refresh, 1500);
     }
     if (s.status === "working" || s.status === "waiting") poll();
   }
-  const answer = async a => { const q = qbox.dataset.q; qbox.hidden = true; try { await api("/api/ask", { id, question: q, answer: a }); } catch (e) {} last = null; poll(); };
+  const answer = async a => { const q = qbox.dataset.q; qbox.hidden = true; try { await api("/api/ask", { id, question: q, answer: a }); } catch (e) {} last = null; fails = 0; poll(); };
   box.addEventListener("click", e => {
     const t = e.target.closest("button"); if (!t) return;
     if (t.dataset.ex) return send(t.dataset.ex);
     if (t.dataset.ans) return answer(t.dataset.ans);
     if (t.dataset.x === "send") { const v = ta.value; ta.value = ""; return send(v); }
+    if (t.dataset.x === "retry") { fails = 0; return poll(); }
     if (t.dataset.x === "close") { box.classList.remove("open"); btn.setAttribute("aria-expanded", "false"); return; }
-    if (t.dataset.x === "new") { if (id) api("/api/ask", { id, stop: true }).catch(() => {}); id = null; last = null; clearTimeout(timer); qbox.hidden = true; intro(); }
+    if (t.dataset.x === "new") { if (id) api("/api/ask", { id, stop: true }).catch(() => {}); id = null; last = null; fails = 0; clearTimeout(timer); qbox.hidden = true; intro(); }
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && box.classList.contains("open")) { box.classList.remove("open"); btn.setAttribute("aria-expanded", "false"); btn.focus(); }
   });
   ta.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); const v = ta.value; ta.value = ""; send(v); } });
   qbox.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.matches("input") && e.target.value.trim()) answer(e.target.value.trim()); });

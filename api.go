@@ -21,6 +21,7 @@ var webFS embed.FS
 
 // App ties the pieces together on one computer.
 type App struct {
+	mu     sync.RWMutex
 	dir    string
 	id     *Identity
 	cfg    *ConfigStore
@@ -34,6 +35,18 @@ type App struct {
 	fwState string
 }
 
+func (app *App) getHost() *Host {
+	app.mu.RLock()
+	defer app.mu.RUnlock()
+	return app.host
+}
+
+func (app *App) getHelper() *Helper {
+	app.mu.RLock()
+	defer app.mu.RUnlock()
+	return app.helper
+}
+
 // setRole turns this computer into the main computer or a helper. It can be called once.
 func (app *App) setRole(role string) error {
 	if role == "reset" {
@@ -42,6 +55,8 @@ func (app *App) setRole(role string) error {
 		app.cfg.Update(func(c *Config) { c.Role, c.Single = "", false })
 		return nil
 	}
+	app.mu.Lock()
+	defer app.mu.Unlock()
 	if app.host != nil || app.helper != nil {
 		return errors.New("this computer already has a job. To change it, use Change this computer's job, then quit Potluck and open it again")
 	}
@@ -108,6 +123,10 @@ func (app *App) serveUI() error {
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Check for a newer page each time, so an upgrade is never mixed with old scripts.
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		static.ServeHTTP(w, r)
 	}))
 
@@ -128,19 +147,28 @@ func (app *App) serveUI() error {
 			writeJSON(w, out)
 		})
 	}
+	apiPost := func(path string, fn func(r *http.Request) (any, error)) {
+		api(path, func(r *http.Request) (any, error) {
+			if r.Method != http.MethodPost {
+				return nil, errors.New("send this as a POST")
+			}
+			return fn(r)
+		})
+	}
 	body := func(r *http.Request, v any) error {
 		return json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(v)
 	}
 	needMain := func() (*Host, error) {
-		if app.host == nil {
+		h := app.getHost()
+		if h == nil {
 			return nil, errors.New("this is not the main computer")
 		}
-		return app.host, nil
+		return h, nil
 	}
 
 	api("/api/state", func(r *http.Request) (any, error) { return app.state(), nil })
 
-	api("/api/role", func(r *http.Request) (any, error) {
+	apiPost("/api/role", func(r *http.Request) (any, error) {
 		var in struct{ Role string }
 		if err := body(r, &in); err != nil {
 			return nil, err
@@ -307,6 +335,9 @@ func (app *App) serveUI() error {
 		if err != nil {
 			return nil, errors.New("could not read that model: " + err.Error())
 		}
+		if m.Vision != nil {
+			info.OtherBytes += m.Vision.Size
+		}
 		info.PlanCtx = 8192 // the set-up sheet's usual choice; the start plans for the size picked
 		if c, err := strconv.Atoi(r.URL.Query().Get("ctx")); err == nil && c > 0 {
 			info.PlanCtx = c
@@ -428,11 +459,14 @@ func (app *App) serveUI() error {
 		st := h.sessionStore()
 		if r.Method == http.MethodGet {
 			s := st.get(r.URL.Query().Get("id"))
-			if s == nil || s.Kind != "helper" {
+			if s == nil {
 				return nil, errors.New("no such conversation")
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
+			if s.Kind != "helper" {
+				return nil, errors.New("no such conversation")
+			}
 			return map[string]any{"id": s.ID, "status": s.Status, "error": s.Error, "messages": s.Messages, "question": s.Question, "helper": h.HelperStatus()}, nil
 		}
 		var in struct {
@@ -444,7 +478,14 @@ func (app *App) serveUI() error {
 		}
 		var s *Session
 		if in.ID != "" {
-			if s = st.get(in.ID); s == nil || s.Kind != "helper" {
+			s = st.get(in.ID)
+			if s == nil {
+				return nil, errors.New("no such conversation")
+			}
+			s.mu.Lock()
+			isHelper := s.Kind == "helper"
+			s.mu.Unlock()
+			if !isHelper {
 				return nil, errors.New("no such conversation")
 			}
 		}
@@ -727,6 +768,7 @@ func (app *App) serveUI() error {
 			}
 			if in.ThinkBudget != nil && *in.ThinkBudget >= 0 {
 				c.ThinkBudget = *in.ThinkBudget
+				setThinkBackstop(c.ThinkBudget)
 			}
 			if in.IgnoreThermal != nil {
 				c.IgnoreThermal = *in.IgnoreThermal
@@ -841,12 +883,12 @@ func (app *App) serveUI() error {
 
 	// Browser OAuth redirect target (loopback host + one-time cryptographic state check).
 	mux.HandleFunc("/api/hf/oauth/callback", func(w http.ResponseWriter, r *http.Request) {
-		host, _, _ := net.SplitHostPort(r.Host)
-		if host != "127.0.0.1" && host != "localhost" {
+		if !isLoopbackHost(r.Host) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		if app.host == nil {
+		h := app.getHost()
+		if h == nil {
 			http.Error(w, "not the main computer", http.StatusBadRequest)
 			return
 		}
@@ -856,7 +898,7 @@ func (app *App) serveUI() error {
 			_, _ = w.Write([]byte("<!doctype html><html><body><h2>Hugging Face sign-in cancelled</h2><p>" + htmlEscape(firstNonEmpty(r.URL.Query().Get("error_description"), e)) + "</p></body></html>"))
 			return
 		}
-		res, err := app.host.CompleteHFOAuth(r.Context(), r.URL.Query().Get("state"), r.URL.Query().Get("code"))
+		res, err := h.CompleteHFOAuth(r.Context(), r.URL.Query().Get("state"), r.URL.Query().Get("code"))
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte("<!doctype html><html><body><h2>Hugging Face sign-in failed</h2><p>" + htmlEscape(err.Error()) + "</p></body></html>"))
@@ -869,15 +911,23 @@ func (app *App) serveUI() error {
 		_, _ = w.Write([]byte("<!doctype html><html><body><h2>Signed in to Hugging Face" + who + "</h2><p>You can close this window and return to Potluck.</p></body></html>"))
 	})
 
-	api("/api/stop", func(r *http.Request) (any, error) {
-		h, err := needMain()
-		if err != nil {
-			return nil, err
+	apiPost("/api/stop", func(r *http.Request) (any, error) {
+		var in struct {
+			Sync bool `json:"sync"`
 		}
-		h.mu.Lock()
-		h.paused, h.pauseWhy = nil, ""
-		h.mu.Unlock()
-		go h.Stop()
+		_ = body(r, &in)
+		if h := app.getHost(); h != nil {
+			h.mu.Lock()
+			h.paused, h.pauseWhy = nil, ""
+			h.mu.Unlock()
+			if in.Sync {
+				h.Stop()
+			} else {
+				go h.Stop()
+			}
+			return nil, nil
+		}
+		app.agent.Stop()
 		return nil, nil
 	})
 
@@ -968,15 +1018,15 @@ func (app *App) serveUI() error {
 		return map[string]StorageReport{app.id.FP: app.agent.Storage()}, nil
 	})
 
-	api("/api/yield", func(r *http.Request) (any, error) {
+	apiPost("/api/yield", func(r *http.Request) (any, error) {
 		var in struct {
 			Quit         bool `json:"quit"`
 			PauseLending bool `json:"pauseLending"`
 		}
 		_ = body(r, &in)
 		var rep YieldReport
-		if app.host != nil {
-			rep = app.host.Yield(in.PauseLending)
+		if h := app.getHost(); h != nil {
+			rep = h.Yield(in.PauseLending)
 		} else {
 			app.agent.Stop()
 			app.agent.stopAllAux()
@@ -994,10 +1044,10 @@ func (app *App) serveUI() error {
 		return rep, nil
 	})
 
-	api("/api/quit", func(r *http.Request) (any, error) {
+	apiPost("/api/quit", func(r *http.Request) (any, error) {
 		go func() {
-			if app.host != nil {
-				app.host.Yield(false)
+			if h := app.getHost(); h != nil {
+				h.Yield(false)
 			}
 			app.agent.Stop()
 			app.agent.stopAllAux()
@@ -1010,7 +1060,7 @@ func (app *App) serveUI() error {
 
 	api("/api/autostart", app.autostartAPI)
 
-	api("/api/firewall", func(r *http.Request) (any, error) {
+	apiPost("/api/firewall", func(r *http.Request) (any, error) {
 		if _, err := needMain(); err != nil {
 			return nil, err
 		}
@@ -1038,7 +1088,7 @@ func (app *App) serveUI() error {
 		return map[string]string{"log": st.HeadLog}, nil
 	})
 
-	srv := &http.Server{Addr: "127.0.0.1:" + strconv.Itoa(portUI), Handler: mux}
+	srv := &http.Server{Addr: "127.0.0.1:" + strconv.Itoa(portUI), Handler: mux, ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 120 * time.Second}
 	return srv.ListenAndServe()
 }
 
@@ -1056,8 +1106,8 @@ func (app *App) firewall() string {
 func (app *App) state() map[string]any {
 	c := app.cfg.Get()
 	out := map[string]any{"version": version, "role": c.Role, "id": app.id.FP}
-	if app.host != nil {
-		h := app.host
+	h, helper := app.getHost(), app.getHelper()
+	if h != nil {
 		_ = h.planNodes() // refreshes each node's offer and whether it may work now
 		h.mu.Lock()
 		nodes := make([]Node, 0, len(h.nodes))
@@ -1114,14 +1164,26 @@ func (app *App) state() map[string]any {
 			"hfOAuthConfigured": h.hfOAuthClientID("") != "", "hfOAuthClientID": c.HFOAuthClientID, "ceilings": c.Ceilings, "maxSteps": c.MaxSteps, "thinkBudget": c.ThinkBudget, "ignoreThermal": c.IgnoreThermal,
 		}
 	}
-	if app.helper != nil {
-		out["helper"] = map[string]any{"link": app.helper.State(), "info": app.agent.Info(), "status": app.agent.Status(), "dataDir": app.dir}
+	if helper != nil {
+		out["helper"] = map[string]any{"link": helper.State(), "info": app.agent.Info(), "status": app.agent.Status(), "dataDir": app.dir}
 	}
-	if app.host == nil && app.helper == nil {
+	if h == nil && helper == nil {
 		out["info"] = app.agent.Info()
 		out["hasToken"] = app.token != nil
 	}
 	return out
+}
+
+func isLoopbackHost(hostport string) bool {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		host = strings.Trim(hostport, "[]")
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // panelAllowed: only Potluck's own panel page may call the panel's API. The address must be
@@ -1130,8 +1192,14 @@ func (app *App) state() map[string]any {
 // browser first asking this server, which never agrees. Without it any page the person opens
 // could stop, unpair or quit Potluck with a plain link or image (several actions need no body).
 func panelAllowed(r *http.Request) bool {
-	host, _, _ := net.SplitHostPort(r.Host)
-	if host != "127.0.0.1" && host != "localhost" {
+	if !isLoopbackHost(r.Host) {
+		return false
+	}
+	if o := r.Header.Get("Origin"); o != "" {
+		if !isLoopbackHost(strings.TrimPrefix(strings.TrimPrefix(o, "http://"), "https://")) {
+			return false
+		}
+	} else if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" {
 		return false
 	}
 	return r.Header.Get("X-Potluck") == "1"

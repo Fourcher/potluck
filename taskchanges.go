@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,11 +48,19 @@ func (st *sessionStore) backupManifest(s *Session) map[string]backupEntry {
 
 // backupBefore keeps a file as it is before the task first changes it.
 func (st *sessionStore) backupBefore(s *Session, root, rel string) error {
-	p, err := inRoot(root, rel)
+	return st.backupBeforeRoots(s, root, nil, false, rel)
+}
+
+func (st *sessionStore) backupBeforeRoots(s *Session, root string, extra []string, unrestricted bool, rel string) error {
+	p, err := inRoots(root, extra, unrestricted, rel)
 	if err != nil {
 		return err
 	}
-	key, _ := filepath.Rel(filepath.Clean(mustReal(root)), p)
+	realRoot := filepath.Clean(mustReal(root))
+	if !within(realRoot, p) {
+		return nil // extra-root or unrestricted path outside project root: skip relative project backup
+	}
+	key, _ := filepath.Rel(realRoot, p)
 	key = filepath.ToSlash(key)
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
@@ -316,19 +325,12 @@ func gitContext(root string) string {
 		return ""
 	}
 	run := func(args ...string) string {
-		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...)
 		hideWindow(cmd)
-		done := make(chan []byte, 1)
-		go func() { b, _ := cmd.Output(); done <- b }()
-		select {
-		case b := <-done:
-			return strings.TrimSpace(string(b))
-		case <-time.After(10 * time.Second):
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			return ""
-		}
+		b, _ := cmd.Output()
+		return strings.TrimSpace(string(b))
 	}
 	status := run("status", "--short", "--branch")
 	if status == "" {
@@ -418,8 +420,16 @@ func gitChanges(root, base string, untrackedThen []string) []TaskChange {
 		if was[f] {
 			continue
 		}
-		b, _ := os.ReadFile(filepath.Join(root, filepath.FromSlash(f)))
-		out = append(out, TaskChange{Path: f, Kind: "created", Diff: unifiedDiff(f, "", string(b))})
+		p := filepath.Join(root, filepath.FromSlash(f))
+		if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+			continue
+		}
+		b := readBoundedFile(p, 4<<20)
+		diff := "(binary file)"
+		if isText(b) {
+			diff = unifiedDiff(f, "", string(b))
+		}
+		out = append(out, TaskChange{Path: f, Kind: "created", Diff: diff})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out
@@ -432,15 +442,24 @@ func gitRevert(root, base string, untrackedThen []string, path string, mayUndo f
 		if path != "" && c.Path != path || !mayUndo(c.Path) {
 			continue
 		}
-		if exec.Command("git", "-C", root, "--literal-pathspecs", "cat-file", "-e", base+":"+c.Path).Run() != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		catCmd := exec.CommandContext(ctx, "git", "-C", root, "--literal-pathspecs", "cat-file", "-e", base+":"+c.Path)
+		hideWindow(catCmd)
+		catErr := catCmd.Run()
+		cancel()
+		if catErr != nil {
 			// Not there at the start: the task made it.
 			if err := removeInRoot(root, c.Path); err != nil {
 				return n, err
 			}
 		} else {
 			// The working copy only: what the person had staged stays staged.
-			cmd := exec.Command("git", "-C", root, "--literal-pathspecs", "restore", "--source="+base, "--worktree", "--", c.Path)
-			if out, err := cmd.CombinedOutput(); err != nil {
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Second)
+			cmd := exec.CommandContext(ctx2, "git", "-C", root, "--literal-pathspecs", "restore", "--source="+base, "--worktree", "--", c.Path)
+			hideWindow(cmd)
+			out, err := cmd.CombinedOutput()
+			cancel2()
+			if err != nil {
 				return n, fmt.Errorf("could not put %s back: %s", c.Path, strings.TrimSpace(string(out)))
 			}
 		}
@@ -452,11 +471,15 @@ func gitRevert(root, base string, untrackedThen []string, path string, mayUndo f
 // removeInRoot removes a file the task made: the entry itself (a link, not what it points
 // to), after checking that its folder is inside the project.
 func removeInRoot(root, rel string) error {
-	p := filepath.Join(root, filepath.FromSlash(rel))
+	cleanRoot := filepath.Clean(root)
+	p := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(rel)))
+	if p == cleanRoot {
+		return errors.New("cannot remove the project root folder")
+	}
 	if _, err := inRoot(root, filepath.Dir(rel)); err != nil {
 		return err
 	}
-	if !within(filepath.Clean(root), filepath.Clean(p)) {
+	if !within(cleanRoot, p) {
 		return fmt.Errorf("%s is outside the project folder", rel)
 	}
 	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
@@ -465,13 +488,32 @@ func removeInRoot(root, rel string) error {
 	return nil
 }
 
+func readBoundedFile(path string, maxBytes int64) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	b, _ := io.ReadAll(io.LimitReader(f, maxBytes))
+	return b
+}
+
 // fileHash is what a file holds, for telling whether it changed; "" when it is not there.
 func fileHash(root, rel string) string {
-	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		return ""
+	}
+	f, err := os.Open(p)
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(b)
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, 32<<20)); err != nil {
+		return ""
+	}
+	sum := h.Sum(nil)
 	return hex.EncodeToString(sum[:8])
 }
 

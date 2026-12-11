@@ -39,6 +39,13 @@ func holdUntil(path string, now time.Time) (active bool, until time.Time, reason
 		if s == "" || strings.HasPrefix(s, "#") {
 			continue
 		}
+		low := strings.ToLower(s)
+		if low == "0" || low == "false" || low == "off" || low == "clear" {
+			return false, time.Time{}, ""
+		}
+		if low == "hold" || low == "pause" || low == "paused" || low == "1" || low == "true" {
+			return true, time.Time{}, "compute hold active (" + path + ")"
+		}
 		if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
 			t := time.Unix(secs, 0)
 			if t.After(now) {
@@ -51,10 +58,6 @@ func holdUntil(path string, now time.Time) (active bool, until time.Time, reason
 				return true, t, fmt.Sprintf("compute hold active until %s", t.Format(time.RFC3339))
 			}
 			return false, t, ""
-		}
-		low := strings.ToLower(s)
-		if low == "hold" || low == "pause" || low == "paused" || low == "1" || low == "true" {
-			return true, time.Time{}, "compute hold active (" + path + ")"
 		}
 		break
 	}
@@ -84,6 +87,7 @@ type YieldReport struct {
 func (h *Host) Yield(pauseLending bool) YieldReport {
 	rep := YieldReport{NodeErrors: map[string]string{}}
 	h.mu.Lock()
+	h.yielded = true
 	rep.StoppedMain = h.cluster.Phase != "idle"
 	h.asleep, h.paused, h.pausedInfo, h.pauseWhy = nil, nil, nil, ""
 	h.retry, h.retryWait = nil, 0
@@ -135,7 +139,11 @@ func (h *Host) Yield(pauseLending bool) YieldReport {
 				}
 				h.mu.Unlock()
 				lim.Enabled = false
-				_ = h.call(id, "set_limits", map[string]any{"limits": lim}, nil, 15*time.Second)
+				if err := h.call(id, "set_limits", map[string]any{"limits": lim}, nil, 15*time.Second); err != nil {
+					mu.Lock()
+					rep.NodeErrors[names[id]] = "pause lending: " + err.Error()
+					mu.Unlock()
+				}
 			}
 			h.refreshNode(id)
 			mu.Lock()
@@ -270,7 +278,7 @@ func statusCommand(dataDir string) int {
 
 // stopCommand cleanly stops the active model (or reaps stray engines if Potluck is not running).
 func stopCommand(dataDir string) int {
-	res, err := panelRequest(http.MethodPost, "/api/stop", map[string]any{}, 60*time.Second)
+	res, err := panelRequest(http.MethodPost, "/api/stop", map[string]any{"sync": true}, 90*time.Second)
 	if err != nil {
 		// Daemon is not running; reap any stale engine processes recorded in engines.pid.
 		before := trackedEnginePIDs(dataDir)

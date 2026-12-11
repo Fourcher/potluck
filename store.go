@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -128,6 +129,10 @@ type hfEntry struct {
 }
 
 func hfTree(repo string) ([]hfEntry, error) {
+	return hfTreeCtx(context.Background(), repo)
+}
+
+func hfTreeCtx(ctx context.Context, repo string) ([]hfEntry, error) {
 	treeCacheMu.Lock()
 	if t, ok := treeCache[repo]; ok && time.Since(t.at) < treeFor {
 		treeCacheMu.Unlock()
@@ -135,7 +140,7 @@ func hfTree(repo string) ([]hfEntry, error) {
 	}
 	treeCacheMu.Unlock()
 	var t []hfEntry
-	if err := httpGetJSON("https://huggingface.co/api/models/"+repo+"/tree/main?recursive=true", &t); err != nil {
+	if err := httpGetJSONCtx(ctx, "https://huggingface.co/api/models/"+repo+"/tree/main?recursive=true", &t); err != nil {
 		return nil, err
 	}
 	treeCacheMu.Lock()
@@ -152,7 +157,11 @@ var (
 
 // hfFiles lists the model files of a Hugging Face repository, smallest first.
 func hfFiles(repo string) ([]StoreFile, error) {
-	tree, err := hfTree(repo)
+	return hfFilesCtx(context.Background(), repo)
+}
+
+func hfFilesCtx(ctx context.Context, repo string) ([]StoreFile, error) {
+	tree, err := hfTreeCtx(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +269,14 @@ func (h *Host) judge(files []StoreFile) {
 		case streamName != "" && streamNamePattern.MatchString(f.File) && f.Size+(4<<30) <= streamDisk:
 			f.Verdict, f.Note = "stream", fmt.Sprintf("Too big for your computers' memory, but %s may run it by streaming from its disk. Checked when you set it up.", streamName)
 		default:
-			f.Verdict, f.Note = "no", fmt.Sprintf("Needs about %s more memory than your computers offer.", humanBytes(need-sum))
+			short := need + int64(len(nodes))*perDeviceOverhead - sum
+			if short <= 0 {
+				short = need - biggest
+			}
+			if short <= 0 {
+				short = perDeviceOverhead
+			}
+			f.Verdict, f.Note = "no", fmt.Sprintf("Needs about %s more memory than your computers offer.", humanBytes(short))
 		}
 		if f.Verdict != "no" {
 			f.Estimates = estimateFile(*f, nodes, profiles)
@@ -385,6 +401,48 @@ func parseHumanSize(s string) int64 {
 	return int64(v * float64(unit))
 }
 
+var (
+	btihHexRe    = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	btihBase32Re = regexp.MustCompile(`^[a-z2-7]{32}$`)
+	btmhHexRe    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	// allowPrivateWebSeeds is only enabled by unit tests running local httptest web-seeds.
+	allowPrivateWebSeeds = false
+)
+
+func isPublicHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() && !ip.IsUnspecified() && !ip.IsMulticast()
+	}
+	ips, err := net.LookupIP(h)
+	if err != nil || len(ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return false
+		}
+	}
+	return true
+}
+
+func safeWebSeedURL(raw string) bool {
+	pu, err := url.Parse(raw)
+	if err != nil || pu.Host == "" {
+		return false
+	}
+	if allowPrivateWebSeeds {
+		return pu.Scheme == "https" || pu.Scheme == "http"
+	}
+	if pu.Scheme != "https" {
+		return false
+	}
+	return isPublicHost(pu.Hostname())
+}
+
 // parseMagnet parses and validates a magnet URI, extracting infohash, display name, trackers, and web seeds.
 func parseMagnet(raw string) (MagnetInfo, error) {
 	raw = strings.TrimSpace(raw)
@@ -396,11 +454,11 @@ func parseMagnet(raw string) (MagnetInfo, error) {
 	var hash string
 	for _, xt := range q["xt"] {
 		low := strings.ToLower(strings.TrimSpace(xt))
-		if h, ok := strings.CutPrefix(low, "urn:btih:"); ok && len(h) >= 32 {
+		if h, ok := strings.CutPrefix(low, "urn:btih:"); ok && (btihHexRe.MatchString(h) || btihBase32Re.MatchString(h)) {
 			hash = h
 			break
 		}
-		if h, ok := strings.CutPrefix(low, "urn:btmh:1220"); ok && len(h) == 64 {
+		if h, ok := strings.CutPrefix(low, "urn:btmh:1220"); ok && btmhHexRe.MatchString(h) {
 			hash = h
 			break
 		}
@@ -416,7 +474,7 @@ func parseMagnet(raw string) (MagnetInfo, error) {
 	}
 	for _, ws := range q["ws"] {
 		ws = strings.TrimSpace(ws)
-		if pu, err := url.Parse(ws); err == nil && (pu.Scheme == "https" || pu.Scheme == "http") && pu.Host != "" {
+		if safeWebSeedURL(ws) {
 			info.WebSeeds = append(info.WebSeeds, ws)
 		}
 	}
@@ -453,7 +511,10 @@ func pirateSearch(q string) ([]StoreModel, error) {
 	if q == "" {
 		q = "gguf"
 	}
-	req, _ := http.NewRequest("GET", strings.TrimRight(pirateBaseURL, "/")+"/s/"+url.PathEscape(q), nil)
+	req, err := http.NewRequest("GET", strings.TrimRight(pirateBaseURL, "/")+"/s/"+url.PathEscape(q), nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("User-Agent", userAgent)
 	res, err := apiClient.Do(req)
 	if err != nil {
@@ -520,11 +581,14 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 		if name == "" || name == "." || name == "/" {
 			name = "pirateface-" + mi.InfoHash[:min(12, len(mi.InfoHash))] + ".gguf"
 		}
+		if !strings.HasSuffix(strings.ToLower(name), ".gguf") {
+			name += ".gguf"
+		}
 		dest := filepath.Join(modelsDir, name)
 		part := dest + ".part"
 		for _, ws := range mi.WebSeeds {
 			_ = os.Remove(part)
-			if err := simpleDownload(ctx, ws, part, expectedSHA256); err == nil {
+			if sum, err := simpleDownloadHash(ctx, ws, part, expectedSHA256); err == nil {
 				if err := os.Rename(part, dest); err != nil {
 					_ = os.Remove(part)
 					return nil, err
@@ -533,7 +597,6 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 				if statErr != nil {
 					return nil, statErr
 				}
-				sum, _ := sha256File(dest)
 				return &PirateDownloadResult{
 					File: name, Path: dest, Size: st.Size(), SHA256: sum,
 					Verified: expectedSHA256 != "" && strings.EqualFold(sum, expectedSHA256),
@@ -563,8 +626,8 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 		}
 		return nil, fmt.Errorf("no BitTorrent client (aria2c, transmission-cli, or webtorrent) is installed on this computer to fetch magnet %s", mi.InfoHash)
 	}
-	stageDir := filepath.Join(modelsDir, ".pirate-"+mi.InfoHash[:min(12, len(mi.InfoHash))])
-	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+	stageDir, err := os.MkdirTemp(modelsDir, ".pirate-*")
+	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(stageDir)
@@ -586,9 +649,10 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 		return nil, fmt.Errorf("%s failed: %v (%s)", method, err, trimTo(strings.TrimSpace(string(out)), 300))
 	}
 
-	// Locate the downloaded .gguf (or largest downloaded file) in stageDir.
+	// Locate the downloaded .gguf files (preserving all shards of multi-part GGUFs) or largest file.
 	var picked string
 	var pickedSize int64
+	var ggufs []string
 	_ = filepath.WalkDir(stageDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
@@ -598,6 +662,9 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 			return nil
 		}
 		isGGUF := strings.HasSuffix(strings.ToLower(d.Name()), ".gguf")
+		if isGGUF {
+			ggufs = append(ggufs, p)
+		}
 		pickedGGUF := strings.HasSuffix(strings.ToLower(picked), ".gguf")
 		if picked == "" || (isGGUF && !pickedGGUF) || (isGGUF == pickedGGUF && info.Size() > pickedSize) {
 			picked, pickedSize = p, info.Size()
@@ -606,6 +673,19 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 	})
 	if picked == "" {
 		return nil, errors.New("torrent finished but produced no model file")
+	}
+	sort.Strings(ggufs)
+	if len(ggufs) > 0 {
+		// For split GGUF torrents, pick part 1 as the primary entry file.
+		for _, g := range ggufs {
+			if firstPart.MatchString(filepath.Base(g)) {
+				picked = g
+				if st, err := os.Stat(g); err == nil {
+					pickedSize = st.Size()
+				}
+				break
+			}
+		}
 	}
 	sum, err := sha256File(picked)
 	if err != nil {
@@ -616,7 +696,14 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 	}
 	finalName := filepath.Base(picked)
 	finalPath := filepath.Join(modelsDir, finalName)
-	if err := os.Rename(picked, finalPath); err != nil {
+	if len(ggufs) > 1 {
+		for _, g := range ggufs {
+			dst := filepath.Join(modelsDir, filepath.Base(g))
+			if err := os.Rename(g, dst); err != nil {
+				return nil, err
+			}
+		}
+	} else if err := os.Rename(picked, finalPath); err != nil {
 		return nil, err
 	}
 	return &PirateDownloadResult{

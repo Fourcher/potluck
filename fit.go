@@ -220,7 +220,11 @@ sizes:
 							}
 						}
 					}
-					if visionMiB > 0 && cardShortMiB(res, visionMiB+cardExtra, budget) > 0 {
+					visionExtra := visionMiB + cardExtra
+					if out.OpOffload {
+						visionExtra -= opOffloadSlackMiB
+					}
+					if visionMiB > 0 && cardShortMiB(res, visionExtra, budget) > 0 {
 						out.VisionCPU = true
 					}
 					var bits []string
@@ -249,7 +253,7 @@ sizes:
 					if len(bits) > 0 {
 						out.Note += " with " + strings.Join(bits, ", ")
 					}
-					canTryOp := auto && len(experts) > 0 && len(req.Workers) == 0 && c/2 >= opOffloadMinCtx
+					canTryOp := auto && req.OpOffloadOK && len(experts) > 0 && len(req.Workers) == 0 && c/2 >= opOffloadMinCtx
 					if !out.OpOffload && plain == nil && canTryOp {
 						plain = &out
 						continue sizes
@@ -315,7 +319,7 @@ func shortParts(res MeasureRes, extra int64, budget map[string]int64) (card, hos
 	if ub := budget[unifiedBudget]; ub > 0 && localUnified > 0 {
 		need := localUnified + res.Host.Self + extra + unifiedMarginMiB
 		if need > ub {
-			short = max(short, need-ub)
+			host = max(host, need-ub)
 		}
 	}
 	for n, self := range perNode {

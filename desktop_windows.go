@@ -18,8 +18,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -37,7 +39,7 @@ const uninstallKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\Potluc
 func init() {
 	desktopBefore = winBefore
 	desktopRun = winRun
-	desktopShow = winShow
+	desktopShow = winShowWait
 }
 
 func installDir() string {
@@ -65,10 +67,15 @@ func winBefore() bool {
 		}
 		return true
 	}
-	// No console in the Windows app: what Potluck prints goes to its log.
+	// No console in the Windows app: what Potluck prints goes to its log (rotated at 10 MiB).
 	if dir := defaultDataDir(); dir != "" {
-		_ = os.MkdirAll(filepath.Join(dir, "logs"), 0o755)
-		if f, err := os.OpenFile(filepath.Join(dir, "logs", "potluck-app.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		logDir := filepath.Join(dir, "logs")
+		_ = os.MkdirAll(logDir, 0o755)
+		logPath := filepath.Join(logDir, "potluck-app.log")
+		if fi, err := os.Stat(logPath); err == nil && fi.Size() > 10<<20 {
+			_ = os.Rename(logPath, logPath+".old")
+		}
+		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 			os.Stdout, os.Stderr = f, f
 		}
 	}
@@ -79,8 +86,11 @@ func winInstall(self, dest string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	// An older Potluck may be running from there: ask it to quit so the file can be replaced.
-	_ = exec.Command("taskkill", "/IM", "Potluck.exe", "/F").Run()
+	// An older Potluck may be running from there: stop only other Potluck.exe processes
+	// (never our own PID) so the file can be replaced cleanly.
+	kill := exec.Command("taskkill", "/IM", "Potluck.exe", "/FI", "PID ne "+strconv.Itoa(os.Getpid()), "/F")
+	kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = kill.Run()
 	time.Sleep(500 * time.Millisecond)
 	data, err := os.ReadFile(self)
 	if err != nil {
@@ -130,19 +140,22 @@ func winUninstall() {
 	_ = os.Remove(filepath.Join(os.Getenv("USERPROFILE"), `Desktop\Potluck.lnk`))
 	_ = registry.DeleteKey(registry.CURRENT_USER, uninstallKey)
 	_ = setAutostart(false, "") // no start at login for a program that is gone
-	// The program can't delete itself while it runs: a moment after it quits, cmd does it.
-	// cmd.exe reads its command line itself, so it is passed exactly as written: Go's usual
-	// argument quoting would garble the quoted folder name.
-	line := `cmd.exe /C ping -n 4 127.0.0.1 >NUL & rmdir /S /Q "` + installDir() + `"`
-	c := exec.Command("cmd.exe")
-	// Detached and out of any job, so it outlives this process and whatever started it.
-	c.SysProcAttr = &syscall.SysProcAttr{CmdLine: line, HideWindow: true, CreationFlags: 0x01000000 | 0x00000008}
-	if c.Start() != nil { // a job that forbids leaving it: start it plainly instead
-		c = exec.Command("cmd.exe")
-		c.SysProcAttr = &syscall.SysProcAttr{CmdLine: line, HideWindow: true, CreationFlags: 0x00000008}
-		_ = c.Start()
+	inst := installDir()
+	if os.Getenv("LOCALAPPDATA") != "" && inst != "" && !strings.ContainsAny(inst, "\"&|<>^%!\r\n") {
+		// The program can't delete itself while it runs: a moment after it quits, cmd does it.
+		line := `cmd.exe /C ping -n 4 127.0.0.1 >NUL & rmdir /S /Q "` + inst + `"`
+		c := exec.Command("cmd.exe")
+		// Detached and out of any job, so it outlives this process and whatever started it.
+		c.SysProcAttr = &syscall.SysProcAttr{CmdLine: line, HideWindow: true, CreationFlags: 0x01000000 | 0x00000008}
+		if c.Start() != nil { // a job that forbids leaving it: start it plainly instead
+			c = exec.Command("cmd.exe")
+			c.SysProcAttr = &syscall.SysProcAttr{CmdLine: line, HideWindow: true, CreationFlags: 0x00000008}
+			_ = c.Start()
+		}
 	}
-	_ = exec.Command("taskkill", "/IM", "Potluck.exe", "/F").Start()
+	kill := exec.Command("taskkill", "/IM", "Potluck.exe", "/F")
+	kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = kill.Start()
 }
 
 var (
@@ -164,7 +177,7 @@ func winRun(ui string) {
 			go func() { // once soon after starting, then daily
 				time.Sleep(30 * time.Second)
 				for {
-					if v, _, err := winLatest(); err == nil && newerVersion(v, version) {
+					if v, _, _, err := winLatest(); err == nil && newerVersion(v, version) {
 						upd.SetTitle("Update to Potluck " + v)
 					}
 					time.Sleep(24 * time.Hour)
@@ -178,6 +191,7 @@ func winRun(ui string) {
 					case <-open.ClickedCh:
 						winShow(ui)
 					case <-quit.ClickedCh:
+						runQuitHook()
 						killAllEngines()
 						systray.Quit()
 						os.Exit(0)
@@ -196,6 +210,26 @@ func winRun(ui string) {
 	winShow(ui)
 }
 
+// winShowWait opens Potluck's window synchronously (used when a second instance brings up
+// the running daemon's panel) and returns when the window closes so no zombie stays behind.
+func winShowWait(ui string) {
+	runtime.LockOSThread()
+	w := webview2.NewWithOptions(webview2.WebViewOptions{
+		AutoFocus: true,
+		DataPath:  filepath.Join(defaultDataDir(), "window"),
+		WindowOptions: webview2.WindowOptions{
+			Title: "Potluck", Width: 1180, Height: 820, IconId: 1, Center: true,
+		},
+	})
+	if w == nil {
+		openBrowser(ui)
+		return
+	}
+	defer w.Destroy()
+	w.Navigate(ui)
+	w.Run()
+}
+
 // winShow opens Potluck's window (one at a time). Without the WebView2 runtime, which comes
 // with Windows 10 and 11, it falls back to the browser.
 func winShow(ui string) {
@@ -207,27 +241,13 @@ func winShow(ui string) {
 	winOpen = true
 	winMu.Unlock()
 	go func() {
-		runtime.LockOSThread()
 		defer func() { winMu.Lock(); winOpen = false; winMu.Unlock() }()
-		w := webview2.NewWithOptions(webview2.WebViewOptions{
-			AutoFocus: true,
-			DataPath:  filepath.Join(defaultDataDir(), "window"),
-			WindowOptions: webview2.WindowOptions{
-				Title: "Potluck", Width: 1180, Height: 820, IconId: 1, Center: true,
-			},
-		})
-		if w == nil {
-			openBrowser(ui)
-			return
-		}
-		defer w.Destroy()
-		w.Navigate(ui)
-		w.Run()
+		winShowWait(ui)
 	}()
 }
 
-// winLatest finds the newest release's version and its Windows app.
-func winLatest() (string, string, error) {
+// winLatest finds the newest release's version, Windows app URL, and SHA256SUMS.txt URL.
+func winLatest() (string, string, string, error) {
 	var rel struct {
 		Tag    string `json:"tag_name"`
 		Assets []struct {
@@ -236,18 +256,24 @@ func winLatest() (string, string, error) {
 		} `json:"assets"`
 	}
 	if err := httpGetJSON("https://api.github.com/repos/Fourcher/potluck/releases/latest", &rel); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	want := "Potluck-windows.exe"
 	if runtime.GOARCH == "arm64" {
 		want = "Potluck-windows-arm.exe"
 	}
+	var appURL, sumsURL string
 	for _, a := range rel.Assets {
 		if a.Name == want {
-			return strings.TrimPrefix(rel.Tag, "v"), a.URL, nil
+			appURL = a.URL
+		} else if a.Name == "SHA256SUMS.txt" {
+			sumsURL = a.URL
 		}
 	}
-	return strings.TrimPrefix(rel.Tag, "v"), "", errors.New("this release has no Windows app")
+	if appURL == "" {
+		return strings.TrimPrefix(rel.Tag, "v"), "", "", errors.New("this release has no Windows app")
+	}
+	return strings.TrimPrefix(rel.Tag, "v"), appURL, sumsURL, nil
 }
 
 // newerVersion compares dotted versions (1.10.0 > 1.9.2); anything after a dash is ignored.
@@ -278,11 +304,17 @@ func newerVersion(a, b string) bool {
 	return false
 }
 
+var winUpdating atomic.Bool
+
 // winUpdate downloads the newest Windows app, checks it against the release's checksums and
 // starts it; it installs itself over this one and opens again.
 func winUpdate(item *systray.MenuItem) {
+	if !winUpdating.CompareAndSwap(false, true) {
+		return
+	}
+	defer winUpdating.Store(false)
 	item.SetTitle("Checking for updates…")
-	v, u, err := winLatest()
+	v, u, sumsURL, err := winLatest()
 	if err != nil {
 		item.SetTitle("Check for updates")
 		winMessage("Potluck", "Could not check for updates: "+err.Error())
@@ -293,43 +325,83 @@ func winUpdate(item *systray.MenuItem) {
 		winMessage("Potluck", "You have the newest Potluck ("+version+").")
 		return
 	}
-	item.SetTitle("Downloading Potluck " + v + "…")
-	res, err := http.Get(u)
-	if err != nil {
+	if sumsURL == "" {
 		item.SetTitle("Update to Potluck " + v)
-		winMessage("Potluck", "The download failed: "+err.Error())
+		winMessage("Potluck", "This release is missing its checksums file, so it was not installed.")
 		return
 	}
-	data, _ := io.ReadAll(io.LimitReader(res.Body, 500<<20))
+	item.SetTitle("Downloading Potluck " + v + "…")
+	client := &http.Client{Timeout: 10 * time.Minute}
+	res, err := client.Get(u)
+	if err != nil || res.StatusCode != http.StatusOK {
+		if res != nil {
+			res.Body.Close()
+		}
+		item.SetTitle("Update to Potluck " + v)
+		msg := "unexpected response"
+		if err != nil {
+			msg = err.Error()
+		} else {
+			msg = res.Status
+		}
+		winMessage("Potluck", "The download failed: "+msg)
+		return
+	}
+	tmpFile, err := os.CreateTemp("", "Potluck-update-*.exe")
+	if err != nil {
+		res.Body.Close()
+		item.SetTitle("Update to Potluck " + v)
+		winMessage("Potluck", "Could not save the update: "+err.Error())
+		return
+	}
+	tmp := tmpFile.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	h := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(tmpFile, h), io.LimitReader(res.Body, 500<<20))
 	res.Body.Close()
-	sums := strings.TrimSuffix(u, filepath.Base(u)) + "SHA256SUMS.txt"
-	sres, err := http.Get(sums)
+	closeErr := tmpFile.Close()
+	if copyErr != nil || closeErr != nil {
+		item.SetTitle("Update to Potluck " + v)
+		winMessage("Potluck", "The download failed before finishing.")
+		return
+	}
+	gotHex := hex.EncodeToString(h.Sum(nil))
+	sumClient := &http.Client{Timeout: 30 * time.Second}
+	sres, err := sumClient.Get(sumsURL)
 	ok := false
 	if err == nil {
-		b, _ := io.ReadAll(io.LimitReader(sres.Body, 1<<20))
-		sres.Body.Close()
-		got := sha256.Sum256(data)
-		for _, line := range strings.Split(string(b), "\n") {
-			f := strings.Fields(line)
-			if len(f) == 2 && f[1] == filepath.Base(u) && f[0] == hex.EncodeToString(got[:]) {
-				ok = true
+		if sres.StatusCode == http.StatusOK {
+			b, rerr := io.ReadAll(io.LimitReader(sres.Body, 1<<20))
+			if rerr == nil {
+				wantName := filepath.Base(u)
+				for _, line := range strings.Split(string(b), "\n") {
+					f := strings.Fields(line)
+					if len(f) == 2 && f[1] == wantName && strings.EqualFold(f[0], gotHex) {
+						ok = true
+						break
+					}
+				}
 			}
 		}
+		sres.Body.Close()
 	}
 	if !ok {
 		item.SetTitle("Update to Potluck " + v)
 		winMessage("Potluck", "The download did not match its checksum, so it was not installed.")
 		return
 	}
-	tmp := filepath.Join(os.TempDir(), "Potluck-update-"+v+".exe")
-	if err := os.WriteFile(tmp, data, 0o755); err != nil {
-		winMessage("Potluck", "Could not save the update: "+err.Error())
-		return
-	}
 	// The new program installs itself over this one (taskkill in winInstall ends this process).
 	if err := exec.Command(tmp).Start(); err != nil {
+		item.SetTitle("Update to Potluck " + v)
 		winMessage("Potluck", "Could not start the update: "+err.Error())
+		return
 	}
+	keepTmp = true
 }
 
 var (

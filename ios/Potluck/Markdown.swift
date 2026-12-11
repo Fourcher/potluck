@@ -23,6 +23,26 @@ struct MarkdownView: View {
                     inline(t).foregroundStyle(.secondary)
                         .padding(.leading, 10)
                         .overlay(alignment: .leading) { Rectangle().fill(.tertiary).frame(width: 3) }
+                case .table(let headers, let rows):
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                            GridRow {
+                                ForEach(Array(headers.enumerated()), id: \.offset) { _, cell in
+                                    inline(cell).font(.footnote.bold())
+                                }
+                            }
+                            Divider()
+                            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                                GridRow {
+                                    ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                                        inline(cell).font(.footnote)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                    }
                 case .rule: Divider()
                 case .paragraph(let t): inline(t)
                 }
@@ -42,48 +62,97 @@ struct MarkdownView: View {
         case heading(Int, String)
         case bullet(String, String, Int)
         case quote(String)
+        case table([String], [[String]])
         case rule
         case paragraph(String)
+    }
+
+    private static func splitCells(_ line: String) -> [String] {
+        var s = line.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("|") { s.removeFirst() }
+        if s.hasSuffix("|") { s.removeLast() }
+        return s.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
     static func blocks(_ text: String) -> [Block] {
         var out: [Block] = []
         var para: [String] = []
+        var quote: [String] = []
         var code: [String]?
+        var fenceChar: Character = "`"
+        var fenceLen = 3
         var lang = ""
-        func flush() {
+        func flushPara() {
             if !para.isEmpty { out.append(.paragraph(para.joined(separator: "\n"))); para = [] }
         }
-        for raw in text.components(separatedBy: "\n") {
+        func flushQuote() {
+            if !quote.isEmpty { out.append(.quote(quote.joined(separator: "\n"))); quote = [] }
+        }
+        func flush() { flushPara(); flushQuote() }
+
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        var idx = 0
+        while idx < lines.count {
+            let raw = lines[idx]
             let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("```") {
-                if let c = code {
-                    out.append(.code(lang, c.joined(separator: "\n")))
+            if var activeCode = code {
+                if let ch = line.first, ch == fenceChar, line.allSatisfy({ $0 == fenceChar }), line.count >= fenceLen {
+                    out.append(.code(lang, activeCode.joined(separator: "\n")))
                     code = nil
                 } else {
-                    flush()
-                    code = []
-                    lang = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    activeCode.append(raw)
+                    code = activeCode
                 }
+                idx += 1
                 continue
             }
-            if code != nil { code!.append(raw); continue }
-            if line.isEmpty { flush(); continue }
-            if let m = line.firstMatch(of: /^(#{1,6})\s+(.*)$/) {
-                flush(); out.append(.heading(m.1.count, String(m.2))); continue
+            if let m = line.firstMatch(of: /^(`{3,}|~{3,})\s*(.*)$/) {
+                flush()
+                let mark = String(m.1)
+                fenceChar = mark.first ?? "`"
+                fenceLen = mark.count
+                lang = String(m.2).trimmingCharacters(in: .whitespaces)
+                code = []
+                idx += 1
+                continue
             }
-            if line.firstMatch(of: /^(-{3,}|\*{3,}|_{3,})$/) != nil { flush(); out.append(.rule); continue }
-            let indent = (raw.prefix { $0 == " " }.count) / 2
+            if line.isEmpty { flush(); idx += 1; continue }
+            if let m = line.firstMatch(of: /^>\s?(.*)$/) {
+                flushPara()
+                quote.append(String(m.1))
+                idx += 1
+                continue
+            }
+            flushQuote()
+            if let m = line.firstMatch(of: /^(#{1,6})\s+(.*)$/) {
+                flushPara(); out.append(.heading(m.1.count, String(m.2))); idx += 1; continue
+            }
+            if line.firstMatch(of: /^(-{3,}|\*{3,}|_{3,})$/) != nil { flushPara(); out.append(.rule); idx += 1; continue }
+            if line.contains("|"), idx + 1 < lines.count,
+               lines[idx + 1].trimmingCharacters(in: .whitespaces).firstMatch(of: /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/) != nil {
+                flushPara()
+                let headers = splitCells(line)
+                idx += 2
+                var rows: [[String]] = []
+                while idx < lines.count {
+                    let rline = lines[idx].trimmingCharacters(in: .whitespaces)
+                    if rline.isEmpty || !rline.contains("|") { break }
+                    rows.append(splitCells(rline))
+                    idx += 1
+                }
+                out.append(.table(headers, rows))
+                continue
+            }
+            let indent = min((raw.prefix { $0 == " " }.count) / 2, 6)
             if let m = line.firstMatch(of: /^[-*+]\s+(.*)$/) {
-                flush(); out.append(.bullet("•", String(m.1), indent)); continue
+                flushPara(); out.append(.bullet("•", String(m.1), indent)); idx += 1; continue
             }
             if let m = line.firstMatch(of: /^(\d+)[.)]\s+(.*)$/) {
-                flush(); out.append(.bullet(m.1 + ".", String(m.2), indent)); continue
-            }
-            if let m = line.firstMatch(of: /^>\s?(.*)$/) {
-                flush(); out.append(.quote(String(m.1))); continue
+                flushPara(); out.append(.bullet(m.1 + ".", String(m.2), indent)); idx += 1; continue
             }
             para.append(line)
+            idx += 1
         }
         if let c = code { out.append(.code(lang, c.joined(separator: "\n"))) } // still being written
         flush()

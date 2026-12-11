@@ -37,8 +37,10 @@ import (
 
 type browserCtl struct {
 	mu      sync.Mutex
+	startMu sync.Mutex
 	dataDir string
 	cmd     *exec.Cmd
+	exited  bool
 	port    int
 	ws      *wsConn
 	nextID  atomic.Int64
@@ -106,8 +108,10 @@ func findBrowser() string {
 
 // ensure starts Potluck's browser window if it is not running, and connects to its page.
 func (b *browserCtl) ensure(ctx context.Context) error {
+	b.startMu.Lock()
+	defer b.startMu.Unlock()
 	b.mu.Lock()
-	if b.ws != nil && b.cmd != nil && b.cmd.ProcessState == nil {
+	if b.ws != nil && b.cmd != nil && !b.exited {
 		b.mu.Unlock()
 		return nil
 	}
@@ -130,16 +134,28 @@ func (b *browserCtl) ensure(ctx context.Context) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("could not start the browser: %w", err)
 	}
-	go func() { _ = cmd.Wait() }()
+	go func(c *exec.Cmd) {
+		_ = c.Wait()
+		b.mu.Lock()
+		if b.cmd == c {
+			b.exited = true
+		}
+		b.mu.Unlock()
+	}(cmd)
 	// Wait for it to answer, then attach to its first page.
 	var target string
 	for i := 0; i < 60 && target == ""; i++ {
-		time.Sleep(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			killTree(cmd.Process.Pid)
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
 		var list []struct {
 			Type string `json:"type"`
 			WS   string `json:"webSocketDebuggerUrl"`
 		}
-		res, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", port))
+		res, err := (&http.Client{Timeout: 2 * time.Second}).Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", port))
 		if err != nil {
 			continue
 		}
@@ -162,7 +178,7 @@ func (b *browserCtl) ensure(ctx context.Context) error {
 		return err
 	}
 	b.mu.Lock()
-	b.cmd, b.port, b.ws = cmd, port, ws
+	b.cmd, b.exited, b.port, b.ws = cmd, false, port, ws
 	b.mu.Unlock()
 	go b.readLoop(ws)
 	for _, m := range []string{"Page.enable", "Runtime.enable"} {
@@ -214,6 +230,11 @@ func (b *browserCtl) call(ctx context.Context, method string, params any) (json.
 	ch := make(chan json.RawMessage, 1)
 	b.pending[id] = ch
 	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		delete(b.pending, id)
+		b.mu.Unlock()
+	}()
 	req, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
 	if err := ws.write(req); err != nil {
 		return nil, err
@@ -290,13 +311,59 @@ const readPageJS = `(() => {
 // waitLoad waits for the page to finish loading (or a few seconds, for pages that never do).
 func (b *browserCtl) waitLoad(ctx context.Context) {
 	for i := 0; i < 40; i++ {
-		v, err := b.eval(ctx, `document.readyState`)
-		if err == nil && string(v) == `"complete"` {
-			time.Sleep(300 * time.Millisecond) // scripts that draw after load
+		if ctx.Err() != nil {
 			return
 		}
-		time.Sleep(250 * time.Millisecond)
+		v, err := b.eval(ctx, `document.readyState`)
+		if err == nil && string(v) == `"complete"` {
+			select {
+			case <-ctx.Done():
+			case <-time.After(300 * time.Millisecond): // scripts that draw after load
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
+}
+
+// browserURLAllowed blocks SSRF against Potluck's own local APIs, Chrome's CDP port, loopback,
+// and cloud metadata/link-local addresses so browser-only permission cannot escalate to host RCE.
+func (b *browserCtl) urlAllowed(raw string) error {
+	if raw == "about:blank" {
+		return nil
+	}
+	pu, err := url.Parse(raw)
+	if err != nil || pu.Host == "" || (pu.Scheme != "http" && pu.Scheme != "https") {
+		return fmt.Errorf("%q is not a web address (http or https)", raw)
+	}
+	host := strings.ToLower(pu.Hostname())
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("refused %q: browser_open cannot access loopback or local Potluck services", raw)
+	}
+	checkIP := func(ip net.IP) error {
+		if ip == nil {
+			return nil
+		}
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("refused %q: browser_open cannot access loopback or link-local addresses", raw)
+		}
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return checkIP(ip)
+	}
+	if ips, err := net.LookupIP(host); err == nil {
+		for _, ip := range ips {
+			if err := checkIP(ip); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // browserTool runs one of the agent's browser tools.
@@ -344,15 +411,24 @@ func browserTool(ctx context.Context, data, who, name string, args map[string]an
 		if !strings.Contains(u, "://") {
 			u = "https://" + u
 		}
-		// Web pages only: a file:// address would hand the task any file on this computer,
-		// past its file permissions and its project folder.
-		if pu, err := url.Parse(u); err != nil || !(pu.Host != "" && (pu.Scheme == "http" || pu.Scheme == "https") || u == "about:blank") {
-			return "", fmt.Errorf("%q is not a web address (http or https)", u)
+		// Web pages only: block file://, loopback, Potluck's own local APIs/CDP, and link-local metadata.
+		if err := b.urlAllowed(u); err != nil {
+			return "", err
 		}
 		if _, err := b.call(ctx, "Page.navigate", map[string]string{"url": u}); err != nil {
 			return "", err
 		}
 		b.waitLoad(ctx)
+		// Verify any HTTP redirect did not land on a disallowed loopback/metadata host.
+		if v, err := b.eval(ctx, `location.href`); err == nil {
+			var finalURL string
+			if json.Unmarshal(v, &finalURL) == nil && finalURL != "" {
+				if err := b.urlAllowed(finalURL); err != nil {
+					_, _ = b.call(ctx, "Page.navigate", map[string]string{"url": "about:blank"})
+					return "", fmt.Errorf("redirected to blocked address: %w", err)
+				}
+			}
+		}
 		return read()
 	case "browser_read":
 		return read()
@@ -415,7 +491,7 @@ func browserTool(ctx context.Context, data, who, name string, args map[string]an
 		}
 		_ = json.Unmarshal(raw, &s)
 		img, _ := base64.StdEncoding.DecodeString(s.Data)
-		path := filepath.Join(data, "browser-shots", time.Now().Format("20060102-150405")+".png")
+		path := filepath.Join(data, "browser-shots", time.Now().Format("20060102-150405.000")+"-"+randomHex(2)+".png")
 		_ = os.MkdirAll(filepath.Dir(path), 0o700)
 		if err := os.WriteFile(path, img, 0o600); err != nil {
 			return "", err
@@ -520,9 +596,20 @@ func (w *wsConn) read() ([]byte, error) {
 		switch op {
 		case 0x8:
 			return nil, io.EOF
-		case 0x9: // ping: answer with a pong carrying the same data
+		case 0x9: // ping: answer with a properly masked pong (RFC 6455 control frames <= 125 bytes)
+			if len(payload) > 125 {
+				payload = payload[:125]
+			}
+			mask := make([]byte, 4)
+			_, _ = rand.Read(mask)
+			pong := make([]byte, 0, 6+len(payload))
+			pong = append(pong, 0x8A, 0x80|byte(len(payload)))
+			pong = append(pong, mask...)
+			for i := range payload {
+				pong = append(pong, payload[i]^mask[i%4])
+			}
 			w.mu.Lock()
-			_, _ = w.c.Write(append([]byte{0x8A, 0x80 | byte(len(payload)), 0, 0, 0, 0}, payload...))
+			_, _ = w.c.Write(pong)
 			w.mu.Unlock()
 			continue
 		case 0xA:

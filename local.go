@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -143,13 +144,22 @@ func (h *Host) idleLoop() {
 // wake loads the model let go by idleLoop again and waits until it is ready. Of several
 // requests arriving together, one starts it and the others wait for that start.
 func (h *Host) wake(timeout time.Duration) error {
+	return h.wakeCtx(context.Background(), timeout)
+}
+
+func (h *Host) wakeCtx(ctx context.Context, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	took := false
 	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		h.mu.Lock()
 		m, ctxSize, solo, phase := h.asleep, h.asleepCtx, h.asleepSolo, h.cluster.Phase
 		take := m != nil && (phase == "idle" || phase == "error")
 		if take {
 			h.asleep, h.waking = nil, true
+			took = true
 		}
 		waking := h.waking
 		h.mu.Unlock()
@@ -169,21 +179,27 @@ func (h *Host) wake(timeout time.Duration) error {
 			if time.Now().After(deadline) {
 				return errors.New("loading the model again took too long")
 			}
-			time.Sleep(500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
 			continue
 		case !waking:
 			return nil // awake (or nothing was resting)
 		}
 		break
 	}
-	defer func() {
-		h.mu.Lock()
-		h.waking = false
-		h.mu.Unlock()
-	}()
+	if took {
+		defer func() {
+			h.mu.Lock()
+			h.waking = false
+			h.mu.Unlock()
+		}()
+	}
 	for time.Now().Before(deadline) {
 		h.mu.Lock()
-		phase, msg := h.cluster.Phase, h.cluster.Error
+		phase, msg, waking := h.cluster.Phase, h.cluster.Error, h.waking
 		h.mu.Unlock()
 		switch phase {
 		case "running":
@@ -191,9 +207,15 @@ func (h *Host) wake(timeout time.Duration) error {
 		case "error":
 			return errors.New(msg)
 		case "idle":
-			return errors.New("the model was stopped")
+			if !waking {
+				return errors.New("the model was stopped")
+			}
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
 	}
 	return errors.New("loading the model again took too long")
 }
@@ -201,5 +223,5 @@ func (h *Host) wake(timeout time.Duration) error {
 // isModelRequest says whether a request to the chat address goes to the model itself.
 func isModelRequest(r *http.Request) bool {
 	p := r.URL.Path
-	return strings.HasPrefix(p, "/v1/") || p == "/completion" || p == "/completions" || p == "/apply-template" || p == "/tokenize" || p == "/props" || p == "/chat/completions"
+	return strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "/slots/") || p == "/completion" || p == "/completions" || p == "/apply-template" || p == "/tokenize" || p == "/props" || p == "/chat/completions"
 }

@@ -27,12 +27,12 @@ struct PotluckApp: App {
         .defaultSize(width: 560, height: 640)
 
         Window("Potluck", id: "chat") {
-            WebView(url: PotluckEngine.chatURL).frame(minWidth: 720, minHeight: 520)
+            WebView(url: PotluckEngine.chatURL, running: delegate.engine.running).frame(minWidth: 720, minHeight: 520)
         }
         .defaultSize(width: 1100, height: 780)
 
         Window("Potluck control panel", id: "panel") {
-            WebView(url: PotluckEngine.panelURL).frame(minWidth: 720, minHeight: 520)
+            WebView(url: PotluckEngine.panelURL, running: delegate.engine.running).frame(minWidth: 720, minHeight: 520)
         }
         .defaultSize(width: 1100, height: 820)
 
@@ -48,8 +48,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     let engine = PotluckEngine()
     let updater = Updater()
     let helper = HelperChat()
+    var openChatRequested: (() -> Void)?
+    private var terminating = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
+            guard self != nil, let closing = note.object as? NSWindow else { return }
+            DispatchQueue.main.async {
+                let visible = NSApp.windows.contains { w in
+                    w !== closing && w.isVisible && w.canBecomeMain && !(w is NSPanel)
+                }
+                if !visible {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
+        }
         MoveToApplications.offerIfNeeded()
         let center = UNUserNotificationCenter.current()
         center.delegate = self
@@ -76,6 +89,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false } // the menu bar item stays
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminating || !engine.running { return .terminateNow }
+        terminating = true
+        Task { @MainActor in
+            await engine.shutDown()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions {
         [.banner, .sound, .list]
     }
@@ -89,10 +112,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         case "REPLY": (r as? UNTextInputNotificationResponse)?.userText
         default: nil
         }
-        if let a = answer, !a.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let a = answer, !a.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             await engine.answer(session: s, question: q, text: a)
         } else {
-            await MainActor.run { NSApp.activate(ignoringOtherApps: true) }
+            await MainActor.run {
+                openChatRequested?()
+                NSApp.activate()
+            }
         }
     }
 }
@@ -113,7 +139,16 @@ struct MenuIcon: View {
                 if engine.role.isEmpty || (engine.role != "helper" && !engine.hasModel) || !UserDefaults.standard.bool(forKey: "welcomed") {
                     NSApp.setActivationPolicy(.regular)
                     openWindow(id: "welcome")
-                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.activate()
+                }
+            }
+            .onAppear {
+                if let del = NSApp.delegate as? AppDelegate {
+                    del.openChatRequested = {
+                        NSApp.setActivationPolicy(.regular)
+                        openWindow(id: "chat")
+                        NSApp.activate()
+                    }
                 }
             }
     }
@@ -127,12 +162,36 @@ struct MenuIcon: View {
     }
 }
 
+struct MenuQuestionRow: View {
+    let q: PotluckEngine.Question
+    let onAnswer: (String) -> Void
+    @State private var reply = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(q.title).font(.callout)
+            if let d = q.detail, !d.isEmpty {
+                Text(d).font(.caption.monospaced()).lineLimit(6).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Yes") { onAnswer("yes") }
+                Button("No") { onAnswer("no") }
+                TextField("Or your answer", text: $reply).onSubmit {
+                    let r = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !r.isEmpty else { return }
+                    reply = ""
+                    onAnswer(r)
+                }
+            }
+        }
+    }
+}
+
 struct MenuContent: View {
     @Environment(PotluckEngine.self) private var engine
     @Environment(Updater.self) private var updater
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
-    @State private var reply = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -152,20 +211,7 @@ struct MenuContent: View {
                 Text(engine.waiting.count == 1 ? "A task is waiting for you" : "\(engine.waiting.count) tasks are waiting for you")
                     .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
                 ForEach(engine.waiting.prefix(3)) { q in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(q.title).font(.callout)
-                        if let d = q.detail, !d.isEmpty {
-                            Text(d).font(.caption.monospaced()).lineLimit(6).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Button("Yes") { Task { await engine.answer(q, "yes") } }.keyboardShortcut(.defaultAction)
-                            Button("No") { Task { await engine.answer(q, "no") } }
-                            TextField("Or your answer", text: $reply).onSubmit {
-                                let r = reply; reply = ""
-                                Task { await engine.answer(q, r) }
-                            }
-                        }
-                    }
+                    MenuQuestionRow(q: q) { ans in Task { await engine.answer(q, ans) } }
                 }
             }
 
@@ -183,14 +229,18 @@ struct MenuContent: View {
             }
 
             Divider()
-            Button { open("helper") } label: { Label("Ask Potluck…", systemImage: "sparkles") }
-            Button { open("chat") } label: { Label("Open chat", systemImage: "bubble.left.and.bubble.right") }
+            if engine.role != "helper" {
+                Button { open("helper") } label: { Label("Ask Potluck…", systemImage: "sparkles") }
+                Button { open("chat") } label: { Label("Open chat", systemImage: "bubble.left.and.bubble.right") }
+            }
             Button { open("panel") } label: { Label("Control panel", systemImage: "slider.horizontal.3") }
             if engine.running {
-                if engine.phase == "running" || engine.phase == "starting" {
-                    Button { Task { await engine.stopModel() } } label: { Label("Stop the model", systemImage: "stop.circle") }
-                } else if !engine.modelTitle.isEmpty {
-                    Button { Task { await engine.startModel() } } label: { Label("Load \(engine.modelTitle)", systemImage: "play.circle") }
+                if engine.role != "helper" {
+                    if engine.phase == "running" || engine.phase == "starting" {
+                        Button { Task { await engine.stopModel() } } label: { Label("Stop the model", systemImage: "stop.circle") }
+                    } else if !engine.modelTitle.isEmpty {
+                        Button { Task { await engine.startModel() } } label: { Label("Load \(engine.modelTitle)", systemImage: "play.circle") }
+                    }
                 }
                 Button { Task { await engine.shutDown() } } label: { Label("Pause Potluck", systemImage: "pause.circle") }
             } else {
@@ -202,9 +252,9 @@ struct MenuContent: View {
             }
             Divider()
             HStack {
-                Button("Settings…") { NSApp.activate(ignoringOtherApps: true); openSettings() }
+                Button("Settings…") { NSApp.activate(); openSettings() }
                 Spacer()
-                Button("Quit") { Task { await engine.shutDown(); NSApp.terminate(nil) } }
+                Button("Quit") { NSApp.terminate(nil) }
             }
             .buttonStyle(.borderless)
         }
@@ -216,7 +266,7 @@ struct MenuContent: View {
     private func open(_ id: String) {
         NSApp.setActivationPolicy(.regular) // a Dock icon while a window is open
         openWindow(id: id)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
     }
 
     private var dotColor: Color {
@@ -258,14 +308,29 @@ struct SettingsView: View {
     @Environment(PotluckEngine.self) private var engine
     @Environment(Updater.self) private var updater
     @State private var atLogin = SMAppService.mainApp.status == .enabled
+    @State private var loginErr = ""
     @State private var dataDir = ""
+
+    private var loginBinding: Binding<Bool> {
+        Binding(
+            get: { atLogin },
+            set: { on in
+                do {
+                    if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                    atLogin = SMAppService.mainApp.status == .enabled
+                    loginErr = ""
+                } catch {
+                    atLogin = SMAppService.mainApp.status == .enabled
+                    loginErr = error.localizedDescription
+                }
+            }
+        )
+    }
 
     var body: some View {
         Form {
-            Toggle("Open Potluck when I log in", isOn: $atLogin)
-                .onChange(of: atLogin) { _, on in
-                    do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } } catch { atLogin = !on }
-                }
+            Toggle("Open Potluck when I log in", isOn: loginBinding)
+            if !loginErr.isEmpty { Text(loginErr).font(.caption).foregroundStyle(.red) }
             LabeledContent("Data folder") {
                 HStack {
                     Text(dataDir).font(.caption).lineLimit(1).truncationMode(.middle)
@@ -290,7 +355,10 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 480)
-        .onAppear { dataDir = engine.dataDir }
+        .onAppear {
+            atLogin = SMAppService.mainApp.status == .enabled
+            dataDir = engine.dataDir
+        }
     }
 }
 
@@ -298,33 +366,58 @@ struct SettingsView: View {
 
 struct WebView: NSViewRepresentable {
     let url: URL
+    let running: Bool
     func makeNSView(context: Context) -> WKWebView {
         let conf = WKWebViewConfiguration()
         conf.preferences.setValue(true, forKey: "developerExtrasEnabled")
         let v = WKWebView(frame: .zero, configuration: conf)
         v.navigationDelegate = context.coordinator
         v.uiDelegate = context.coordinator
+        context.coordinator.wasRunning = running
         v.load(URLRequest(url: url))
         return v
     }
-    func updateNSView(_ v: WKWebView, context: Context) {}
+    func updateNSView(_ v: WKWebView, context: Context) {
+        if running && !context.coordinator.wasRunning {
+            v.load(URLRequest(url: url))
+        }
+        context.coordinator.wasRunning = running
+    }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+        var wasRunning = false
+        private var pendingDownloads: [ObjectIdentifier: (tmp: URL, dest: URL)] = [:]
+        private static let potluckPorts: Set<Int> = [7716, 7720]
+
+        private func isPotluckOrigin(_ u: URL) -> Bool {
+            guard let host = u.host?.lowercased(), host == "127.0.0.1" || host == "localhost" else { return false }
+            guard let port = u.port else { return false }
+            return Self.potluckPorts.contains(port)
+        }
+
         /// Only web and mail links go to the system: a file:// link to a program or an app in
         /// a page the model wrote would otherwise start it with one click.
         private func openOutside(_ u: URL) {
             if ["http", "https", "mailto"].contains(u.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(u) }
         }
-        // Links to other sites open in the person's browser; Potluck's own pages stay here.
+        // Links to other sites open in the person's browser; only Potluck's own local ports stay here.
         // Saving a file (Export all chats, Export as Markdown) is a download, kept here.
         func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction) async -> WKNavigationActionPolicy {
             if a.shouldPerformDownload || ["blob", "data"].contains(a.request.url?.scheme ?? "") && a.navigationType == .linkActivated {
                 return .download
             }
-            if let u = a.request.url, a.navigationType == .linkActivated, u.host != "127.0.0.1", u.host != "localhost" {
-                openOutside(u)
-                return .cancel
+            if let u = a.request.url {
+                let scheme = u.scheme?.lowercased() ?? ""
+                if a.targetFrame?.isMainFrame == true {
+                    if !isPotluckOrigin(u) {
+                        if a.navigationType == .linkActivated { openOutside(u) }
+                        return .cancel
+                    }
+                } else if scheme != "about" && scheme != "blob" && scheme != "data" && !isPotluckOrigin(u) {
+                    if a.navigationType == .linkActivated { openOutside(u) }
+                    return .cancel
+                }
             }
             return .allow
         }
@@ -334,14 +427,29 @@ struct WebView: NSViewRepresentable {
         }
         func webView(_ w: WKWebView, navigationAction a: WKNavigationAction, didBecome d: WKDownload) { d.delegate = self }
         func webView(_ w: WKWebView, navigationResponse r: WKNavigationResponse, didBecome d: WKDownload) { d.delegate = self }
-        /// Where a download goes: the person picks, the way a browser asks.
+        /// Downloads to a temporary file first so an existing file is never lost if a download fails.
         func download(_ d: WKDownload, decideDestinationUsing r: URLResponse, suggestedFilename name: String) async -> URL? {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = name
             panel.canCreateDirectories = true
-            guard panel.runModal() == .OK, let url = panel.url else { return nil }
-            try? FileManager.default.removeItem(at: url) // the person chose to replace it
-            return url
+            guard panel.runModal() == .OK, let dest = panel.url else { return nil }
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("potluck-dl-\(UUID().uuidString)-\(dest.lastPathComponent)")
+            pendingDownloads[ObjectIdentifier(d)] = (tmp: tmp, dest: dest)
+            return tmp
+        }
+        func downloadDidFinish(_ d: WKDownload) {
+            guard let pair = pendingDownloads.removeValue(forKey: ObjectIdentifier(d)) else { return }
+            let fm = FileManager.default
+            if fm.fileExists(atPath: pair.dest.path) {
+                _ = try? fm.replaceItemAt(pair.dest, withItemAt: pair.tmp)
+            } else {
+                try? fm.moveItem(at: pair.tmp, to: pair.dest)
+            }
+        }
+        func download(_ d: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            if let pair = pendingDownloads.removeValue(forKey: ObjectIdentifier(d)) {
+                try? FileManager.default.removeItem(at: pair.tmp)
+            }
         }
         // File and folder choosers (attachments in the chat): WebKit on the Mac shows none unless
         // the app provides it.
@@ -352,21 +460,27 @@ struct WebView: NSViewRepresentable {
             panel.canChooseFiles = true
             return panel.runModal() == .OK ? panel.urls : nil
         }
-        // The microphone, for dictation in the chat: only for Potluck's own pages on this computer.
+        // The microphone, for dictation in the chat: only for Potluck's own local ports.
         func webView(_ w: WKWebView, decideMediaCapturePermissionsFor o: WKSecurityOrigin, initiatedBy f: WKFrameInfo, type: WKMediaCaptureType) async -> WKPermissionDecision {
-            (o.host == "127.0.0.1" || o.host == "localhost") && type == .microphone ? .grant : .deny
+            (o.host == "127.0.0.1" || o.host == "localhost") && Self.potluckPorts.contains(o.port) && type == .microphone ? .grant : .deny
+        }
+        private func presentAlert(_ alert: NSAlert, on window: NSWindow?) async -> NSApplication.ModalResponse {
+            guard let window else { return alert.runModal() }
+            return await withCheckedContinuation { cont in
+                alert.beginSheetModal(for: window) { resp in cont.resume(returning: resp) }
+            }
         }
         func webView(_ w: WKWebView, runJavaScriptConfirmPanelWithMessage m: String, initiatedByFrame f: WKFrameInfo) async -> Bool {
             let alert = NSAlert()
             alert.messageText = m
             alert.addButton(withTitle: "OK")
             alert.addButton(withTitle: "Cancel")
-            return alert.runModal() == .alertFirstButtonReturn
+            return await presentAlert(alert, on: w.window) == .alertFirstButtonReturn
         }
         func webView(_ w: WKWebView, runJavaScriptAlertPanelWithMessage m: String, initiatedByFrame f: WKFrameInfo) async {
             let alert = NSAlert()
             alert.messageText = m
-            alert.runModal()
+            _ = await presentAlert(alert, on: w.window)
         }
         func webView(_ w: WKWebView, runJavaScriptTextInputPanelWithPrompt p: String, defaultText d: String?, initiatedByFrame f: WKFrameInfo) async -> String? {
             let alert = NSAlert()
@@ -376,7 +490,7 @@ struct WebView: NSViewRepresentable {
             alert.accessoryView = field
             alert.addButton(withTitle: "OK")
             alert.addButton(withTitle: "Cancel")
-            return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
+            return await presentAlert(alert, on: w.window) == .alertFirstButtonReturn ? field.stringValue : nil
         }
     }
 }

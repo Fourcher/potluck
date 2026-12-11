@@ -48,20 +48,30 @@ struct QuestionCard: View {
                     .tint(.secondary)
             }
             .disabled(busy)
+            if question.kind != "ask" && question.kind != "plan" {
+                Button { send("always") } label: { Text("Always in this task").frame(maxWidth: .infinity) }
+                    .buttonStyle(.bordered)
+                    .font(.footnote)
+                    .disabled(busy)
+            }
             HStack {
                 TextField("Or answer in your own words", text: $reply, axis: .vertical)
                     .lineLimit(1...4)
                     .textFieldStyle(.roundedBorder)
                     .submitLabel(.send)
-                    .onSubmit { if !reply.isEmpty { send(reply) } }
-                if !reply.isEmpty {
-                    Button("Send") { send(reply) }.disabled(busy)
+                    .onSubmit {
+                        let t = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty { reply = ""; send(t) }
+                    }
+                let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    Button("Send") { reply = ""; send(trimmed) }.disabled(busy)
                 }
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
         }
         .padding(12)
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func send(_ text: String) {
@@ -81,6 +91,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     let model = AppModel()
 
     static let category = "POTLUCK_QUESTION"
+    static let doneCategory = "POTLUCK_DONE"
 
     func application(_ app: UIApplication, didFinishLaunchingWithOptions opts: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         let center = UNUserNotificationCenter.current()
@@ -88,7 +99,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let yes = UNNotificationAction(identifier: "YES", title: "Yes", options: [])
         let no = UNNotificationAction(identifier: "NO", title: "No", options: [.destructive])
         let reply = UNTextInputNotificationAction(identifier: "REPLY", title: "Reply…", options: [], textInputButtonTitle: "Send", textInputPlaceholder: "Your answer")
-        center.setNotificationCategories([UNNotificationCategory(identifier: Self.category, actions: [yes, no, reply], intentIdentifiers: [], options: [])])
+        let qCat = UNNotificationCategory(identifier: Self.category, actions: [yes, no, reply], intentIdentifiers: [], options: [])
+        let dCat = UNNotificationCategory(identifier: Self.doneCategory, actions: [], intentIdentifiers: [], options: [])
+        center.setNotificationCategories([qCat, dCat])
         return true
     }
 
@@ -119,6 +132,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     // A button on the alert was pressed (or the alert itself).
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let info = response.notification.request.content.userInfo
+        let cat = response.notification.request.content.categoryIdentifier
+        if cat == Self.doneCategory, let session = info["session"] as? String {
+            await MainActor.run {
+                model.openTaskID = session
+                model.refreshNow()
+            }
+            return
+        }
         guard let session = info["session"] as? String, let question = info["question"] as? String else { return }
         var answer: String?
         switch response.actionIdentifier {
@@ -127,7 +148,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         case "REPLY": answer = (response as? UNTextInputNotificationResponse)?.userText
         default: break // the alert itself: the app opens on the list
         }
-        if let a = answer, !a.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let a = answer, !a.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let sent = await MainActor.run { model }.answer(session: session, question: question, text: a)
             if !sent, let again = response.notification.request.content.mutableCopy() as? UNMutableNotificationContent {
                 // Never lose an answer quietly: show the question again, saying why.

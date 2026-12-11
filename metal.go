@@ -19,21 +19,47 @@ import (
 var metalMu sync.Mutex
 var metalMiB int64       // the engine's own figure, once known
 var metalTried time.Time // when the engine was last asked
+var wiredLimitMiB uint64
+var wiredLimitAt time.Time
 
 // metalLimit is how much memory the graphics chip may hold on this Mac: a limit set by hand
 // with "sysctl iogpu.wired_limit_mb" if there is one, else the engine's own report, else
 // 74% of the RAM (what macOS allowed on the 16 GB M4 measured above).
 func metalLimit(ram uint64) uint64 {
-	if v, err := strconv.ParseUint(strings.TrimSpace(run(2*time.Second, "sysctl", "-n", "iogpu.wired_limit_mb")), 10, 64); err == nil && v > 0 {
-		return v << 20
-	}
 	metalMu.Lock()
+	wired := wiredLimitMiB
 	m := metalMiB
 	metalMu.Unlock()
+	if wired > 0 {
+		return wired << 20
+	}
 	if m > 0 {
 		return uint64(m) << 20
 	}
 	return ram / 100 * 74
+}
+
+// refreshWiredLimit updates the cached macOS iogpu.wired_limit_mb value outside locks.
+func refreshWiredLimit() {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		return
+	}
+	metalMu.Lock()
+	stale := time.Since(wiredLimitAt) > 30*time.Second
+	if stale {
+		wiredLimitAt = time.Now()
+	}
+	metalMu.Unlock()
+	if !stale {
+		return
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(run(2*time.Second, "sysctl", "-n", "iogpu.wired_limit_mb")), 10, 64)
+	if err != nil {
+		v = 0
+	}
+	metalMu.Lock()
+	wiredLimitMiB = v
+	metalMu.Unlock()
 }
 
 // probeMetal asks an installed engine for the graphics chip's limit ("MTL0: Apple M4 (12124
@@ -42,6 +68,7 @@ func probeMetal(dataDir, enginePath string) {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		return
 	}
+	refreshWiredLimit()
 	metalMu.Lock()
 	if metalMiB > 0 || time.Since(metalTried) < 10*time.Minute {
 		metalMu.Unlock()

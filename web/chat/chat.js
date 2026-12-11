@@ -66,7 +66,15 @@ const estTokens = chars => Math.ceil(chars / 3.5);
 const dur = ms => ms < 60000 ? Math.round(ms / 1000) + " s" : ms < 3600000 ? Math.round(ms / 60000) + " min" : (ms / 3600000).toFixed(1) + " h";
 let toastTimer;
 function toast(t) { const el = $("#toast"); el.textContent = t; el.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 2600); }
-async function copyText(t) { try { await navigator.clipboard.writeText(t); toast("Copied"); } catch { toast("Could not copy"); } }
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); toast("Copied"); return; } catch { }
+  const ta = document.createElement("textarea");
+  ta.value = t; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;top:-1000px";
+  document.body.appendChild(ta); ta.select();
+  let ok = false; try { ok = document.execCommand("copy"); } catch { ok = false; }
+  ta.remove();
+  toast(ok ? "Copied" : "Could not copy");
+}
 function download(name, text, type = "text/plain") { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); }
 const saveSettings = () => Store.set("settings", S.settings);
 function applyTheme() { const t = S.settings.theme; if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.dataset.theme = t; }
@@ -89,8 +97,9 @@ async function poll() {
   clearTimeout(pollTimer);
   const was = S.server && S.server.phase;
   try { S.server = await api("/potluck/state"); } catch { S.server = { phase: "offline", error: "Potluck is not answering." }; }
-  if (running() && (was !== "running" || !S.props)) { try { S.props = await (await fetch("/props")).json(); } catch { S.props = null; } }
-  if (!running()) S.props = null;
+  const localRunning = S.server && (S.server.phase === "running" || S.server.phase === "resting");
+  if (!S.settings.extModel && localRunning && (was !== "running" || !S.props)) { try { S.props = await (await fetch("/props")).json(); } catch { S.props = null; } }
+  if (!localRunning) S.props = null;
   // The setup the user brought over from their earlier AI (Computers > Bring your AI setup
   // over). Only this computer's own browser gets it.
   if (S.server.owner) loadTasks();
@@ -120,7 +129,8 @@ function drawStatus() {
   const s = S.server || {}, chipEl = $("#cluster-chip"), b = $("#banner");
   const helpers = (s.nodes || []).filter(n => n.role === "worker").length;
   let dot = "", line = "", sub = "";
-  if (s.phase === "running") { dot = "ok"; line = modelTitle(); sub = helpers ? `Running on ${helpers + 1} computers` : "Running on one computer"; }
+  if (S.settings.extModel) { dot = "ok"; line = modelTitle(); sub = "Connected via your other AI setup"; }
+  else if (s.phase === "running") { dot = "ok"; line = modelTitle(); sub = helpers ? `Running on ${helpers + 1} computers` : "Running on one computer"; }
   else if (s.phase === "resting") { dot = "ok"; line = modelTitle(); sub = "Resting to free memory · wakes with your message"; }
   else if (s.phase === "starting") { dot = "busy"; line = modelTitle() || "Starting"; sub = "Getting ready…"; }
   else if (s.phase === "error") { dot = "bad"; line = "Could not start"; sub = "See the note above the chat"; }
@@ -130,7 +140,7 @@ function drawStatus() {
   $("#panel-link").hidden = !s.owner; if (s.owner) $("#panel-link").href = s.panel;
   // banner above the thread when the model is not ready
   if (S.compacting) { b.hidden = false; b.className = ""; b.innerHTML = `<span class="waiting"><span class="spin"></span><span>Summarizing this chat so it can continue in a fresh one. This takes a minute.</span></span>`; }
-  else if (s.phase === "running" || s.phase === "resting") b.hidden = true;
+  else if (S.settings.extModel || s.phase === "running" || s.phase === "resting") b.hidden = true;
   else {
     b.hidden = false; b.className = s.phase === "error" || s.phase === "offline" ? "bad" : "";
     if (s.phase === "starting") {
@@ -150,22 +160,34 @@ function drawStatus() {
 // are lists. A crafted export could otherwise put page script into the chat list (an id is
 // drawn inside an attribute) or stop the page from loading at all. Returns null for
 // something that is not a chat.
-function cleanChat(c) {
+function cleanChat(c, imported = false) {
   if (!c || typeof c !== "object" || Array.isArray(c)) return null;
   const str = v => typeof v === "string" ? v : "";
   const n = v => Number.isFinite(Number(v)) ? Number(v) : 0;
+  const cleanStats = st => st && typeof st === "object" && !Array.isArray(st) ? {
+    in: n(st.in), out: n(st.out), tps: n(st.tps), ptps: n(st.ptps), ms: n(st.ms), fresh: n(st.fresh), stopped: !!st.stopped
+  } : undefined;
   const msg = m => {
     if (!m || typeof m !== "object" || !["user", "assistant", "tool", "system"].includes(m.role)) return null;
-    const o = { ...m, content: str(m.content) };
+    const o = { id: /^[A-Za-z0-9_-]{1,64}$/.test(m.id) ? m.id : uid(), role: m.role, content: str(m.content), t: n(m.t) || Date.now() };
     if ("reasoning" in m) o.reasoning = str(m.reasoning);
     if ("bi" in m) o.bi = Math.max(0, Math.floor(n(m.bi)));
     if ("callId" in m) o.callId = str(m.callId);
+    if ("state" in m && typeof m.state === "string") o.state = m.state;
+    if ("error" in m && m.error) o.error = str(m.error);
+    if (m.overflow) o.overflow = true;
+    if (m.cut) o.cut = true;
     // An answer still being written when the page closed: shown as cut off, with Continue.
-    if (o.partial) { delete o.partial; if (o.role === "assistant") o.cut = true; }
+    if (m.partial && o.role === "assistant") o.cut = true;
     if ("name" in m) o.name = str(m.name);
-    o.files = Array.isArray(m.files) ? m.files.filter(f => f && typeof f === "object").map(f => ({ ...f, name: str(f.name), size: n(f.size), text: str(f.text), skipped: typeof f.skipped === "string" ? f.skipped : f.skipped ? "skipped" : "" })) : undefined;
+    if ("stats" in m) { const st = cleanStats(m.stats); if (st) o.stats = st; }
+    o.files = Array.isArray(m.files) ? m.files.filter(f => f && typeof f === "object").map(f => ({
+      name: str(f.name), size: n(f.size), text: str(f.text),
+      image: typeof f.image === "string" && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(f.image) ? f.image : undefined,
+      skipped: typeof f.skipped === "string" ? f.skipped : f.skipped ? "skipped" : ""
+    })) : undefined;
     if (!o.files) delete o.files;
-    o.calls = Array.isArray(m.calls) ? m.calls.filter(x => x && typeof x === "object").map(x => ({ ...x, id: str(x.id), name: str(x.name), args: str(x.args) })) : undefined;
+    o.calls = Array.isArray(m.calls) ? m.calls.filter(x => x && typeof x === "object").map(x => ({ id: str(x.id) || uid(), name: str(x.name), args: str(x.args) })) : undefined;
     if (!o.calls) delete o.calls;
     // Versions of a turn: { content, files, tail } each (see branchFrom).
     if ("branches" in m) {
@@ -179,20 +201,30 @@ function cleanChat(c) {
     }
     return o;
   };
-  const out = { ...newChat(), ...c };
+  const out = newChat();
   out.id = /^[A-Za-z0-9_-]{1,64}$/.test(c.id) ? c.id : uid();
   out.title = str(c.title);
+  out.titled = !!c.titled;
   out.summary = str(c.summary);
   out.starred = !!c.starred;
   out.created = n(c.created) || Date.now();
   out.updated = n(c.updated) || out.created;
   out.used = n(c.used);
+  out.folderName = str(c.folderName);
   out.messages = Array.isArray(c.messages) ? c.messages.map(msg).filter(Boolean) : [];
   const t = c.totals && typeof c.totals === "object" ? c.totals : {};
   out.totals = { in: n(t.in), out: n(t.out), ms: n(t.ms), replies: n(t.replies) };
-  out.grants = c.grants && typeof c.grants === "object" && !Array.isArray(c.grants) ? c.grants : {};
-  if ("session" in c) out.session = str(c.session);
-  if (c.mode === "review") out.mode = "review"; else delete out.mode;
+  // Never import privilege grants, auto-approval flags, or local host project/task bindings from external JSON files.
+  if (!imported) {
+    out.grants = c.grants && typeof c.grants === "object" && !Array.isArray(c.grants) ? c.grants : {};
+    if ("session" in c && c.session) out.session = str(c.session);
+    if (c.task) out.task = true;
+    if (c.approveAll) out.approveAll = true;
+    if (c.project && typeof c.project === "object" && !Array.isArray(c.project) && typeof c.project.root === "string") {
+      out.project = { root: c.project.root, name: str(c.project.name) };
+    }
+    if (c.mode === "review") out.mode = "review";
+  }
   return out;
 }
 // What the chat list keeps of a chat: enough text to search a long chat all the way through,
@@ -239,7 +271,7 @@ function connMenu(a) {
   showPop(a, h, async v => {
     const c = { ...(S.settings.connectors || {}) };
     if (v === "all") ks.forEach(k => c[k.name] = true); else if (v === "none") ks.forEach(k => c[k.name] = false); else if (v.startsWith("c:")) c[v.slice(2)] = !c[v.slice(2)];
-    S.settings.connectors = c; saveSettings(); drawTools();
+    S.settings.connectors = c; saveSettings(); taskPolicySync(); drawTools();
     await loadMCP(true); drawTools();
     if (S.mcp.tools.length) toast(`${S.mcp.tools.length} tools ready from ${new Set(S.mcp.tools.map(t => t.server)).size} connector(s).`);
   });
@@ -272,7 +304,7 @@ async function taskApi(path, body) {
   if (!r.ok) throw new Error(j.error || "Potluck could not do that.");
   return j;
 }
-const fromSMsg = m => m.role === "tool" ? { id: uid(), role: "tool", callId: m.callId, content: m.content, state: m.state } :
+const fromSMsg = m => m.role === "tool" ? { id: uid(), role: "tool", callId: m.callId, name: m.name || "", content: m.content, state: m.state } :
   { id: uid(), role: m.role, content: m.content || "", reasoning: m.reasoning || "", calls: (m.calls || []).map(c => ({ id: c.id, name: c.name, args: c.args })), t: Date.parse(m.at) || Date.now() };
 async function taskLoad() {
   closeTask();
@@ -292,20 +324,33 @@ function taskFollow() {
   // After the connection dropped (the computer slept, the network changed) the browser
   // reconnects by itself, but what was said meanwhile is not sent again: read the task afresh
   // from Potluck instead of adding the next answer to a half one.
-  let dropped = false;
+  let dropped = false, taskRaf = false;
   es.onerror = () => { dropped = true; };
   es.onopen = () => { if (dropped && S.es === es && S.cur === chat) { dropped = false; S.task = null; taskLoad(); } };
   es.onmessage = e => {
     if (S.cur !== chat) return;
-    const ev = JSON.parse(e.data), t = S.task = S.task || {};
+    let ev; try { ev = JSON.parse(e.data); } catch { return; }
+    const t = S.task = S.task || {};
     if (ev.type === "delta") {
       if (!t.live) { t.live = { id: uid(), role: "assistant", content: "", reasoning: "", calls: [], t: Date.now() }; chat.messages.push(t.live); drawThread(); }
       t.live.content += ev.text || ""; t.live.reasoning += ev.reasoning || "";
-      const i = chat.messages.indexOf(t.live), el = $(`.msg[data-i="${i}"] .body`);
-      if (el) el.innerHTML = assistantHTML(t.live, true); scrollDown();
+      if (!taskRaf) {
+        taskRaf = true;
+        requestAnimationFrame(() => {
+          taskRaf = false;
+          if (S.cur !== chat || !t.live) return;
+          const i = chat.messages.indexOf(t.live), el = $(`.msg[data-i="${i}"] .body`);
+          if (el) el.innerHTML = assistantHTML(t.live, true);
+          scrollDown();
+        });
+      }
     } else if (ev.type === "message") {
       const m = fromSMsg(ev.msg);
-      if (ev.msg.role === "assistant" && t.live) chat.messages[chat.messages.indexOf(t.live)] = m; else if (ev.msg.role !== "user") chat.messages.push(m);
+      if (ev.msg.role === "assistant" && t.live) chat.messages[chat.messages.indexOf(t.live)] = m;
+      else if (ev.msg.role === "user") {
+        const last = chat.messages[chat.messages.length - 1];
+        if (!last || last.role !== "user" || last.content !== m.content) chat.messages.push(m);
+      } else chat.messages.push(m);
       t.live = null; drawThread(); scrollDown(); saveChat(chat);
     } else if (ev.type === "question") {
       t.q = ev.question && !ev.question.answer ? ev.question : null; drawThread(); drawTools(); scrollDown(true);
@@ -319,20 +364,29 @@ function taskFollow() {
     }
   };
 }
-async function taskSend(text) {
+async function taskSend(text, files = []) {
   const c = S.cur;
   if (S.task && S.task.q) return taskAnswer(text);
-  c.messages.push({ id: uid(), role: "user", content: text, t: Date.now() });
-  if (!c.title || (c.project && c.title === c.project.name)) c.title = (c.project && c.project.name ? c.project.name + ": " : "") + titleFrom(text);
+  const attached = files.filter(f => !f.skipped && !f.image).map(f => `<file name="${f.name}">\n${f.text}\n</file>`).join("\n\n");
+  const fullText = attached ? (text ? attached + "\n\n" + text : attached) : text;
+  if (!fullText.trim()) return;
+  const userMsg = { id: uid(), role: "user", content: fullText, t: Date.now() };
+  c.messages.push(userMsg);
+  if (!c.title || (c.project && c.title === c.project.name)) c.title = (c.project && c.project.name ? c.project.name + ": " : "") + titleFrom(text || (files[0] && files[0].name) || "Task");
   $("#input").value = ""; autosize(); drawHeader(); drawThread(); scrollDown(true);
   try {
     if (!c.session && c.mode === "review" && !/review|bug|audit|check/i.test(text)) { c.mode = ""; toast("This runs as an ordinary task, not a review: it may change files as your settings allow."); }
-    if (!c.session) { const ss = await taskApi("sessions", { project: c.project && c.project.root ? c.project : null, policy: taskPolicy(), text, mode: c.mode === "review" && c.project && c.project.root ? "review" : "" }); c.session = ss.id; }
-    else await taskApi("sessions/" + c.session + "/message", { text });
+    if (!c.session) { const ss = await taskApi("sessions", { project: c.project && c.project.root ? c.project : null, policy: taskPolicy(), text: fullText, mode: c.mode === "review" && c.project && c.project.root ? "review" : "" }); c.session = ss.id; }
+    else await taskApi("sessions/" + c.session + "/message", { text: fullText });
     // Sent while it works: the answer being written stays where it is (S.task.live).
     if (!(S.task && S.task.status === "working")) S.task = { status: "working" };
     await saveChat(c); taskFollow(); drawTools(); drawThread();
-  } catch (e) { toast(e.message); }
+  } catch (e) {
+    const idx = c.messages.indexOf(userMsg);
+    if (idx >= 0) c.messages.splice(idx, 1);
+    drawThread();
+    toast(e.message);
+  }
 }
 async function taskAnswer(answer) {
   const q = S.task && S.task.q; if (!q) return;
@@ -454,6 +508,7 @@ function projectsSheet() {
   };
   $("#proj-q").addEventListener("input", draw); draw();
   $("#proj-all").addEventListener("click", e => { const it = e.target.closest("[data-pick]"); if (it) { closeSheet(); openProject(it.dataset.pick, it.dataset.name); } });
+  $("#proj-all").addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { const it = e.target.closest("[data-pick]"); if (it) { e.preventDefault(); closeSheet(); openProject(it.dataset.pick, it.dataset.name); } } });
 }
 
 async function openChat(id) {
@@ -492,7 +547,7 @@ async function deleteChat(id) {
   }
   await Store.delChat(id); await Store.del("folder:" + id); dropDraft(id);
   S.chats = S.chats.filter(c => c.id !== id);
-  if (S.cur && S.cur.id === id) { S.gen && stop(); S.cur = newChat(); S.folder = null; S.pending = []; drawAll(); } else drawList();
+  if (S.cur && S.cur.id === id) { S.gen && stop(); closeTask(); S.task = null; S.cur = newChat(); S.folder = null; S.pending = []; drawAll(); } else drawList();
 }
 
 function shownTasks() {
@@ -597,9 +652,12 @@ function drawLive() { // redraw only the message being written
     if (!S.gen || !S.gen.msg || S.gen.chatId !== S.cur.id) return; // nothing being written (a permission question may be on screen)
     const i = S.cur.messages.indexOf(S.gen.msg), el = $(`.msg[data-i="${i}"]`);
     if (!el) return;
-    const m = S.gen.msg, open = $(".think", el) && $(".think", el).open;
+    const m = S.gen.msg, th = $(".think", el), hadContent = !!S.gen.hadContent;
+    const wasOpen = th ? th.open : false;
+    S.gen.hadContent = !!m.content;
     $(".body", el).innerHTML = assistantHTML(m, true);
-    if (m.reasoning && m.content && $(".think", el)) $(".think", el).open = open && !m.content;
+    const thNew = $(".think", el);
+    if (thNew && th) thNew.open = (!hadContent && m.content) ? false : wasOpen;
     const last = $(".body", el).lastElementChild; if (last && m.content) (last.tagName === "DIV" ? $("code", last) || last : last).classList.add("cursor");
     const w = $("[data-wait]", el); if (w) w.innerHTML = m.content || m.reasoning ? "" : `<span class="spin"></span><span>${esc(S.gen.note || "Reading your message…")}</span>`;
     scrollDown();
@@ -639,7 +697,7 @@ function drawFine() {
 function drawTools() {
   const s = S.settings, g = !!S.gen;
   $("#perm").innerHTML = `${ic("shield")}<span>${PERMS[s.perm].name}</span>`;
-  $("#perm").hidden = !S.folder;
+  $("#perm").hidden = !S.folder && !(S.cur && S.cur.project && S.cur.project.root);
   const ag = $("#agent"), canAgent = S.server && S.server.owner;
   ag.hidden = !canAgent; ag.innerHTML = `${ic("term")}<span>${AGENT[s.agent] ? AGENT[s.agent].name : AGENT.off.name}</span>`;
   ag.classList.toggle("on", canAgent && s.agent !== "off"); ag.classList.toggle("warn", canAgent && s.agent === "auto");
@@ -892,7 +950,7 @@ async function runTool(call) {
       return { state: "ok", content: j.text || "(no output)" };
     } catch (e) { return { state: "error", content: "Could not do that: " + (e.message || e) }; }
   }
-  if (c.project && PTOOLS[call.name]) {
+  if (c.project && Object.hasOwn(PTOOLS, call.name)) {
     const kind = call.name === "write_file" || call.name === "edit_file" ? "write" : "read", level = S.settings.perm;
     const needAsk = level === "ask" || level === "none" ? !c.grants[kind] : level === "read" ? kind === "write" && !c.grants.write : false;
     if (needAsk) {
@@ -908,7 +966,7 @@ async function runTool(call) {
     catch (e) { return { state: "error", content: "Could not load that skill: " + (e.message || e) }; }
   }
   if (call.name.startsWith("run_")) {
-    if (!TOOLS[call.name] || !agentOn()) return { state: "denied", content: "Agent mode is off, so nothing can be run." };
+    if (!Object.hasOwn(TOOLS, call.name) || !agentOn()) return { state: "denied", content: "Agent mode is off, so nothing can be run." };
     if (S.settings.agent !== "auto" && !c.grants.run) {
       const v = await askRun(call);
       if (v === "deny") return { state: "denied", content: "The user did not allow this command. Do not try it another way; ask what they would like instead." };
@@ -919,7 +977,7 @@ async function runTool(call) {
   }
   const kind = call.name === "write_file" ? "write" : "read", level = S.settings.perm;
   const needAsk = level === "ask" ? !c.grants[kind] : level === "read" ? kind === "write" && !c.grants.write : false;
-  if (!TOOLS[call.name]) return { state: "error", content: "There is no tool called " + call.name + "." };
+  if (!Object.hasOwn(TOOLS, call.name)) return { state: "error", content: "There is no tool called " + call.name + "." };
   if (needAsk) {
     const v = await askPermission(call, kind);
     if (v === "deny") return { state: "denied", content: "The user did not allow this." };
@@ -996,6 +1054,8 @@ function apiMessages(msgs = S.cur.messages) {
 // and the text is sent as is. Measured: a follow-up then reads only the new message.
 const THINK_EMPTY = "<think>\n\n</think>\n\n", ASSISTANT_OPEN = "<|im_start|>assistant\n";
 function directRoute(withTools) {
+  if (S.settings.extModel) return false;
+  if (S.cur && S.cur.messages.some(m => (m.files || []).some(f => !f.skipped && f.image))) return false;
   const t = (S.props && S.props.chat_template) || "";
   if (S.settings.thinking || !t.includes("enable_thinking is false") || !t.includes("'<think>\\n\\n</think>\\n\\n'") || !t.includes("<|im_start|>")) return false;
   return !withTools || (t.includes("<function=") && t.includes("<parameter="));
@@ -1176,7 +1236,7 @@ async function generate() {
       addUsage(msg.stats);
       // Cut off at the length limit, not finished: say so, with a way to carry on.
       if (finish === "length") msg.cut = true;
-      if (!msg.calls.length || finish !== "tool_calls") break;
+      if (!msg.calls.length) break;
       S.gen.msg = null; drawThread(); scrollDown(true);
       for (const call of msg.calls) {
         const res = abort.signal.aborted ? { state: "denied", content: "Stopped by the user." } : await runTool(call);
@@ -1198,24 +1258,29 @@ async function generate() {
 }
 function stop() { if (!S.gen) return; S.gen.cancelAsk && S.gen.cancelAsk(); S.gen.abort.abort(); }
 async function send(text) {
-  if (S.gen || S.compacting) return;
+  if (S.gen || S.compacting || S.sending) return;
   const t = (text ?? $("#input").value).trim(), files = S.pending;
   if (!t && !files.some(f => !f.skipped)) return;
   if (t.startsWith("/") && !files.length && runSlash(t)) { dropDraft(S.cur && S.cur.id); $("#input").value = ""; autosize(); hideSlash(); drawTools(); return; }
-  stopDictation();
-  dropDraft(S.cur && S.cur.id);
-  if (isTask()) { S.pending = []; drawChips(); return taskSend(t); }
-  const c = S.cur;
-  c.messages.push({ id: uid(), role: "user", content: t, files: files.length ? files : undefined, t: Date.now() });
-  if (!c.title) c.title = titleFrom(t || files[0].name);
-  S.pending = []; $("#input").value = ""; autosize(); hideSlash();
-  drawHeader(); drawChips(); drawThread(); scrollDown(true);
-  await saveChat(c);
-  if (conns().some(k => connOn(k.name))) await loadMCP();
-  // Another chat opened while the connectors started: this message waits in its own chat
-  // (Try again answers it) rather than being answered in the wrong one.
-  if (S.cur !== c) return toast("Your message is saved in its chat; open it and choose Try again to get the answer.");
-  await generate();
+  S.sending = true;
+  try {
+    stopDictation();
+    dropDraft(S.cur && S.cur.id);
+    if (isTask()) { S.pending = []; drawChips(); return await taskSend(t, files); }
+    const c = S.cur;
+    c.messages.push({ id: uid(), role: "user", content: t, files: files.length ? files : undefined, t: Date.now() });
+    if (!c.title) c.title = titleFrom(t || files[0].name);
+    S.pending = []; $("#input").value = ""; autosize(); hideSlash();
+    drawHeader(); drawChips(); drawThread(); scrollDown(true);
+    await saveChat(c);
+    if (conns().some(k => connOn(k.name))) await loadMCP();
+    // Another chat opened while the connectors started: this message waits in its own chat
+    // (Try again answers it) rather than being answered in the wrong one.
+    if (S.cur !== c) return toast("Your message is saved in its chat; open it and choose Try again to get the answer.");
+    await generate();
+  } finally {
+    S.sending = false;
+  }
 }
 // Versions. Trying again, or editing a message, starts a new version of that turn; the
 // earlier ones are kept on the user message and can be brought back with ‹ ›. Only the
@@ -1242,9 +1307,11 @@ async function switchBranch(i, step) {
   await saveChat(c); drawThread(); drawTools();
 }
 async function retry() {
-  if (S.gen) return;
+  if (S.gen || S.sending) return;
   if (isTask()) return toast("A task runs in Potluck: send a message to have it try again."); const c = S.cur, i = c.messages.map(m => m.role).lastIndexOf("user"); if (i < 0) return;
-  branchFrom(i, c.messages[i].content); drawThread(); await generate();
+  const hasReply = c.messages.slice(i + 1).some(m => m.role === "assistant" && (m.content || (m.calls && m.calls.length)));
+  if (hasReply) branchFrom(i, c.messages[i].content); else c.messages.length = i + 1;
+  drawThread(); await generate();
 }
 function editMessage(i) {
   if (S.gen || isTask()) return; const el = $(`.msg[data-i="${i}"]`), m = S.cur.messages[i]; if (!el || !m) return;
@@ -1254,7 +1321,7 @@ function editMessage(i) {
 // compact summarizes the chat into a fresh one; with resend, the last message (the one that no
 // longer fitted) is asked again there.
 async function compact(resend) {
-  const c = S.cur; if (S.gen || !c.messages.length) return toast("There is nothing to summarize yet.");
+  const c = S.cur; if (S.gen || S.compacting || !c.messages.length) return toast(S.compacting ? "Already summarizing." : "There is nothing to summarize yet.");
   // The chat itself is left as it is until the summary is made: the message to send again
   // is only left out of what is summarized.
   let again = null, msgs = c.messages;
@@ -1274,15 +1341,18 @@ async function compact(resend) {
     let j;
     for (let t = 0; t < tries.length; t++) {
       const body = { messages: [...tries[t], ask], stream: false, ...thinking(false), ...extModel() };
-      const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      j = await r.json();
-      if (r.ok) break;
-      const why = (j.error && j.error.message) || "The model did not answer.";
-      if (!/context|exceed|too long|n_ctx/i.test(why) || t === tries.length - 1) throw new Error(why);
+      const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json", "X-Potluck": "1" }, body: JSON.stringify(body) });
+      j = await r.json().catch(() => ({}));
+      if (r.ok && j.choices && j.choices[0] && j.choices[0].message) break;
+      const why = (j.error && (j.error.message || j.error)) || r.statusText || "The model did not answer.";
+      if (!/context|exceed|too long|n_ctx/i.test(String(why)) || t === tries.length - 1) throw new Error(String(why));
     }
-    const n = newChat(); n.summary = j.choices[0].message.content; n.title = (c.title || "Chat") + " (continued)"; n.titled = true;
-    S.cur = n; S.folder = null; S.pending = []; await saveChat(n); drawAll(); toast("Continuing in a fresh chat with the summary.");
-    if (again) { n.messages.push({ id: uid(), role: "user", content: again.content, files: again.files, t: Date.now() }); n.title = c.title + " (continued)"; await saveChat(n); drawAll(); S.compacting = false; drawStatus(); return generate(); }
+    const n = newChat(); n.summary = j.choices[0].message.content || ""; n.title = (c.title || "Chat") + " (continued)"; n.titled = true;
+    await saveChat(n);
+    if (S.cur !== c) { S.compacting = false; drawStatus(); return toast("Summary saved as a new chat in the sidebar."); }
+    closeTask(); S.task = null;
+    S.cur = n; S.folder = null; S.pending = []; drawAll(); toast("Continuing in a fresh chat with the summary.");
+    if (again) { n.messages.push({ id: uid(), role: "user", content: again.content, files: again.files, t: Date.now() }); n.title = (c.title || "Chat") + " (continued)"; await saveChat(n); drawAll(); S.compacting = false; drawStatus(); return generate(); }
   } catch (e) { toast("Could not summarize: " + e.message); }
   S.compacting = false; drawStatus();
 }
@@ -1344,7 +1414,7 @@ function permMenu(a) {
   showPop(a, `<h5>What the model may do with ${esc(S.folder ? S.folder.name : "your folder")}</h5>` + Object.entries(PERMS).map(([k, p]) => mi(k, p.name, { on: S.settings.perm === k, check: 1, d: p.d, disabled: k === "edit" && S.folder && S.folder.kind !== "handle" })).join("") +
     (S.folder && S.folder.kind !== "handle" ? `<div class="note">This folder is a read-only copy, so the model cannot change it.</div>` : ""),
     async v => {
-      S.settings.perm = v; saveSettings();
+      S.settings.perm = v; saveSettings(); taskPolicySync();
       if (v === "edit" && S.folder && S.folder.kind === "handle") { try { await S.folder.handle.requestPermission({ mode: "readwrite" }); } catch { } }
       drawTools(); drawFine(); toast(PERMS[v].name + ": " + PERMS[v].d);
     });
@@ -1470,7 +1540,7 @@ async function changesSheet() {
     (ch.length ? ch.map(c => `<details class="change"><summary><b>${esc(c.path)}</b> <span class="muted">${esc(kind[c.kind] || c.kind)}</span> <button class="btn small ghost" data-a="undo-file" data-p="${esc(c.path)}">Undo</button></summary><pre class="diff">${esc(c.diff || "")}</pre></details>`).join("") : `<p>No file changes are kept for this task.</p>`) +
     `<div class="foot"><button class="btn ghost" data-a="close">Close</button>${ch.length ? `<button class="btn danger" data-a="undo-all">Undo all</button>` : ""}</div>`,
     {
-      "undo-file": async b => { try { await taskApi("sessions/" + S.cur.session + "/revert", { path: b.dataset.p }); toast(b.dataset.p + " is back as it was."); changesSheet(); } catch (e) { toast(e.message); } },
+      "undo-file": async (b, e) => { e && e.preventDefault(); try { await taskApi("sessions/" + S.cur.session + "/revert", { path: b.dataset.p }); toast(b.dataset.p + " is back as it was."); changesSheet(); } catch (err) { toast(err.message); } },
       "undo-all": async () => { try { const r = await taskApi("sessions/" + S.cur.session + "/revert", { path: "" }); toast(r.files + " files are back as they were."); changesSheet(); } catch (e) { toast(e.message); } },
     });
 }
@@ -1504,8 +1574,8 @@ function settingsSheet() {
         saveSettings(); applyTheme(); closeSheet(); toast("Saved");
       },
       "export-all": async () => download("potluck-chats.json", JSON.stringify({ potluckChats: 1, chats: await Store.allChats() }), "application/json"),
-      "import-all": () => { const i = document.createElement("input"); i.type = "file"; i.accept = ".json,application/json"; i.onchange = async () => { try { const j = JSON.parse(await i.files[0].text()); if (!j.potluckChats || !Array.isArray(j.chats)) throw 0; const ok = j.chats.map(cleanChat).filter(Boolean); for (const c of ok) await Store.putChat(c); await loadChats(); closeSheet(); toast(ok.length + " chats imported" + (ok.length < j.chats.length ? ` (${j.chats.length - ok.length} were not chats)` : "") + "."); } catch { toast("That is not a Potluck chat export."); } }; i.click(); },
-      wipe: () => sheet(`<h3>Delete all chats?</h3><p>Every chat in this browser will be removed. This cannot be undone.</p><div class="foot"><button class="btn ghost" data-a="close">Cancel</button><button class="btn danger" data-a="yes">Delete all</button></div>`, { yes: async () => { S.chats.forEach(c => { deletedChats.add(c.id); dropDraft(c.id); }); if (S.cur) deletedChats.add(S.cur.id); S.gen && stop(); await Store.clearChats(); S.chats = []; S.cur = newChat(); S.folder = null; closeSheet(); drawAll(); } }),
+      "import-all": () => { const i = document.createElement("input"); i.type = "file"; i.accept = ".json,application/json"; i.onchange = async () => { try { const j = JSON.parse(await i.files[0].text()); if (!j.potluckChats || !Array.isArray(j.chats)) throw 0; const ok = j.chats.map(c => cleanChat(c, true)).filter(Boolean); for (const c of ok) await Store.putChat(c); await loadChats(); closeSheet(); toast(ok.length + " chats imported" + (ok.length < j.chats.length ? ` (${j.chats.length - ok.length} were not chats)` : "") + "."); } catch { toast("That is not a Potluck chat export."); } }; i.click(); },
+      wipe: () => sheet(`<h3>Delete all chats?</h3><p>Every chat in this browser will be removed. This cannot be undone.</p><div class="foot"><button class="btn ghost" data-a="close">Cancel</button><button class="btn danger" data-a="yes">Delete all</button></div>`, { yes: async () => { S.chats.forEach(c => { deletedChats.add(c.id); dropDraft(c.id); }); if (S.cur) deletedChats.add(S.cur.id); S.gen && stop(); closeTask(); S.task = null; await Store.clearChats(); S.chats = []; S.cur = newChat(); S.folder = null; closeSheet(); drawAll(); } }),
     });
 }
 function shortcutsSheet() {
@@ -1521,7 +1591,7 @@ const COMMANDS = [
   ["folder", "Attach a folder for the model to work in", () => pickFolder()],
   ["agent", "Let the model run commands and drive apps on this computer", () => agentMenu($("#agent"))],
   ["permissions", "Choose what the model may do with your folder", () => S.folder ? permMenu($("#perm")) : toast("Attach a folder first; permissions apply to it.")],
-  ["think", "Turn thinking before answering on or off", () => { S.settings.thinking = !S.settings.thinking; saveSettings(); drawTools(); toast(S.settings.thinking ? "The model will think first. Slower, sometimes better." : "Thinking is off."); }],
+  ["think", "Turn thinking before answering on or off", () => { S.settings.thinking = !S.settings.thinking; saveSettings(); taskPolicySync(); drawTools(); toast(S.settings.thinking ? "The model will think first. Slower, sometimes better." : "Thinking is off."); }],
   ["usage", "See memory and usage", () => usageSheet()],
   ["retry", "Have the model answer again", () => retry()],
   ["review", "Review this project for bugs: every finding is checked against the code before it is reported", () => startReview()],
@@ -1535,7 +1605,7 @@ const COMMANDS = [
   ["export", "Save this chat as a Markdown file", () => exportChat(S.cur)],
   ["rename", "Rename this chat", () => startRename()],
   ["star", "Star or unstar this chat", async () => { S.cur.starred = !S.cur.starred; await saveChat(); drawHeader(); }],
-  ["clear", "Delete this chat", () => chatMenu($("#chat-menu")) || null],
+  ["clear", "Delete this chat", () => sheet(`<h3>Delete this chat?</h3><p>"${esc(S.cur.title || "New chat")}" will be removed from this browser. This cannot be undone.</p><div class="foot"><button class="btn ghost" data-a="close">Cancel</button><button class="btn danger" data-a="yes">Delete</button></div>`, { yes: () => { closeSheet(); deleteChat(S.cur.id); } })],
   ["theme", "Switch between light and dark", () => { S.settings.theme = (S.settings.theme === "dark" || (S.settings.theme === "auto" && matchMedia("(prefers-color-scheme: dark)").matches)) ? "light" : "dark"; saveSettings(); applyTheme(); }],
   ["settings", "Open settings", () => settingsSheet()],
   ["shortcuts", "Show keyboard shortcuts", () => shortcutsSheet()],
@@ -1586,8 +1656,13 @@ function palette() {
 
 // ---------- preview ----------
 function showPreview(lang, code) {
-  const doc = lang === "svg" ? `<!doctype html><body style="margin:0;display:grid;place-items:center;min-height:100vh">${code}</body>` : code;
-  $("#preview-frame").srcdoc = doc; $("#preview-title").textContent = lang === "svg" ? "Picture preview" : "Page preview"; $("#preview").hidden = false;
+  const frame = $("#preview-frame");
+  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none';">`;
+  frame.setAttribute("sandbox", lang === "svg" ? "" : "allow-scripts");
+  const doc = lang === "svg"
+    ? `<!doctype html><html><head>${csp}</head><body style="margin:0;display:grid;place-items:center;min-height:100vh">${code}</body></html>`
+    : (/<!doctype|<html|<head/i.test(code) ? code.replace(/(<head\b[^>]*>)/i, `$1${csp}`) : `<!doctype html><html><head>${csp}</head><body>${code}</body></html>`);
+  frame.srcdoc = doc; $("#preview-title").textContent = lang === "svg" ? "Picture preview" : "Page preview"; $("#preview").hidden = false;
 }
 
 // ---------- wiring ----------
@@ -1609,11 +1684,13 @@ function wire() {
   $$("[data-ic]").forEach(e => e.innerHTML = icon(e.dataset.ic)); $("#kbd-new").textContent = MOD + "⇧O";
   const toggleSide = () => { document.body.classList.toggle("side-closed"); S.settings.sideClosed = document.body.classList.contains("side-closed"); saveSettings(); };
   $("#side-close").onclick = $("#side-open").onclick = toggleSide;
+  const scrim = $("#side-scrim"); if (scrim) scrim.onclick = () => { if (!document.body.classList.contains("side-closed")) toggleSide(); };
   $("#new-chat").onclick = () => openChat();
   $("#chat-search").oninput = e => { S.filter = e.target.value; drawList(); };
   $("#project-list").onclick = e => { if (e.target.closest("[data-a=new-task]")) return newTaskChat(); if (e.target.closest("[data-a=schedules]")) return schedulesSheet(); const tk = e.target.closest("[data-task]"); if (tk) return openTask(tk.dataset.task); if (e.target.closest("[data-a=all-projects]")) return projectsSheet(); const it = e.target.closest("[data-proj]"); if (it) openProject(it.dataset.proj, it.dataset.name); };
+  $("#project-list").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { const it = e.target.closest("[role=button]"); if (it) { e.preventDefault(); it.click(); } } };
   $("#chat-list").onclick = e => { const more = e.target.closest("[data-a=chat-more]"); if (more) { e.stopPropagation(); return chatMenu(more, more.dataset.id); } const it = e.target.closest(".chat-item"); if (it) openChat(it.dataset.id); };
-  $("#chat-list").onkeydown = e => { if (e.key === "Enter" && e.target.classList.contains("chat-item")) openChat(e.target.dataset.id); };
+  $("#chat-list").onkeydown = e => { if ((e.key === "Enter" || e.key === " ") && e.target.classList.contains("chat-item")) { e.preventDefault(); openChat(e.target.dataset.id); } };
   $("#cluster-chip").onclick = () => usageSheet();
   $("#open-settings").onclick = () => settingsSheet();
   $("#chat-title").onclick = () => { if ($("#chat-title").contentEditable !== "true") startRename(); };
@@ -1731,7 +1808,7 @@ function wire() {
     const b = e.target.closest("[data-a]"); if (!b) return;
     if (b.dataset.a === "close") return closeSheet();
     if (b.dataset.a === "cmd") { closeSheet(); return runSlash("/" + b.dataset.c); }
-    const h = $("#modal").handlers[b.dataset.a]; h && h(b);
+    const h = $("#modal").handlers[b.dataset.a]; h && h(b, e);
   };
   document.addEventListener("mousedown", e => { if (!$("#pop").hidden && !e.target.closest("#pop") && e.target.closest("button") !== popFor) hidePop(); });
   document.addEventListener("keydown", e => {
@@ -1748,13 +1825,15 @@ function wire() {
 }
 
 (async function init() {
-  S.settings = { ...DEFAULTS, ...((await Store.get("settings").catch(() => null)) || {}) };
-  S.usage = (await Store.get("usage").catch(() => null)) || S.usage;
+  try {
+    S.settings = { ...DEFAULTS, ...((await Store.get("settings").catch(() => null)) || {}) };
+    S.usage = (await Store.get("usage").catch(() => null)) || S.usage;
+  } catch { }
   applyTheme();
   if (S.settings.sideClosed || window.innerWidth <= 820) document.body.classList.add("side-closed");
   S.cur = newChat();
   wire();
-  await loadChats();
+  try { await loadChats(); } catch { S.chats = []; drawList(); }
   drawAll();
   await poll();
   drawThread();

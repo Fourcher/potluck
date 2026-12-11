@@ -22,7 +22,7 @@ func (h *Host) guardWatch() {
 	for {
 		time.Sleep(3 * time.Second)
 		h.mu.Lock()
-		phase, plan := h.cluster.Phase, h.cluster.Plan
+		phase, plan, gen := h.cluster.Phase, h.cluster.Plan, h.startGen
 		var ids []string
 		if (phase == "running" || phase == "starting") && plan != nil {
 			// The computers in this start: each clears its guard's event when it is asked to
@@ -39,7 +39,7 @@ func (h *Host) guardWatch() {
 			if err := h.call(id, "guard", nil, &ev, 5*time.Second); err != nil || ev == nil || !h.newGuardEvent(id, ev) {
 				continue
 			}
-			h.guardTripped(id, ev, plan)
+			h.guardTripped(id, ev, plan, gen)
 			break
 		}
 	}
@@ -72,11 +72,20 @@ func (h *Host) newGuardEvent(id string, ev *GuardEvent) bool {
 	return true
 }
 
-func (h *Host) guardTripped(id string, ev *GuardEvent, plan *Plan) {
+func (h *Host) guardTripped(id string, ev *GuardEvent, plan *Plan, gen int) {
 	h.learnCeiling(id, ev, plan)
+	h.mu.Lock()
+	if h.startGen != gen {
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
 	h.Stop()
 	h.mu.Lock()
-	h.cluster.Phase, h.cluster.Error = "error", h.guardWhy
+	// Stop bumps startGen by 1 (gen+1); only mark error if no newer start replaced it.
+	if h.startGen == gen+1 && h.cluster.Phase == "idle" {
+		h.cluster.Phase, h.cluster.Error = "error", h.guardWhy
+	}
 	h.mu.Unlock()
 }
 

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -72,7 +73,10 @@ func connList(c AIConnection, fresh bool) ([]string, error) {
 		return m.models, nil
 	}
 	connMu.Unlock()
-	req, _ := http.NewRequest("GET", c.BaseURL+"/models", nil)
+	req, err := http.NewRequest("GET", c.BaseURL+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
 	if c.Key != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Key)
 	}
@@ -127,6 +131,9 @@ func (h *Host) AddConnection(name, base, key string) (AIConnection, error) {
 }
 
 func (h *Host) RemoveConnection(id string) {
+	connMu.Lock()
+	delete(connCache, id)
+	connMu.Unlock()
 	h.cfg.Update(func(cf *Config) {
 		var keep []AIConnection
 		for _, c := range cf.Connections {
@@ -215,12 +222,22 @@ func (h *Host) connChatModels() []chatModel {
 	return out
 }
 
+func connPathAllowed(p string) (string, bool) {
+	clean := path.Clean("/" + p)
+	switch clean {
+	case "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models", "/v1/responses":
+		return clean, true
+	}
+	return "", false
+}
+
 // connRoute passes a chat request for a connection's model through to that server. It
 // returns false when the request is for Potluck's own model.
 func (h *Host) connRoute(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/v1/") {
 		return false
 	}
+	cleanPath, pathOK := connPathAllowed(r.URL.Path)
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	if err != nil {
@@ -233,6 +250,12 @@ func (h *Host) connRoute(w http.ResponseWriter, r *http.Request) bool {
 	rest, ok := strings.CutPrefix(peek.Model, "ext:")
 	if !ok {
 		return false
+	}
+	if !pathOK {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"Unsupported endpoint for external model connection."}}`))
+		return true
 	}
 	if isShared(r) {
 		w.Header().Set("Content-Type", "application/json")
@@ -270,7 +293,7 @@ func (h *Host) connRoute(w http.ResponseWriter, r *http.Request) bool {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme, pr.Out.URL.Host = target.Scheme, target.Host
-			pr.Out.URL.Path = strings.TrimSuffix(target.Path, "/v1") + r.URL.Path
+			pr.Out.URL.Path = strings.TrimSuffix(target.Path, "/v1") + cleanPath
 			pr.Out.Host = target.Host
 			pr.Out.Header.Del("Cookie")
 			pr.Out.Header.Del("Authorization")

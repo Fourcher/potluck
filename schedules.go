@@ -70,8 +70,11 @@ func (sc Schedule) next(after time.Time) (time.Time, error) {
 		if !ok {
 			return time.Time{}, errors.New("at what time? (like 02:00)")
 		}
-		d := time.Date(after.Year(), after.Month(), after.Day(), h, m, 0, 0, after.Location())
-		for !d.After(after) || (sc.Every == "weekdays" && (d.Weekday() == time.Saturday || d.Weekday() == time.Sunday)) {
+		// Always evaluate wall-clock schedules in time.Local so loaded RFC3339 timestamps
+		// with a pre-DST fixed offset never drift permanently by an hour after DST changes.
+		localAfter := after.In(time.Local)
+		d := time.Date(localAfter.Year(), localAfter.Month(), localAfter.Day(), h, m, 0, 0, time.Local)
+		for !d.After(localAfter) || (sc.Every == "weekdays" && (d.Weekday() == time.Saturday || d.Weekday() == time.Sunday)) {
 			d = d.AddDate(0, 0, 1)
 		}
 		return d, nil
@@ -108,9 +111,13 @@ func (st *sessionStore) scheduleLoop() {
 }
 
 func (st *sessionStore) runDue(now time.Time) {
+	type dueItem struct {
+		id string
+		sc Schedule
+	}
 	schedMu.Lock()
-	defer schedMu.Unlock()
 	all := st.loadSchedules()
+	var todo []dueItem
 	changed := false
 	for i := range all {
 		sc := &all[i]
@@ -118,7 +125,20 @@ func (st *sessionStore) runDue(now time.Time) {
 			continue
 		}
 		changed = true
-		sc.LastRun = now
+		// Advance "hours" schedules on fixed interval boundaries to avoid 0-30s cumulative drift.
+		if sc.Every == "hours" {
+			from := sc.LastRun
+			if from.IsZero() {
+				from = sc.Created
+			}
+			if n, err := sc.next(from); err == nil && !n.After(now) {
+				sc.LastRun = n
+			} else {
+				sc.LastRun = now
+			}
+		} else {
+			sc.LastRun = now
+		}
 		if prev := st.get(sc.LastID); prev != nil {
 			prev.mu.Lock()
 			busy := prev.Status == "working" || prev.Status == "waiting"
@@ -128,15 +148,42 @@ func (st *sessionStore) runDue(now time.Time) {
 				continue
 			}
 		}
-		if _, err := st.startScheduled(sc); err != nil {
-			sc.Note = "Did not start at " + now.Format("Jan 2 15:04") + ": " + err.Error()
-		} else {
-			sc.Note = ""
-		}
+		todo = append(todo, dueItem{id: sc.ID, sc: *sc})
 	}
 	if changed {
 		_ = st.saveSchedules(all)
 	}
+	schedMu.Unlock()
+
+	if len(todo) == 0 {
+		return
+	}
+	type result struct {
+		id, lastID, note string
+	}
+	var results []result
+	for _, it := range todo {
+		sc := it.sc
+		if s, err := st.startScheduled(&sc); err != nil {
+			results = append(results, result{id: it.id, note: "Did not start at " + now.Format("Jan 2 15:04") + ": " + err.Error()})
+		} else {
+			results = append(results, result{id: it.id, lastID: s.ID, note: ""})
+		}
+	}
+	schedMu.Lock()
+	all = st.loadSchedules()
+	for _, res := range results {
+		for i := range all {
+			if all[i].ID == res.id {
+				if res.lastID != "" {
+					all[i].LastID = res.lastID
+				}
+				all[i].Note = res.note
+			}
+		}
+	}
+	_ = st.saveSchedules(all)
+	schedMu.Unlock()
 }
 
 // startScheduled starts one run of a schedule as an ordinary task.
@@ -152,6 +199,14 @@ func (st *sessionStore) startScheduled(sc *Schedule) (*Session, error) {
 	s.Title = sc.Title + " · " + time.Now().Format("Jan 2 15:04")
 	s.mu.Unlock()
 	if err := st.send(s, sc.Text); err != nil {
+		// Clean up orphaned session so failed schedule runs do not accumulate empty tasks.
+		st.mu.Lock()
+		delete(st.sessions, s.ID)
+		st.mu.Unlock()
+		s.saveMu.Lock()
+		s.deleted = true
+		_ = removeFile(st.dir, s.ID+".json")
+		s.saveMu.Unlock()
 		return nil, err
 	}
 	sc.LastID = s.ID
@@ -247,10 +302,30 @@ func (st *sessionStore) handleSchedules(w http.ResponseWriter, r *http.Request) 
 	case "delete":
 		all = append(all[:i], all[i+1:]...)
 	case "run":
-		s, err := st.startScheduled(&all[i])
+		if prev := st.get(all[i].LastID); prev != nil {
+			prev.mu.Lock()
+			busy := prev.Status == "working" || prev.Status == "waiting"
+			prev.mu.Unlock()
+			if busy {
+				fail(w, errors.New("this schedule already has a run in progress"))
+				return
+			}
+		}
+		scCopy := all[i]
+		schedMu.Unlock()
+		s, err := st.startScheduled(&scCopy)
+		schedMu.Lock()
 		if err != nil {
 			fail(w, err)
 			return
+		}
+		all = st.loadSchedules()
+		for k := range all {
+			if all[k].ID == scCopy.ID {
+				all[k].LastID = s.ID
+				all[k].LastRun = time.Now()
+				all[k].Note = ""
+			}
 		}
 		_ = st.saveSchedules(all)
 		writeJSON(w, map[string]any{"ok": true, "task": s.ID})

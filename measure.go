@@ -40,7 +40,8 @@ type MeasureRes struct {
 }
 
 var (
-	ansi = regexp.MustCompile("\x1b\\[[0-9;]*m")
+	ansi    = regexp.MustCompile("\x1b\\[[0-9;]*m")
+	lineSep = regexp.MustCompile(`\r?\n`)
 	// |   - CUDA0 (GTX 1050 Ti) |  4095 = 3198 + ( 5634 =  1008 +    1267 +    3358) +   -4737 |
 	memDevLine = regexp.MustCompile(`memory_breakdown_print: \|\s+- (.+?)\s+\|\s+(\d+) = (\d+) \+ \(\s*(\d+) =\s+(\d+) \+\s+(\d+) \+\s+(\d+)\)`)
 	// |   - Host                |                 21559 = 21381 +       0 +     177                |
@@ -53,7 +54,7 @@ func parseMemReport(log string) (MeasureRes, bool) {
 	var r MeasureRes
 	n := func(s string) int64 { v, _ := strconv.ParseInt(s, 10, 64); return v }
 	seenHost := false
-	for _, line := range regexp.MustCompile(`\r?\n`).Split(ansi.ReplaceAllString(log, ""), -1) {
+	for _, line := range lineSep.Split(ansi.ReplaceAllString(log, ""), -1) {
 		if m := memHostLine.FindStringSubmatch(line); m != nil {
 			r.Host = DevMem{Name: "Host", Self: n(m[1]), Model: n(m[2]), Context: n(m[3]), Compute: n(m[4])}
 			seenHost = true
@@ -101,23 +102,14 @@ func (a *Agent) measureHead(in StartHeadReq) (any, error) {
 	args := a.headArgs(in, model, rt, gpuDev, rpcList, threadsFor(a.Info(), in.AllThreads))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	cmd := a.engineCmd(bin, args...)
+	cmd := a.engineCmdContext(ctx, bin, args...)
 	cmd.Stdout = nil
 	out := &capBuf{max: 4 << 20}
 	cmd.Stderr = out
-	if err := cmd.Start(); err != nil {
-		return nil, err
+	_ = cmd.Run() // the tool can end with an error after reporting (it cannot fit what was asked)
+	if ctx.Err() != nil {
+		return nil, errors.New("the engine's dry run timed out")
 	}
-	waitDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = cmd.Process.Kill()
-		case <-waitDone:
-		}
-	}()
-	_ = cmd.Wait() // the tool can end with an error after reporting (it cannot fit what was asked)
-	close(waitDone)
 	res, ok := parseMemReport(out.String())
 	if !ok {
 		return nil, errors.New("the engine's dry run gave no memory report: " + lastLogLine(out.String()))

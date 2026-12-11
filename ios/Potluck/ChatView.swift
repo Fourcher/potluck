@@ -11,6 +11,7 @@ struct ChatView: View {
     @State private var showModels = false
     @State private var showTasks = false
     @State private var note: String?
+    @State private var nearBottom = true
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -40,14 +41,24 @@ struct ChatView: View {
                             Welcome { s in draft = s; focused = true }
                         }
                         Color.clear.frame(height: 1).id("end")
+                            .onAppear { nearBottom = true }
+                            .onDisappear { nearBottom = false }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: chat?.messages.last?.content) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-                .onChange(of: chat?.messages.count) { _, _ in withAnimation { proxy.scrollTo("end", anchor: .bottom) } }
-                .onChange(of: model.currentID) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                .onChange(of: chat?.messages.last?.content) { _, _ in
+                    if nearBottom { proxy.scrollTo("end", anchor: .bottom) }
+                }
+                .onChange(of: chat?.messages.count) { _, _ in
+                    nearBottom = true
+                    withAnimation { proxy.scrollTo("end", anchor: .bottom) }
+                }
+                .onChange(of: model.currentID) { _, _ in
+                    nearBottom = true
+                    proxy.scrollTo("end", anchor: .bottom)
+                }
             }
             Composer(draft: $draft, attachments: $attachments, importing: $importing, focused: $focused, note: note)
         }
@@ -72,6 +83,9 @@ struct ChatView: View {
         .sheet(isPresented: $showChats) { ChatsSheet() }
         .sheet(isPresented: $showModels) { ModelsSheet() }
         .sheet(isPresented: $showTasks) { TasksSheet() }
+        .onChange(of: model.openTaskID) { _, id in
+            if id != nil && !model.isDemo { showTasks = true }
+        }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, .text, .sourceCode, .json, .commaSeparatedText, .xml, .html, .pdf, .data],
                       allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { add(urls) }
@@ -79,26 +93,38 @@ struct ChatView: View {
         .dropDestination(for: URL.self) { urls, _ in add(urls); return true }
     }
 
-    /// Reads files as text (PDFs through PDFKit). Images and other binary files are left out:
-    /// the model reads text only.
+    /// Reads files as text (PDFs through PDFKit) off the main thread with size checks.
     private func add(_ urls: [URL]) {
-        var skipped: [String] = []
-        for u in urls {
-            let scoped = u.startAccessingSecurityScopedResource()
-            defer { if scoped { u.stopAccessingSecurityScopedResource() } }
-            var text: String?
-            if u.pathExtension.lowercased() == "pdf" {
-                text = PDFDocument(url: u)?.string
-            } else if let d = try? Data(contentsOf: u), d.count < 2_000_000 {
-                text = String(data: d, encoding: .utf8) ?? String(data: d, encoding: .isoLatin1).flatMap { $0.contains("\u{0}") ? nil : $0 }
-            }
-            if let t = text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !t.contains("\u{0}") {
-                attachments.append(Attachment(name: u.lastPathComponent, text: String(t.prefix(120_000))))
-            } else {
-                skipped.append(u.lastPathComponent)
-            }
+        Task {
+            let (added, skipped) = await Task.detached(priority: .userInitiated) { () -> ([Attachment], [String]) in
+                var ok: [Attachment] = []
+                var bad: [String] = []
+                for u in urls {
+                    let scoped = u.startAccessingSecurityScopedResource()
+                    defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+                    let isPDF = u.pathExtension.lowercased() == "pdf"
+                    let limit = isPDF ? 25_000_000 : 2_000_000
+                    if let sz = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize, sz > limit {
+                        bad.append(u.lastPathComponent)
+                        continue
+                    }
+                    var text: String?
+                    if isPDF {
+                        text = PDFDocument(url: u)?.string
+                    } else if let d = try? Data(contentsOf: u), d.count <= limit {
+                        text = String(data: d, encoding: .utf8) ?? String(data: d, encoding: .isoLatin1).flatMap { $0.contains("\u{0}") ? nil : $0 }
+                    }
+                    if let t = text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !t.contains("\u{0}") {
+                        ok.append(Attachment(name: u.lastPathComponent, text: String(t.prefix(120_000))))
+                    } else {
+                        bad.append(u.lastPathComponent)
+                    }
+                }
+                return (ok, bad)
+            }.value
+            attachments.append(contentsOf: added)
+            note = skipped.isEmpty ? nil : "Could not read \(skipped.joined(separator: ", ")) as text. The model reads text and PDFs."
         }
-        note = skipped.isEmpty ? nil : "Could not read \(skipped.joined(separator: ", ")) as text. The model reads text and PDFs."
     }
 }
 
@@ -138,6 +164,9 @@ struct StatusBar: View {
         case .connected: break
         }
         guard let s = model.state else { return (.gray, name, "") }
+        if let selTitle = model.selectedModelTitle {
+            return (.green, selTitle, "Selected via \(name)")
+        }
         let title = s.model?.title ?? "No model"
         switch s.phase {
         case "running":
@@ -258,6 +287,7 @@ struct Welcome: View {
 
 struct Composer: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var draft: String
     @Binding var attachments: [Attachment]
     @Binding var importing: Bool
@@ -316,7 +346,7 @@ struct Composer: View {
                         .font(.system(size: 15, weight: .bold))
                         .frame(width: 32, height: 32)
                         .background(Circle().fill(busy || canSend ? Color.accentColor : Color(.systemGray4)))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(colorScheme == .dark && (busy || canSend) ? Color(red: 0x1B/255, green: 0x0F/255, blue: 0x08/255) : .white)
                 }
                 .disabled(!busy && !canSend)
                 .accessibilityLabel(busy ? "Stop" : "Send")

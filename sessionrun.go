@@ -166,21 +166,36 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 		}
 		retries, shrinks = 0, 0
 		st.addMsg(s, msg)
-		if msg.cut && len(msg.Calls) == 0 {
-			// Cut off at the length limit, not finished. Ask it to carry on (the next step
-			// makes room first if the conversation is full).
-			s.mu.Lock()
-			maxCuts := s.Policy.MaxCuts
-			s.mu.Unlock()
-			if maxCuts <= 0 {
-				maxCuts = 2
+		if msg.cut {
+			badCall := false
+			for _, c := range msg.Calls {
+				if !json.Valid([]byte(c.Args)) {
+					badCall = true
+					break
+				}
 			}
-			if cuts++; cuts >= maxCuts {
-				s.setStatus("error", "The model's answers keep reaching the length limit before they are finished. Send a message to carry on, perhaps asking for shorter steps.")
-				return
+			if len(msg.Calls) == 0 || badCall {
+				// Cut off at the length limit, not finished. Ask it to carry on (the next step
+				// makes room first if the conversation is full).
+				s.mu.Lock()
+				maxCuts := s.Policy.MaxCuts
+				s.mu.Unlock()
+				if maxCuts <= 0 {
+					maxCuts = 2
+				}
+				if cuts++; cuts >= maxCuts {
+					s.setStatus("error", "The model's answers keep reaching the length limit before they are finished. Send a message to carry on, perhaps asking for shorter steps.")
+					return
+				}
+				if badCall {
+					for _, c := range msg.Calls {
+						st.addMsg(s, SMsg{Role: "tool", CallID: c.ID, Name: c.Name, State: "error", Content: "Cut off by the length limit before tool arguments finished. Retry with smaller arguments or split into smaller steps."})
+					}
+				} else {
+					st.addMsg(s, SMsg{Role: "user", Content: "(Your last answer was cut off by the length limit. Carry on from where it stopped.)"})
+				}
+				continue
 			}
-			st.addMsg(s, SMsg{Role: "user", Content: "(Your last answer was cut off by the length limit. Carry on from where it stopped.)"})
-			continue
 		}
 		cuts = 0
 		if len(msg.Calls) == 0 {
@@ -189,6 +204,7 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			}
 			if surveyLeft > 0 {
 				surveyLeft-- // whether it came or the wait ended, stop waiting for this one
+				st.giveModel(s)
 				if awaitFound(ctx, st, s, found) {
 					continue
 				}
@@ -202,12 +218,22 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			return
 		}
 		var pics []string
-		// Several delegate calls in one step go out at once: each crew member works on its
-		// part in parallel, on its own computer.
+		// Several delegate calls (or non-prompting read-only file/code tools) in one step
+		// run in parallel for lower multi-read latency on large codebases.
+		s.mu.Lock()
+		canParRead := s.Policy.All || s.Policy.Files == "read" || s.Policy.Files == "edit" || s.Grants.Read
+		s.mu.Unlock()
 		results := make([]*SMsg, len(msg.Calls))
 		var wg sync.WaitGroup
 		for i, call := range msg.Calls {
-			if call.Name == "delegate" {
+			par := call.Name == "delegate"
+			if !par && canParRead {
+				switch call.Name {
+				case "read_file", "list_files", "search_files", "code_map", "outline_file", "find_definition", "find_references":
+					par = true
+				}
+			}
+			if par {
 				wg.Add(1)
 				go func(i int, call SToolCall) {
 					defer wg.Done()
@@ -263,11 +289,14 @@ func (st *sessionStore) addMsg(s *Session, m SMsg) {
 // only when what they say changes: the project or approve-everything.
 func (st *sessionStore) taskSystem(s *Session) string {
 	s.mu.Lock()
-	key := fmt.Sprint(s.Policy.All, "|")
+	key := fmt.Sprintf("%v|%s|%s|%s|%s|", s.Policy.All, s.Mode, s.Schedule, s.Policy.Files, s.Policy.Commands)
 	if s.Project != nil {
 		key += s.Project.Root
 	}
-	if s.System != "" && s.systemKey == key {
+	if s.System != "" && (s.SystemKey == key || s.SystemKey == "") {
+		if s.SystemKey == "" {
+			s.SystemKey = key // preserve persisted prompt cache from older sessions
+		}
 		t := s.System
 		s.mu.Unlock()
 		return t
@@ -275,7 +304,7 @@ func (st *sessionStore) taskSystem(s *Session) string {
 	s.mu.Unlock()
 	t := st.systemPrompt(s)
 	s.mu.Lock()
-	s.System, s.systemKey = t, key
+	s.System, s.SystemKey = t, key
 	s.mu.Unlock()
 	return t
 }
@@ -745,9 +774,18 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 		thinking = false // the helper's own small model, answering at once
 		// Its model may still be downloading the first time: wait for it rather than fail.
 		st.host.EnsureHelper()
+		offTicks := 0
 		for st.host.HelperStatus().Phase != "ready" {
-			if p := st.host.HelperStatus(); p.Phase == "error" {
+			p := st.host.HelperStatus()
+			if p.Phase == "error" {
 				return SMsg{}, errors.New("the Potluck helper could not start: " + p.Note)
+			}
+			if p.Phase == "off" {
+				if offTicks++; offTicks >= 3 {
+					return SMsg{}, errors.New("the Potluck helper is off: " + nonEmpty(p.Note, "enable lending on a computer or start the helper"))
+				}
+			} else {
+				offTicks = 0
 			}
 			select {
 			case <-ctx.Done():
@@ -873,11 +911,18 @@ func (st *sessionStore) complete(ctx context.Context, s *Session) (SMsg, error) 
 			s.emit(SEvent{Type: "delta", Text: d.Content, Reasoning: d.Reasoning})
 		}
 		for _, tc := range d.ToolCalls {
-			c := calls[tc.Index]
+			key := tc.Index
+			c := calls[key]
+			// Some OpenAI-compatible servers emit index 0 for every parallel tool call with
+			// distinct IDs; allocate a fresh slot when a different non-empty ID arrives.
+			if c != nil && tc.ID != "" && c.ID != "" && tc.ID != c.ID {
+				key = len(order) + 1000
+				c = nil
+			}
 			if c == nil {
 				c = &SToolCall{}
-				calls[tc.Index] = c
-				order = append(order, tc.Index)
+				calls[key] = c
+				order = append(order, key)
 			}
 			if tc.ID != "" {
 				c.ID = tc.ID
@@ -951,11 +996,15 @@ func (st *sessionStore) taskModel(s *Session) (string, int) {
 
 // nextPrompt estimates what the model will read next: what it read last time plus what was
 // added since (a tool can return a whole file at once), at about 3 characters a token.
+// Reasoning is omitted because apiMessages() never sends earlier reasoning back.
 // The caller holds s.mu.
 func (s *Session) nextPrompt() int {
 	used, n := s.lastPrompt, len(s.Messages)
+	if used == 0 && s.System != "" {
+		used = len(s.System) / 3
+	}
 	for _, m := range s.Messages[min(s.lastPromptN, n):] {
-		used += (len(m.Content) + len(m.Reasoning)) / 3
+		used += len(m.Content) / 3
 		for _, c := range m.Calls {
 			used += len(c.Args) / 3
 		}
@@ -1007,13 +1056,13 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 // fitKept bounds the tool results kept after a summary so they fit within a third of the context
 // window (3 characters per token, at least 1,500 characters each).
 func fitKept(ms []SMsg, ctxTok int) {
-	budget := ctxTok * 5 / 6
+	budget := ctxTok * 5 / 6 // leaves room for cut notices so kept chars stay within ctxTok (ctxTok/3 tokens)
 	var tools []int
 	for i, m := range ms {
 		if m.Role == "tool" {
 			tools = append(tools, i)
 		} else {
-			budget -= len(m.Content) + len(m.Reasoning)
+			budget -= len(m.Content)
 		}
 	}
 	if len(tools) == 0 {
@@ -1058,6 +1107,7 @@ func (st *sessionStore) summarise(ctx context.Context, s *Session, model string,
 	if used+sumTok+sumThink > ctxTok {
 		return st.summariseLog(ctx, model, old, ctxTok)
 	}
+	// Ask within the exact conversation already in the KV cache so prompt evaluation is reused.
 	msgs := st.apiMessages(s)
 	msgs = append(msgs, map[string]any{"role": "user", "content": summaryAsk})
 	body := map[string]any{"model": model, "messages": msgs, "tools": st.tools(ctx, s),
@@ -1223,15 +1273,15 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 			if root == "" {
 				return "", errors.New("this task has no project folder")
 			}
-			if op == "edit" || op == "write" {
-				// Kept as it was before this task first changes it, for the changes view and undo.
-				if err := st.backupBefore(s, root, str("path")); err != nil {
-					return "", fmt.Errorf("could not keep a copy of %s before changing it: %w", str("path"), err)
-				}
-			}
 			s.mu.Lock()
 			pol := s.Policy
 			s.mu.Unlock()
+			if op == "edit" || op == "write" {
+				// Kept as it was before this task first changes it, for the changes view and undo.
+				if err := st.backupBeforeRoots(s, root, pol.ExtraRoots, pol.All, str("path")); err != nil {
+					return "", fmt.Errorf("could not keep a copy of %s before changing it: %w", str("path"), err)
+				}
+			}
 			b, _ := args["all"].(bool)
 			maxLines := num("max_lines")
 			if op == "read" {
@@ -1297,7 +1347,7 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 			if proj != nil {
 				// A crew member reads the project freely, on another computer: not for a task
 				// that asks the person before each read.
-				if pol.Files == "ask" && !read {
+				if pol.Files == "ask" && !pol.All && !read {
 					return "", errors.New("a crew member would read the project's files freely, and this task asks the person before reading files: read what you need yourself, or ask for permission to read the project first")
 				}
 				return st.explore(ctx, proj, pol, str("member"), str("task"))
@@ -1310,11 +1360,16 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 			on := s.Policy.Connectors[mt.Server]
 			s.mu.Unlock()
 			if ok && on {
+				var match *ContConnector
 				for _, c := range mcps.connectors(root) {
 					if c.Name == mt.Server {
-						raw, _ := json.Marshal(args)
-						return mcps.client(c).callTool(ctx, mt.Name, raw)
+						cp := c
+						match = &cp // prefer later (project-scoped) override
 					}
+				}
+				if match != nil {
+					raw, _ := json.Marshal(args)
+					return mcps.client(*match).callTool(ctx, mt.Name, raw)
 				}
 			}
 			return "", errors.New("that connector tool is not available now")
@@ -1457,7 +1512,9 @@ func (st *sessionStore) requestPermissions(ctx context.Context, s *Session, args
 	if runtime.GOOS == "darwin" {
 		for _, app := range apps {
 			c, cancel := context.WithTimeout(ctx, 90*time.Second)
-			err := exec.CommandContext(c, "osascript", "-e", `tell application "`+strings.ReplaceAll(app, `"`, ``)+`" to get name`).Run()
+			err := exec.CommandContext(c, "osascript", "-e", `on run argv
+tell application (item 1 of argv) to get name
+end run`, app).Run()
 			cancel()
 			if err == nil {
 				primed = append(primed, app)
@@ -1809,12 +1866,20 @@ func (st *sessionStore) takeModel(ctx context.Context, s *Session) error {
 		if l.held <= 20 || len(l.waiting) == 0 {
 			return nil
 		}
-		l.holder = "" // its turn is over: the one waiting longest goes next
-		l.cond.Broadcast()
+		l.mu.Unlock()
+		st.saveSlot(ctx, s)
+		l.mu.Lock()
+		if l.holder == s.ID {
+			l.holder = "" // its turn is over: the one waiting longest goes next
+			l.cond.Broadcast()
+		}
 	}
 	l.seq++
 	l.waiting[s.ID] = l.seq
-	defer delete(l.waiting, s.ID)
+	defer func() {
+		delete(l.waiting, s.ID)
+		l.cond.Broadcast() // wake next waiter if this head waiter was cancelled
+	}()
 	stop := context.AfterFunc(ctx, func() { l.mu.Lock(); l.cond.Broadcast(); l.mu.Unlock() })
 	defer stop()
 	for {
@@ -2003,8 +2068,19 @@ func (st *sessionStore) removeSlotFile(s *Session) {
 		st.lastSlot = ""
 	}
 	st.mu.Unlock()
+	file := slotCacheFile(s)
 	if st.host != nil && st.host.a != nil && st.host.a.dir != "" {
-		_ = os.Remove(filepath.Join(st.host.a.dir, "slot-cache", slotCacheFile(s)))
+		_ = os.Remove(filepath.Join(st.host.a.dir, "slot-cache", file))
+	}
+	if st.host != nil && st.host.id != nil {
+		st.host.mu.Lock()
+		head := st.host.cluster.Head
+		st.host.mu.Unlock()
+		if head != "" && head != st.host.id.FP {
+			go func() {
+				_ = st.host.call(head, "delete_slot", map[string]string{"file": file}, nil, 10*time.Second)
+			}()
+		}
 	}
 }
 

@@ -28,17 +28,26 @@ const userAgent = "potluck"
 // of a single connection (a Windows TCP setting capped ours at about 1 MB/s); many separate
 // connections get around that, one multiplexed HTTP/2 connection would not.
 var dlClient = &http.Client{Transport: &http.Transport{
-	Proxy:               http.ProxyFromEnvironment,
-	DialContext:         (&net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{},
-	MaxIdleConnsPerHost: 64,
-	TLSHandshakeTimeout: 20 * time.Second,
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+	MaxIdleConnsPerHost:   64,
+	IdleConnTimeout:       90 * time.Second,
+	ResponseHeaderTimeout: 60 * time.Second,
+	TLSHandshakeTimeout:   20 * time.Second,
 }}
 
 var apiClient = &http.Client{Timeout: 40 * time.Second}
 
 func httpGetJSON(u string, out any) error {
-	req, _ := http.NewRequest("GET", u, nil)
+	return httpGetJSONCtx(context.Background(), u, out)
+}
+
+func httpGetJSONCtx(ctx context.Context, u string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		return err
+	}
 	req.Header.Set("User-Agent", userAgent)
 	hfAuth(req)
 	res, err := apiClient.Do(req)
@@ -140,7 +149,7 @@ func fetchHeaderPart(ctx context.Context, u string, layersHint int) (*ModelInfo,
 		if err != nil {
 			return nil, err
 		}
-		buf, err := io.ReadAll(res.Body)
+		buf, err := io.ReadAll(io.LimitReader(res.Body, n))
 		res.Body.Close()
 		if err != nil {
 			return nil, err
@@ -225,9 +234,8 @@ func downloadFile(ctx context.Context, u, dest string, size int64, sha string, s
 	// crash, a chunk marked done but never written would resume as zeros. Chunks are
 	// written to the disk eight at a time (256 MB), then marked.
 	var unsynced []int
-	markDone := func(i int) {
-		unsynced = append(unsynced, i)
-		if len(unsynced) < 8 {
+	flushUnsynced := func() {
+		if len(unsynced) == 0 {
 			return
 		}
 		if f.Sync() != nil {
@@ -238,6 +246,13 @@ func downloadFile(ctx context.Context, u, dest string, size int64, sha string, s
 		}
 		unsynced = unsynced[:0]
 		saveState()
+	}
+	markDone := func(i int) {
+		unsynced = append(unsynced, i)
+		if len(unsynced) < 8 {
+			return
+		}
+		flushUnsynced()
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -302,6 +317,7 @@ func downloadFile(ctx context.Context, u, dest string, size int64, sha string, s
 	}()
 	wg.Wait()
 	close(stop)
+	flushUnsynced()
 	if firstErr != nil {
 		return fileErr(firstErr, dest, size)
 	}
@@ -344,15 +360,18 @@ func chunkLen(i int, chunk, size int64) int64 {
 }
 
 func fetchRange(ctx context.Context, u string, f *os.File, start, n int64, buf []byte, got *atomic.Int64) (int64, error) {
-	res, err := rangeGet(ctx, u, start, start+n-1)
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	res, err := rangeGet(rctx, u, start, start+n-1)
 	if err != nil {
 		return 0, err
 	}
 	defer res.Body.Close()
 	var written int64
 	for written < n {
-		// A stalled connection should not hang the whole download.
-		timer := time.AfterFunc(90*time.Second, func() { res.Body.Close() })
+		// A stalled connection should not hang the whole download; cancel the child context
+		// rather than racing res.Body.Close() against res.Body.Read().
+		timer := time.AfterFunc(90*time.Second, cancel)
 		k, err := res.Body.Read(buf)
 		timer.Stop()
 		if k > 0 {
@@ -493,8 +512,12 @@ func seedCache(ctx context.Context, u, cacheDir string, items []SeedItem, jobs i
 					return
 				}
 				index[key(it)] = name
-				b, _ := json.Marshal(index)
-				_ = os.WriteFile(indexFile, b, 0o644)
+				if b, merr := json.Marshal(index); merr == nil {
+					tmp := indexFile + ".tmp"
+					if os.WriteFile(tmp, b, 0o644) == nil {
+						_ = os.Rename(tmp, indexFile)
+					}
+				}
 				mu.Unlock()
 			}
 		}(j)
@@ -541,13 +564,19 @@ func seedCache(ctx context.Context, u, cacheDir string, items []SeedItem, jobs i
 			}
 		}
 	}
-	b, _ := json.Marshal(keepKey)
-	_ = os.WriteFile(indexFile, b, 0o644)
+	if b, merr := json.Marshal(keepKey); merr == nil {
+		tmp := indexFile + ".tmp"
+		if os.WriteFile(tmp, b, 0o644) == nil {
+			_ = os.Rename(tmp, indexFile)
+		}
+	}
 	return nil
 }
 
 func seedOne(ctx context.Context, u, cacheDir string, it SeedItem, j int, buf []byte, done *atomic.Int64) (string, int64, error) {
-	res, err := rangeGet(ctx, u, it.Off, it.Off+it.Size-1)
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	res, err := rangeGet(rctx, u, it.Off, it.Off+it.Size-1)
 	if err != nil {
 		return "", 0, err
 	}
@@ -560,7 +589,7 @@ func seedOne(ctx context.Context, u, cacheDir string, it SeedItem, j int, buf []
 	h := fnv64{h: 0xcbf29ce484222325}
 	var n int64
 	for n < it.Size {
-		timer := time.AfterFunc(90*time.Second, func() { res.Body.Close() })
+		timer := time.AfterFunc(90*time.Second, cancel)
 		k, rerr := res.Body.Read(buf)
 		timer.Stop()
 		if k > 0 {

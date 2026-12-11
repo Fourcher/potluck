@@ -133,10 +133,25 @@ func runCommand(ctx context.Context, in RunReq, defDir string) (*RunRes, error) 
 		return nil, errors.New("unknown kind of command")
 	}
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "POTLUCK_AGENT=1", "PAGER=cat", "GIT_PAGER=cat", "TERM=dumb")
-	if runtime.GOOS == "darwin" && !strings.Contains(os.Getenv("PATH"), "/opt/homebrew/bin") {
-		cmd.Env = append(cmd.Env, "PATH=/opt/homebrew/bin:/usr/local/bin:"+os.Getenv("PATH"))
+	// Build a clean environment: strip Potluck internal secret env vars and avoid duplicate PATH entries.
+	env := make([]string, 0, len(os.Environ())+4)
+	sawPath := false
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "POTLUCK_HF_") || k == "POTLUCK_SIGN_ID" || k == "POTLUCK_NOTARY_PROFILE" {
+			continue
+		}
+		if k == "PATH" && runtime.GOOS == "darwin" && !strings.Contains(v, "/opt/homebrew/bin") {
+			env = append(env, "PATH=/opt/homebrew/bin:/usr/local/bin:"+v)
+			sawPath = true
+			continue
+		}
+		env = append(env, kv)
 	}
+	if !sawPath && runtime.GOOS == "darwin" {
+		env = append(env, "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+	}
+	cmd.Env = append(env, "POTLUCK_AGENT=1", "PAGER=cat", "GIT_PAGER=cat", "TERM=dumb")
 	ownGroup(cmd)
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
@@ -153,6 +168,8 @@ func runCommand(ctx context.Context, in RunReq, defDir string) (*RunRes, error) 
 	res := &RunRes{Output: out.String(), Dir: dir, Seconds: time.Since(start).Seconds()}
 	if ctx.Err() == context.DeadlineExceeded {
 		res.TimedOut = true
+	} else if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	var ee *exec.ExitError
 	switch {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -156,6 +157,16 @@ func (h *Host) StartHFOAuth(clientID, redirectURI string) (authURL, state string
 	}
 	if strings.TrimSpace(redirectURI) == "" {
 		redirectURI = hfOAuthRedirectURI()
+	} else {
+		pu, perr := url.Parse(redirectURI)
+		if perr != nil || pu.Scheme != "http" || pu.Host == "" {
+			return "", "", errors.New("redirect URI must be a local loopback http address")
+		}
+		host := strings.ToLower(pu.Hostname())
+		ip := net.ParseIP(host)
+		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return "", "", errors.New("redirect URI must point to this computer (127.0.0.1 or localhost)")
+		}
 	}
 	verifier, challenge, err := newPKCE()
 	if err != nil {
@@ -172,6 +183,19 @@ func (h *Host) StartHFOAuth(clientID, redirectURI string) (authURL, state string
 	for k, v := range hfOAuthPendingMap {
 		if now.After(v.expires) {
 			delete(hfOAuthPendingMap, k)
+		}
+	}
+	if len(hfOAuthPendingMap) >= 64 {
+		// Evict oldest pending flow to keep the map bounded.
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range hfOAuthPendingMap {
+			if oldestKey == "" || v.expires.Before(oldestExp) {
+				oldestKey, oldestExp = k, v.expires
+			}
+		}
+		if oldestKey != "" {
+			delete(hfOAuthPendingMap, oldestKey)
 		}
 	}
 	hfOAuthPendingMap[state] = hfOAuthPending{

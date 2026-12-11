@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -109,8 +110,10 @@ func (st *sessionStore) reportFinding(s *Session, args map[string]any) (string, 
 	if limit > 0 && len(s.Findings) >= limit {
 		return fmt.Sprintf("%d findings is as many as this review is configured to check. Finish the review now with a short summary; start another review for the rest.", limit), nil
 	}
+	normFile := func(p string) string { return filepath.ToSlash(filepath.Clean(strings.TrimSpace(p))) }
+	fNorm := normFile(f.File)
 	for _, o := range s.Findings {
-		if o.File == f.File && (o.Line == f.Line && f.Line > 0 || strings.EqualFold(o.Title, f.Title)) {
+		if normFile(o.File) == fNorm && (o.Line == f.Line && f.Line > 0 || strings.EqualFold(o.Title, f.Title)) {
 			return fmt.Sprintf("Already noted as finding %d. Carry on with the review.", o.N), nil
 		}
 	}
@@ -158,11 +161,12 @@ func (st *sessionStore) verifyFindings(ctx context.Context, s *Session) {
 // never stored or shown: the finding, the reading it does, its verdict.
 func (st *sessionStore) checkFinding(ctx context.Context, parent *Session, proj *ProjectRef, pol Policy, f Finding) (string, string, []Quote) {
 	c := &Session{ID: "check-" + randomHex(4), Kind: "verify", Project: proj, Status: "working",
-		Policy: Policy{Files: "read", Commands: "ask", Thinking: pol.Thinking}, subs: map[chan SEvent]bool{}}
+		Policy: Policy{Files: "read", Commands: "ask", Thinking: pol.Thinking, ThinkLevel: pol.ThinkLevel, ThinkBudget: pol.ThinkBudget, ExtraRoots: pol.ExtraRoots},
+		subs:   map[chan SEvent]bool{}}
 	c.deleted = true // nothing of it is written to disk (fitResult)
 	c.Messages = []SMsg{{Role: "user", At: time.Now(), Content: fmt.Sprintf("The reported bug, in %s at line %d:\n%s\n\n%s", f.File, f.Line, f.Title, f.Why)}}
 	_, ctxTok := st.taskModel(c)
-	misses, pressed := 0, false
+	misses, pressed, shrinks := 0, false, 0
 	for step := 0; step < 64; step++ {
 		if c.lastPrompt > ctxTok*2/3 {
 			// Its conversation is filling up: it decides with what it has read.
@@ -178,9 +182,17 @@ func (st *sessionStore) checkFinding(ctx context.Context, parent *Session, proj 
 			return "unproven", "The check could not finish: " + err.Error(), nil
 		}
 		msg, err := st.complete(ctx, c)
+		if err != nil && ctx.Err() == nil && contextFull(err) && shrinks < 3 {
+			shrinks++
+			if st.shrinkLatest(c, ctxTok, true) {
+				step--
+				continue
+			}
+		}
 		if err != nil {
 			return "unproven", "The check could not finish: " + err.Error(), nil
 		}
+		shrinks = 0
 		msg.At = time.Now()
 		c.Messages = append(c.Messages, msg)
 		if len(msg.Calls) == 0 {
@@ -208,7 +220,7 @@ func (st *sessionStore) checkFinding(ctx context.Context, parent *Session, proj 
 			var good []Quote
 			var bad []string
 			for _, q := range v.Quotes {
-				if at, ok := quoteInFile(proj.Root, q); ok {
+				if at, ok := quoteInFileRoots(proj.Root, pol.ExtraRoots, q); ok {
 					q.Line = at
 					good = append(good, q)
 				} else {
@@ -243,7 +255,11 @@ func (st *sessionStore) checkFinding(ctx context.Context, parent *Session, proj 
 // quoteInFile finds a quote in its file near the line given (within 15 lines, comparing each
 // line with spaces trimmed) and returns the line it starts at.
 func quoteInFile(root string, q Quote) (int, bool) {
-	p, err := inRoot(root, q.File)
+	return quoteInFileRoots(root, nil, q)
+}
+
+func quoteInFileRoots(root string, extra []string, q Quote) (int, bool) {
+	p, err := inRoots(root, extra, false, q.File)
 	if err != nil {
 		return 0, false
 	}
@@ -277,10 +293,8 @@ func quoteInFile(root string, q Quote) (int, bool) {
 			at = append(at, i+1)
 		}
 	}
+	bestAt, bestDist := 0, -1
 	for i := 0; i+len(want) <= len(have); i++ {
-		if abs(at[i]-q.Line) > 15 {
-			continue
-		}
 		ok := true
 		for j, w := range want {
 			h := have[i+j]
@@ -291,8 +305,19 @@ func quoteInFile(root string, q Quote) (int, bool) {
 			}
 		}
 		if ok {
-			return at[i], true
+			dist := abs(at[i] - q.Line)
+			if dist <= 15 {
+				return at[i], true
+			}
+			// Fallback: match elsewhere in the same file (preferring nearest line) when line
+			// numbers shifted slightly, as long as the quote is substantial (>= 2 lines or >= 30 chars).
+			if (len(want) >= 2 || len(want[0]) >= 30) && (bestDist < 0 || dist < bestDist) {
+				bestAt, bestDist = at[i], dist
+			}
 		}
+	}
+	if bestDist >= 0 {
+		return bestAt, true
 	}
 	return 0, false
 }

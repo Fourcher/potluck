@@ -81,6 +81,8 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 		case r.Method == http.MethodGet && pages[r.URL.Path]:
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			static.ServeHTTP(w, r)
 		case r.URL.Path == "/potluck/state" && r.Method == http.MethodGet:
@@ -88,7 +90,7 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 		case r.URL.Path == "/potluck/models" && r.Method == http.MethodGet:
 			writeJSON(w, map[string]any{"models": h.visibleModels(isShared(r)), "canSwitch": chatOwner(r)})
 		case r.URL.Path == "/potluck/switch" && r.Method == http.MethodPost:
-			if !chatOwner(r) || r.Header.Get("X-Potluck") != "1" {
+			if !chatOwner(r) || r.Header.Get("X-Potluck") != "1" || !sameOrigin(r) {
 				w.WriteHeader(http.StatusForbidden)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "only the computer running Potluck can switch models"})
 				return
@@ -133,7 +135,13 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "only programs on this computer can import, with the header X-Potluck: 1"})
 				return
 			}
-			raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
+			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "import bundle exceeds 16 MB limit"})
+				return
+			}
 			c, err := bundleFound(raw)
 			if err != nil {
 				fail(w, err)
@@ -181,6 +189,19 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: use http://127.0.0.1:" + strconv.Itoa(portChat) + " or http://localhost:" + strconv.Itoa(portChat)}})
 				return
 			}
+			// Block cross-origin simple browser requests (CSRF from external sites or sandboxed
+			// preview iframes) while allowing native/CLI/OpenAI clients that omit Origin.
+			if !isShared(r) && !sameOrigin(r) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: cross-origin browser requests are not allowed"}})
+				return
+			}
+			// Shared devices may never save/restore/erase server SSD KV slots directly.
+			if isShared(r) && strings.HasPrefix(r.URL.Path, "/slots/") {
+				http.NotFound(w, r)
+				return
+			}
 			// Read a request's body once, with a limit, so every step below sees all of it
 			// and one that is too big is refused as such (not cut short and sent on).
 			if r.Body != nil && r.Method == http.MethodPost {
@@ -213,7 +234,7 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 				defer h.inflight.Add(-1)
 				h.touch()
 				// The model was let go after a while unused: load it again, then answer.
-				if err := h.wake(15 * time.Minute); err != nil {
+				if err := h.wakeCtx(r.Context(), 15*time.Minute); err != nil {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusServiceUnavailable)
 					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: " + err.Error()}})

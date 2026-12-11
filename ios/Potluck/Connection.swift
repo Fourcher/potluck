@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Security
 
 // The connection to the computer running Potluck. Everything goes over HTTPS to the
@@ -30,9 +31,11 @@ struct PairingCode: Equatable {
         guard let c = URLComponents(string: text), c.scheme == "potluck", c.host == "pair" else { return nil }
         var q: [String: String] = [:]
         for item in c.queryItems ?? [] { q[item.name] = item.value ?? "" }
-        guard let a = q["a"], let p = q["p"].flatMap(Int.init), let f = q["f"], let s = q["s"],
-              f.count == 64, !s.isEmpty else { return nil }
-        let addrs = a.split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        guard let a = q["a"], let p = q["p"].flatMap(Int.init), (1...65535).contains(p),
+              let f = q["f"], f.count == 64, f.allSatisfy(\.isHexDigit),
+              let s = q["s"], !s.isEmpty else { return nil }
+        let badChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "/?#@"))
+        let addrs = a.split(separator: ",").map(String.init).filter { !$0.isEmpty && $0.rangeOfCharacter(from: badChars) == nil }
         guard !addrs.isEmpty else { return nil }
         name = q["n"] ?? "Your computer"
         self.addrs = addrs
@@ -59,7 +62,11 @@ enum PotluckError: LocalizedError {
 /// Accepts the computer's certificate only if its SHA-256 fingerprint matches.
 final class PinnedTrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     let fingerprint: String
+    private let mismatch = OSAllocatedUnfairLock(initialState: false)
     init(fingerprint: String) { self.fingerprint = fingerprint }
+
+    var hadPinMismatch: Bool { mismatch.withLock { $0 } }
+    func resetMismatch() { mismatch.withLock { $0 = false } }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge) async
         -> (URLSession.AuthChallengeDisposition, URLCredential?) {
@@ -71,11 +78,15 @@ final class PinnedTrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @
         }
         let der = SecCertificateCopyData(leaf) as Data
         let hex = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
-        return hex == fingerprint ? (.useCredential, URLCredential(trust: trust)) : (.cancelAuthenticationChallenge, nil)
+        if hex == fingerprint {
+            return (.useCredential, URLCredential(trust: trust))
+        }
+        mismatch.withLock { $0 = true }
+        return (.cancelAuthenticationChallenge, nil)
     }
 }
 
-struct Hello: Decodable { var name: String; var version: String; var phone: String? }
+struct Hello: Decodable { var name: String; var version: String; var phone: String?; var fullOwner: Bool? }
 
 struct ServerState: Decodable, Equatable {
     struct Model: Decodable, Equatable { var title: String; var file: String; var size: Int64 }
@@ -118,23 +129,42 @@ enum ChatEvent {
 final class PotluckClient: @unchecked Sendable {
     let computer: Computer
     private let key: String
+    private let trust: PinnedTrust
     private let session: URLSession
-    private(set) var addr: String?
+    private let addrLock: OSAllocatedUnfairLock<String?>
+
+    var addr: String? {
+        get { addrLock.withLock { $0 } }
+        set { addrLock.withLock { $0 = newValue } }
+    }
 
     init(computer: Computer, key: String) {
         self.computer = computer
         self.key = key
+        let t = PinnedTrust(fingerprint: computer.fingerprint)
+        self.trust = t
         let conf = URLSessionConfiguration.ephemeral
         conf.timeoutIntervalForRequest = 900 // a model that was let go loads again first
         conf.waitsForConnectivity = false
-        session = URLSession(configuration: conf, delegate: PinnedTrust(fingerprint: computer.fingerprint), delegateQueue: nil)
-        addr = computer.lastAddr
+        session = URLSession(configuration: conf, delegate: t, delegateQueue: nil)
+        addrLock = OSAllocatedUnfairLock(initialState: computer.lastAddr)
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
+    }
+
+    static func isTailscaleAddr(_ addr: String) -> Bool {
+        let low = addr.lowercased()
+        if low.hasPrefix("fd7a:115c:a1e0:") { return true }
+        let parts = addr.split(separator: ".").compactMap { Int($0) }
+        return parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
     }
 
     static func url(_ addr: String, _ port: Int, _ path: String) -> URL {
-        // Bracket bare IPv6 addresses; an invalid address from a hand-edited link fails the
-        // request (an unreachable host) rather than the whole app.
-        let host = (addr.contains(":") && !addr.hasPrefix("[")) ? "[\(addr)]" : addr
+        // Bracket bare IPv6 addresses and percent-escape zone IDs; an invalid address fails safely.
+        let escaped = addr.contains(":") ? addr.replacingOccurrences(of: "%", with: "%25") : addr
+        let host = (escaped.contains(":") && !escaped.hasPrefix("[")) ? "[\(escaped)]" : escaped
         return URL(string: "https://\(host):\(port)\(path)") ?? URL(string: "https://invalid.invalid:\(port)")!
     }
 
@@ -142,11 +172,13 @@ final class PotluckClient: @unchecked Sendable {
     static func pair(_ code: PairingCode, phoneName: String) async throws -> (Computer, String) {
         let conf = URLSessionConfiguration.ephemeral
         conf.timeoutIntervalForRequest = 15 // leaves time for the first-run Local Network prompt
-        let session = URLSession(configuration: conf, delegate: PinnedTrust(fingerprint: code.fingerprint), delegateQueue: nil)
+        let trust = PinnedTrust(fingerprint: code.fingerprint)
+        let session = URLSession(configuration: conf, delegate: trust, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         var lastError: Error = PotluckError.unreachable("Could not reach \(code.name).")
         var silent: [String] = [] // addresses that did not answer at all
         for addr in code.addrs {
+            trust.resetMismatch()
             var req = URLRequest(url: url(addr, code.port, "/phone/pair"))
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -163,20 +195,21 @@ final class PotluckClient: @unchecked Sendable {
                 lastError = e
                 silent.append(addr)
             } catch {
+                if trust.hadPinMismatch { throw friendly(error, name: code.name, pinMismatch: true) }
                 lastError = error
                 silent.append(addr)
             }
         }
         // Say which addresses were tried and what to do, not just that it failed.
         if !silent.isEmpty, silent.count == code.addrs.count {
-            let tried = silent.map { $0.hasPrefix("100.") ? "\($0) (Tailscale)" : "\($0) (home network)" }.joined(separator: " and ")
+            let tried = silent.map { isTailscaleAddr($0) ? "\($0) (Tailscale)" : "\($0) (home network)" }.joined(separator: " and ")
             var hint = "Check the phone is on the same Wi-Fi as \(code.name), and that Potluck is running there."
-            if silent.contains(where: { $0.hasPrefix("100.") }) {
+            if silent.contains(where: { isTailscaleAddr($0) }) {
                 hint = "If this phone has Tailscale, turn it on in the Tailscale app and try again: it reaches \(code.name) from anywhere, and some computers only accept phones that way. Otherwise check the phone is on the same Wi-Fi."
             }
             throw PotluckError.unreachable("No answer from \(code.name) at \(tried). \(hint)")
         }
-        throw friendly(lastError, name: code.name)
+        throw friendly(lastError, name: code.name, pinMismatch: trust.hadPinMismatch)
     }
 
     // MARK: the demo (no computer): for trying the app, and for App Review
@@ -198,27 +231,54 @@ final class PotluckClient: @unchecked Sendable {
         return "This is Potluck's demo, so no AI model is answering yet. With Potluck installed on your computer (free for Mac, Windows and Linux), this chat goes to the AI model running there: private and free, with no account. Ask me \"how do I connect my computer?\" to see the steps."
     }
 
-    /// Finds an address that answers, the last one that worked first.
+    /// Finds an address that answers by racing all known addresses concurrently.
     func connect() async throws -> Hello {
-        if isDemo { return Hello(name: computer.name, version: "demo", phone: nil) }
+        if isDemo { return Hello(name: computer.name, version: "demo", phone: nil, fullOwner: false) }
         var order = computer.addrs
         if let a = addr, let i = order.firstIndex(of: a) { order.remove(at: i); order.insert(a, at: 0) }
-        var lastError: Error = PotluckError.unreachable("Could not reach \(computer.name).")
-        for a in order {
-            do {
-                var req = request(a, "/phone/hello")
-                req.timeoutInterval = 5
-                let (data, resp) = try await session.data(for: req)
-                try Self.check(data, resp)
-                addr = a
-                return try JSONDecoder().decode(Hello.self, from: data)
-            } catch PotluckError.notPaired {
-                throw PotluckError.notPaired
-            } catch {
-                lastError = error
-            }
+        trust.resetMismatch()
+        enum ProbeResult: Sendable {
+            case ok(String, Hello)
+            case notPaired
+            case fail(Error)
         }
-        throw Self.friendly(lastError, name: computer.name)
+        var lastError: Error = PotluckError.unreachable("Could not reach \(computer.name).")
+        let found: (String, Hello)? = try await withThrowingTaskGroup(of: ProbeResult.self) { group in
+            for a in order {
+                group.addTask { [self] in
+                    do {
+                        var req = request(a, "/phone/hello")
+                        req.timeoutInterval = 5
+                        let (data, resp) = try await session.data(for: req)
+                        try Self.check(data, resp)
+                        let hello = try JSONDecoder().decode(Hello.self, from: data)
+                        return .ok(a, hello)
+                    } catch PotluckError.notPaired {
+                        return .notPaired
+                    } catch {
+                        return .fail(error)
+                    }
+                }
+            }
+            for try await res in group {
+                switch res {
+                case .ok(let a, let hello):
+                    group.cancelAll()
+                    return (a, hello)
+                case .notPaired:
+                    group.cancelAll()
+                    throw PotluckError.notPaired
+                case .fail(let err):
+                    lastError = err
+                }
+            }
+            return nil
+        }
+        if let (a, hello) = found {
+            addr = a
+            return hello
+        }
+        throw Self.friendly(lastError, name: computer.name, pinMismatch: trust.hadPinMismatch)
     }
 
     func state() async throws -> ServerState {
@@ -249,7 +309,7 @@ final class PotluckClient: @unchecked Sendable {
     }
 
     /// Streams one answer. `messages` are OpenAI-style {role, content}.
-    func chat(messages: [[String: String]], think: Bool) -> AsyncThrowingStream<ChatEvent, Error> {
+    func chat(messages: [[String: String]], think: Bool, model: String? = nil) -> AsyncThrowingStream<ChatEvent, Error> {
         AsyncThrowingStream { cont in
             if self.isDemo {
                 let answer = Self.demoAnswer(messages.last?["content"] ?? "")
@@ -266,10 +326,11 @@ final class PotluckClient: @unchecked Sendable {
             }
             let task = Task {
                 do {
+                    trust.resetMismatch()
                     var req = try request("/v1/chat/completions")
                     req.httpMethod = "POST"
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    let body: [String: Any] = [
+                    var body: [String: Any] = [
                         "messages": messages,
                         "stream": true,
                         "stream_options": ["include_usage": true],
@@ -278,6 +339,7 @@ final class PotluckClient: @unchecked Sendable {
                         // reads (its effort level or enable_thinking), with a backstop budget.
                         "thinking": think ? "high" : "off",
                     ]
+                    if let model, !model.isEmpty { body["model"] = model }
                     req.httpBody = try JSONSerialization.data(withJSONObject: body)
                     let (bytes, resp) = try await session.bytes(for: req)
                     if let h = resp as? HTTPURLResponse, h.statusCode != 200 {
@@ -293,6 +355,8 @@ final class PotluckClient: @unchecked Sendable {
                               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
                         if let err = j["error"] as? [String: Any] {
                             throw PotluckError.server(err["message"] as? String ?? "The model stopped with an error.")
+                        } else if let errStr = j["error"] as? String, !errStr.isEmpty {
+                            throw PotluckError.server(errStr)
                         }
                         for ch in j["choices"] as? [[String: Any]] ?? [] {
                             let delta = ch["delta"] as? [String: Any] ?? [:]
@@ -310,7 +374,7 @@ final class PotluckClient: @unchecked Sendable {
                     }
                     cont.finish()
                 } catch {
-                    cont.finish(throwing: Task.isCancelled ? CancellationError() : Self.friendly(error, name: computer.name))
+                    cont.finish(throwing: Task.isCancelled ? CancellationError() : Self.friendly(error, name: computer.name, pinMismatch: trust.hadPinMismatch))
                 }
             }
             cont.onTermination = { _ in task.cancel() }
@@ -407,15 +471,18 @@ final class PotluckClient: @unchecked Sendable {
         }
     }
 
-    static func friendly(_ error: Error, name: String) -> Error {
+    static func friendly(_ error: Error, name: String, pinMismatch: Bool = false) -> Error {
         if error is PotluckError || error is CancellationError { return error }
+        if pinMismatch {
+            return PotluckError.unreachable("Something answered at \(name)'s address, but it is not \(name). The connection was refused to keep your chats private.")
+        }
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
             switch ns.code {
-            case NSURLErrorCancelled, NSURLErrorServerCertificateUntrusted, NSURLErrorSecureConnectionFailed:
-                // A refused certificate also shows up as "cancelled"; only a real stop is one.
-                if ns.code == NSURLErrorCancelled && Task.isCancelled { return CancellationError() }
-                return PotluckError.unreachable("Something answered at \(name)'s address, but it is not \(name). The connection was refused to keep your chats private.")
+            case NSURLErrorCancelled:
+                return CancellationError()
+            case NSURLErrorServerCertificateUntrusted, NSURLErrorSecureConnectionFailed:
+                return PotluckError.unreachable("Something answered at \(name)'s address, but its certificate could not be verified. The connection was refused to keep your chats private.")
             case NSURLErrorTimedOut, NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost:
                 return PotluckError.unreachable("Could not reach \(name). Check that Potluck is open on it and that this phone is on the same network or on Tailscale.")
             default: break
@@ -430,13 +497,16 @@ final class PotluckClient: @unchecked Sendable {
 enum Keychain {
     static let service = "io.github.fourcher.potluck"
 
-    static func save(_ value: String, account: String) {
+    static func save(_ value: String, account: String) throws {
         let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
         SecItemDelete(base as CFDictionary)
         var add = base
         add[kSecValueData as String] = Data(value.utf8)
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(add as CFDictionary, nil)
+        let status = SecItemAdd(add as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw PotluckError.server("Could not save the pairing key in the Keychain (code \(status)).")
+        }
     }
 
     static func load(account: String) -> String? {
@@ -456,10 +526,9 @@ enum Keychain {
 
 /// Something a task running in Potluck is waiting on: yes, no, or an answer in your own words.
 struct PhoneTask: Decodable, Identifiable, Equatable {
-    struct Msg: Decodable, Equatable, Identifiable {
+    struct Msg: Decodable, Equatable {
         let role: String
         let text: String
-        var id: String { role + String(text.hashValue) }
     }
     let id: String
     let title: String

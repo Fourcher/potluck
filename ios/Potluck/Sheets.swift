@@ -44,7 +44,9 @@ struct ChatsSheet: View {
                     if let c = model.computer {
                         LabeledContent("Computer", value: c.name)
                         if !model.isDemo {
-                            LabeledContent("Address", value: (model.client?.addr ?? c.lastAddr ?? c.addrs.first ?? "") + ":\(c.port)")
+                            let rawHost = model.client?.addr ?? c.lastAddr ?? c.addrs.first ?? ""
+                            let host = rawHost.contains(":") && !rawHost.hasPrefix("[") ? "[\(rawHost)]" : rawHost
+                            LabeledContent("Address", value: "\(host):\(c.port)")
                         }
                         if let v = model.state?.version { LabeledContent("Potluck", value: v) }
                     }
@@ -93,32 +95,56 @@ struct ModelsSheet: View {
                         }
                     }
                 }
+                let localModels = model.models.filter { !$0.node.hasPrefix("ext:") && !$0.node.hasPrefix("crew:") }
+                let extraModels = model.models.filter { $0.node.hasPrefix("ext:") || $0.node.hasPrefix("crew:") }
                 Section {
                     if loading { ProgressView() }
                     if let error { Text(error).font(.footnote).foregroundStyle(.red) }
-                    ForEach(model.models) { m in
+                    ForEach(localModels) { m in
+                        let active = m.running && model.selectedModelID == nil
                         Button {
-                            guard !m.running else { return }
+                            guard !active else { return }
                             Task { await start(m) }
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(m.title).foregroundStyle(.primary).lineLimit(2)
-                                    Text("\(ByteCountFormatter.string(fromByteCount: m.size, countStyle: .file)) · on \(m.nodeName)")
+                                    Text(m.size > 0 ? "\(ByteCountFormatter.string(fromByteCount: m.size, countStyle: .file)) · on \(m.nodeName)" : "on \(m.nodeName)")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 if switching == m.id { ProgressView() }
-                                else if m.running { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                                else if active { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
                             }
                         }
                         .disabled(switching != nil && switching != m.id)
-                        .accessibilityValue(m.running ? "Running now" : "")
+                        .accessibilityValue(active ? "Running now" : "")
                     }
                 } header: {
                     Text("Models on your computers")
                 } footer: {
                     Text("Starting another model stops the one running now. To get new models, use Potluck's control panel on your computer.")
+                }
+                if !extraModels.isEmpty {
+                    Section("Crew & other AI setups") {
+                        ForEach(extraModels) { m in
+                            let active = model.selectedModelID == m.file
+                            Button {
+                                Task { await start(m) }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(m.title).foregroundStyle(.primary).lineLimit(2)
+                                        Text(m.node.hasPrefix("crew:") ? "Crew · on \(m.nodeName)" : "from \(m.nodeName)")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if active { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                                }
+                            }
+                            .accessibilityValue(active ? "Selected" : "")
+                        }
+                    }
                 }
             }
             .navigationTitle("Models")

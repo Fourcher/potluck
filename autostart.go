@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -67,7 +68,11 @@ func runsFromTemporaryPlace() bool {
 // autostartArgs: what Potluck is started with at login. No window or browser tab opens.
 func autostartArgs(dir string) []string {
 	args := []string{"--no-browser"}
-	if dir != "" && filepath.Clean(dir) != filepath.Clean(defaultDataDir()) {
+	same := filepath.Clean(dir) == filepath.Clean(defaultDataDir())
+	if runtime.GOOS == "windows" {
+		same = strings.EqualFold(filepath.Clean(dir), filepath.Clean(defaultDataDir()))
+	}
+	if dir != "" && !same {
 		args = append(args, "--data", dir)
 	}
 	return args

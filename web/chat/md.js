@@ -7,7 +7,7 @@ const MD = (() => {
   function inline(src) {
     const keep = [];
     const stash = html => { keep.push(html); return "\u0000" + (keep.length - 1) + "\u0000"; };
-    let s = src.replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (_, t, code) => stash("<code>" + esc(code) + "</code>"));
+    let s = String(src).replace(/\u0000/g, "").replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (_, t, code) => stash("<code>" + esc(code) + "</code>"));
     s = esc(s);
     s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => stash("<span class=\"muted\">[image: " + alt + "]</span>"));
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, text, url) => {
@@ -15,11 +15,14 @@ const MD = (() => {
       if (!/^(https?:\/\/|mailto:)/i.test(u)) return text;
       return stash("<a href=\"" + esc(u) + "\" target=\"_blank\" rel=\"noopener noreferrer\">") + text + stash("</a>");
     });
-    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?])/g, (_, pre, u) => pre + stash("<a href=\"" + u + "\" target=\"_blank\" rel=\"noopener noreferrer\">" + u + "</a>"));
+    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?])/g, (_, pre, u) => {
+      const raw = u.replace(/&amp;/g, "&");
+      return pre + stash("<a href=\"" + esc(raw) + "\" target=\"_blank\" rel=\"noopener noreferrer\">" + u + "</a>");
+    });
     s = s.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>").replace(/__([^_\n]+?)__/g, "<strong>$1</strong>");
     s = s.replace(/(^|[^*\w])\*([^*\n]+?)\*(?!\w)/g, "$1<em>$2</em>").replace(/(^|[^_\w])_([^_\n]+?)_(?!\w)/g, "$1<em>$2</em>");
     s = s.replace(/~~([^~\n]+?)~~/g, "<del>$1</del>");
-    return s.replace(/\u0000(\d+)\u0000/g, (_, i) => keep[+i]);
+    return s.replace(/\u0000(\d+)\u0000/g, (_, i) => keep[+i] ?? "");
   }
 
   function table(lines) {
@@ -38,14 +41,20 @@ const MD = (() => {
       return m ? { indent: m[1].replace(/\t/g, "    ").length, ordered: /\d/.test(m[2]), start: parseInt(m[2], 10) || 1, text: m[3] } : { cont: l.trim() };
     });
     let i = 0;
-    const build = indent => {
-      const first = items[i], tag = first.ordered ? "ol" : "ul";
+    const build = (indent, depth = 0) => {
+      const first = items[i];
+      if (!first || first.cont !== undefined) return "";
+      const tag = first.ordered ? "ol" : "ul";
       let h = "<" + tag + (first.ordered && first.start !== 1 ? " start=\"" + first.start + "\"" : "") + ">";
       while (i < items.length) {
         const it = items[i];
         if (it.cont !== undefined) { i++; continue; }
         if (it.indent < indent) break;
-        if (it.indent > indent) { h = h.replace(/<\/li>$/, "") + build(it.indent) + "</li>"; continue; }
+        if (it.indent > indent && depth < 12) {
+          const sub = build(it.indent, depth + 1);
+          h = h.endsWith("</li>") ? h.slice(0, -5) + sub + "</li>" : h + "<li>" + sub + "</li>";
+          continue;
+        }
         let text = it.text; i++;
         while (i < items.length && items[i].cont !== undefined) { text += " " + items[i].cont; i++; }
         const task = /^\[( |x|X)\]\s+/.exec(text);
@@ -54,10 +63,10 @@ const MD = (() => {
       }
       return h + "</" + tag + ">";
     };
-    return build(items[0].indent || 0);
+    return build(items[0].indent || 0, 0);
   }
 
-  function render(src) {
+  function render(src, depth = 0) {
     const lines = String(src).replace(/\r\n?/g, "\n").split("\n");
     let out = "", i = 0, para = [];
     const flush = () => { if (para.length) { out += "<p>" + inline(para.join("\n")).replace(/\n/g, "<br>") + "</p>"; para = []; } };
@@ -83,7 +92,7 @@ const MD = (() => {
       if (/^\s*>/.test(l)) {
         flush(); const q = [];
         while (i < lines.length && /^\s*>/.test(lines[i])) q.push(lines[i++].replace(/^\s*>\s?/, ""));
-        out += "<blockquote>" + render(q.join("\n")) + "</blockquote>"; continue;
+        out += "<blockquote>" + (depth < 8 ? render(q.join("\n"), depth + 1) : "<p>" + inline(q.join("\n")).replace(/\n/g, "<br>") + "</p>") + "</blockquote>"; continue;
       }
       if (/\|/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1])) {
         flush(); const t = [l, lines[i + 1]]; i += 2;

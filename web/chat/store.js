@@ -5,9 +5,15 @@ const Store = (() => {
   let dbp;
   const open = () => dbp || (dbp = new Promise((res, rej) => {
     const r = indexedDB.open("potluck-chat", 1);
-    r.onupgradeneeded = () => { const d = r.result; d.createObjectStore("chats", { keyPath: "id" }); d.createObjectStore("kv"); };
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
+    r.onupgradeneeded = () => { const d = r.result; if (!d.objectStoreNames.contains("chats")) d.createObjectStore("chats", { keyPath: "id" }); if (!d.objectStoreNames.contains("kv")) d.createObjectStore("kv"); };
+    r.onsuccess = () => {
+      const d = r.result;
+      d.onclose = () => { dbp = null; };
+      d.onversionchange = () => { d.close(); dbp = null; };
+      res(d);
+    };
+    r.onerror = () => { dbp = null; rej(r.error); };
+    r.onblocked = () => { dbp = null; rej(new Error("storage is open in another tab")); };
   }));
   const tx = async (store, mode, fn) => {
     const d = await open();

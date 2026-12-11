@@ -338,7 +338,7 @@ func (a *Agent) discoverModels(ctx context.Context, deep bool) []FoundModel {
 		start := len(cands)
 		if hits := spotlightModels(ctx); hits != nil {
 			for _, p := range hits {
-				if p != "" && !strings.HasPrefix(p, a.dir) {
+				if p != "" && p != a.dir && !strings.HasPrefix(p, a.dir+string(os.PathSeparator)) {
 					addCandidate(p, "Found on this computer", seen, &cands)
 				}
 			}
@@ -517,7 +517,7 @@ func (a *Agent) discoverEngines(ctx context.Context) []FoundEngine {
 	seen := map[string]bool{}
 	var out []FoundEngine
 	for _, p := range paths {
-		if p == "" || strings.HasPrefix(p, a.dir) {
+		if p == "" || p == a.dir || strings.HasPrefix(p, a.dir+string(os.PathSeparator)) {
 			continue
 		}
 		real, err := filepath.EvalSymlinks(p)
@@ -637,7 +637,12 @@ func (a *Agent) useFound(path string) (string, error) {
 			if p, ok := c.Found[name]; (!ok || p == parts[0]) && clash != nil {
 				break
 			}
-			name = strings.TrimSuffix(base, ".gguf") + "-" + strconv.Itoa(i) + ".gguf"
+			if m := firstPart.FindStringSubmatch(base); m != nil {
+				prefix := strings.TrimSuffix(base, m[0])
+				name = prefix + "-" + strconv.Itoa(i) + m[0]
+			} else {
+				name = strings.TrimSuffix(base, ".gguf") + "-" + strconv.Itoa(i) + ".gguf"
+			}
 		}
 		if m := firstPart.FindStringSubmatch(name); m != nil && len(parts) > 1 {
 			for i, p := range parts {

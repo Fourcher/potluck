@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 )
 
 const (
@@ -31,7 +32,14 @@ const (
 
 // thinkBackstopOn optionally caps thinking tokens globally when > 0. By default (0), thinking
 // is uncapped so the model uses its native reasoning depth up to available context.
-var thinkBackstopOn = 0
+var thinkBackstopOn atomic.Int64
+
+func setThinkBackstop(tokens int) {
+	if tokens < 0 {
+		tokens = 0
+	}
+	thinkBackstopOn.Store(int64(tokens))
+}
 
 // thinkLevel reads the request's thinking field: "" when absent.
 func thinkLevel(v any) string {
@@ -98,8 +106,8 @@ func applyThinking(body map[string]any) bool {
 			if _, set := body["reasoning_budget_message"]; !set {
 				body["reasoning_budget_message"] = thinkStopMessage
 			}
-		} else if thinkBackstopOn > 0 {
-			body["reasoning_budget_tokens"] = thinkBackstopOn
+		} else if capTok := int(thinkBackstopOn.Load()); capTok > 0 {
+			body["reasoning_budget_tokens"] = capTok
 			if _, set := body["reasoning_budget_message"]; !set {
 				body["reasoning_budget_message"] = thinkStopMessage
 			}

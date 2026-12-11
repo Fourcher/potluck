@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -114,7 +115,10 @@ func (h *Host) catalog() *Catalog {
 	if time.Since(catChecked) > 24*time.Hour {
 		catChecked = time.Now()
 		go func() {
-			req, _ := http.NewRequest("GET", catalogURL, nil)
+			req, err := http.NewRequest("GET", catalogURL, nil)
+			if err != nil {
+				return
+			}
 			req.Header.Set("User-Agent", "potluck")
 			res, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
 			if err != nil {
@@ -122,11 +126,14 @@ func (h *Host) catalog() *Catalog {
 			}
 			defer res.Body.Close()
 			var c Catalog
-			if res.StatusCode != 200 || json.NewDecoder(res.Body).Decode(&c) != nil || len(c.Picks) == 0 {
+			if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&c) != nil || len(c.Picks) == 0 {
 				return
 			}
 			if b, err := json.MarshalIndent(c, "", " "); err == nil {
-				_ = os.WriteFile(cache, b, 0o644)
+				tmp := cache + ".tmp"
+				if os.WriteFile(tmp, b, 0o644) == nil {
+					_ = os.Rename(tmp, cache)
+				}
 			}
 			catMu.Lock()
 			if c.Updated >= catCurrent.Updated {

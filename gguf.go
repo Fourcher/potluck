@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"os"
 	"sort"
 	"strconv"
@@ -236,8 +238,11 @@ func (r *ggufReader) value(t uint32) (any, error) {
 			v |= uint64(r.b[r.o+i]) << (8 * i)
 		}
 		r.o += sz
-		if t == 6 || t == 12 {
-			return nil, nil // floats are not needed
+		if t == 6 {
+			return math.Float32frombits(uint32(v)), nil
+		}
+		if t == 12 {
+			return math.Float64frombits(v), nil
 		}
 		return v, nil
 	}
@@ -365,7 +370,11 @@ func parseGGUFPart(buf []byte, fileSize int64, layersHint int) (*ModelInfo, erro
 			if err != nil {
 				return nil, err
 			}
-			n *= dim
+			hi, lo := bits.Mul64(n, dim)
+			if hi != 0 {
+				return nil, errors.New("corrupt GGUF tensor dimensions")
+			}
+			n = lo
 		}
 		typ, err := r.u32()
 		if err != nil {
@@ -482,7 +491,7 @@ func parseGGUFPart(buf []byte, fileSize int64, layersHint int) (*ModelInfo, erro
 		var gap uint64
 		if i+1 < len(raws) {
 			gap = raws[i+1].rel - t.rel
-		} else if fileSize > 0 {
+		} else if fileSize > 0 && uint64(fileSize) > base+t.rel {
 			gap = uint64(fileSize) - (base + t.rel)
 		}
 		if bt, ok := ggmlTypes[t.typ]; ok {
@@ -621,12 +630,21 @@ func planLayout(m *ModelInfo, nodes []PlanNode, headID string) *Plan {
 	// whole loop core sits on that last device, the engine finds a layer's attention on
 	// another device than its cache, turns flash attention off for the whole model, and its
 	// working memory grows many times over (measured: 14.3 GB on a 4 GB card at 32k).
-	if m.loopSlots() > 0 && p.Fits && len(p.DevLayers) > 0 {
-		layer := p.LayerBytes
-		if first := m.Layers - p.DevLayers[len(p.DevLayers)-1]; first > m.LoopStart {
-			p.Fits = false
-			p.ShortBy = int64(first-m.LoopStart) * layer
-			p.Reason = fmt.Sprintf("This model repeats its layers %d to %d, and they all have to run on one computer: it needs room for %d more of its layers on the computer running it. Try a smaller size of this model, or a shorter conversation memory.", m.LoopStart, m.LoopEnd-1, first-m.LoopStart)
+	if m.loopSlots() > 0 && p.Fits && p.NGL > 0 && len(p.DevLayers) > 0 {
+		lastLayers := 0
+		for i := len(p.DevLayers) - 1; i >= 0; i-- {
+			if p.DevLayers[i] > 0 {
+				lastLayers = p.DevLayers[i]
+				break
+			}
+		}
+		if lastLayers > 0 {
+			layer := p.LayerBytes
+			if first := m.Layers - lastLayers; first > m.LoopStart {
+				p.Fits = false
+				p.ShortBy = int64(first-m.LoopStart) * layer
+				p.Reason = fmt.Sprintf("This model repeats its layers %d to %d, and they all have to run on one computer: it needs room for %d more of its layers on the computer running it. Try a smaller size of this model, or a shorter conversation memory.", m.LoopStart, m.LoopEnd-1, first-m.LoopStart)
+			}
 		}
 	}
 	return p
@@ -1079,13 +1097,17 @@ func planSolo(m *ModelInfo, n PlanNode) *Plan {
 	if need > inMemory {
 		p.Overflow = need - inMemory
 	}
-	p.OfferedSum, p.BiggestOne = inMemory+n.GPUBytes, inMemory+n.GPUBytes
+	offered := n.CPUBytes + n.GPUBytes
+	if n.Unified && n.GPUBytes > 0 {
+		offered = n.GPUBytes
+	}
+	p.OfferedSum, p.BiggestOne = offered, offered
 	// Past roughly twice its memory disk streaming will be slow, so warn the user rather than blocking.
 	if n.RAMTotal > 0 && p.ModelBytes > 2*n.RAMTotal {
 		p.SlowDiskWarning = true
 		p.Warning = fmt.Sprintf("%s has %s of memory and this model is %s. Reading that much from disk for every word will be slow.", n.Name, humanBytes(n.RAMTotal), humanBytes(p.ModelBytes))
 	}
-	p.Shares = []PlanShare{{ID: n.ID, Name: n.Name, Role: "head", CPULayers: cpu, GPULayers: gpu, Bytes: p.ModelBytes, Offered: inMemory + n.GPUBytes}}
+	p.Shares = []PlanShare{{ID: n.ID, Name: n.Name, Role: "head", CPULayers: cpu, GPULayers: gpu, Bytes: p.ModelBytes, Offered: offered}}
 	if n.GPUBytes > 0 || n.HasGPU {
 		p.DevOwner, p.DevLayers = []string{n.ID}, []int{gpu}
 	}

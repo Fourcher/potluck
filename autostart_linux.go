@@ -39,8 +39,21 @@ func autostartEnabled() bool {
 	if err != nil {
 		return false
 	}
-	s := strings.ToLower(string(b))
-	return !strings.Contains(s, "hidden=true") && !strings.Contains(s, "x-gnome-autostart-enabled=false")
+	for _, line := range strings.Split(string(b), "\n") {
+		l := strings.TrimSpace(line)
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(l, "=")
+		if !ok {
+			continue
+		}
+		k, v = strings.ToLower(strings.TrimSpace(k)), strings.ToLower(strings.TrimSpace(v))
+		if (k == "hidden" && v == "true") || (k == "x-gnome-autostart-enabled" && v == "false") {
+			return false
+		}
+	}
+	return true
 }
 
 func setAutostart(on bool, dir string) error {
@@ -80,10 +93,11 @@ X-GNOME-Autostart-enabled=true
 
 // desktopQuote quotes one argument of a desktop entry's Exec line.
 func desktopQuote(s string) string {
+	s = strings.NewReplacer("\r", "", "\n", "").Replace(s)
 	if s != "" && !strings.ContainsAny(s, " \t\n\"'\\$`<>~|&;*?#()%=") {
 		return s
 	}
-	r := strings.NewReplacer(`\`, `\\\\`, `"`, `\\"`, "`", "\\\\`", `$`, `\\$`, `%`, `%%`)
+	r := strings.NewReplacer(`\`, `\\\\`, `"`, `\\"`, "`", "\\`", `$`, `\\$`, `%`, `%%`)
 	return `"` + r.Replace(s) + `"`
 }
 

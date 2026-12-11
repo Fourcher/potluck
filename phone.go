@@ -31,7 +31,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"rsc.io/qr"
 )
@@ -57,7 +60,7 @@ func phoneOwnerPath(p string) bool {
 		return true
 	}
 	switch p {
-	case "/potluck/questions", "/potluck/context", "/potluck/skill", "/potluck/run", "/potluck/fs", "/potluck/mcp", "/potluck/schedules":
+	case "/potluck/questions", "/potluck/context", "/potluck/skill", "/potluck/schedules":
 		return true
 	}
 	return strings.HasPrefix(p, "/potluck/sessions") || strings.HasPrefix(p, "/potluck/schedules/")
@@ -85,9 +88,54 @@ func phoneAddrs() []string {
 	return out
 }
 
+var (
+	_, tailscaleV4Net, _ = net.ParseCIDR("100.64.0.0/10")
+	_, tailscaleV6Net, _ = net.ParseCIDR("fd7a:115c:a1e0::/48")
+)
+
 func isTailscale(ip net.IP) bool {
-	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
-	return cgnat.Contains(ip)
+	if ip == nil {
+		return false
+	}
+	return tailscaleV4Net.Contains(ip) || tailscaleV6Net.Contains(ip)
+}
+
+type phoneRateBucket struct {
+	count int
+	reset time.Time
+}
+
+var (
+	phoneRateMu      sync.Mutex
+	phoneRateBuckets = map[string]phoneRateBucket{}
+)
+
+func phoneRateAllow(r *http.Request, scope string, maxPerMin int) bool {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	key := scope + ":" + ip
+	now := time.Now()
+	phoneRateMu.Lock()
+	defer phoneRateMu.Unlock()
+	if len(phoneRateBuckets) > 256 {
+		for k, b := range phoneRateBuckets {
+			if now.After(b.reset) {
+				delete(phoneRateBuckets, k)
+			}
+		}
+	}
+	b := phoneRateBuckets[key]
+	if now.After(b.reset) {
+		b = phoneRateBucket{reset: now.Add(time.Minute)}
+	}
+	if b.count >= maxPerMin {
+		return false
+	}
+	b.count++
+	phoneRateBuckets[key] = b
+	return true
 }
 
 // phoneLoop keeps the phone server listening while it is needed, on the addresses this
@@ -109,13 +157,13 @@ func (h *Host) applyPhones() {
 	}
 	h.phoneMu.Lock()
 	defer h.phoneMu.Unlock()
-	conf := &tls.Config{Certificates: []tls.Certificate{h.id.Cert}, MinVersion: tls.VersionTLS12}
+	conf := &tls.Config{Certificates: []tls.Certificate{h.id.Cert}, MinVersion: tls.VersionTLS13}
 	h.phoneSrvs = syncListeners(h.phoneSrvs, want, "phones", func(ip string) (*http.Server, error) {
 		ln, err := net.Listen("tcp", net.JoinHostPort(ip, strconv.Itoa(portPhone)))
 		if err != nil {
 			return nil, err
 		}
-		srv := &http.Server{Handler: h.phoneHandler(), ReadHeaderTimeout: 20 * time.Second}
+		srv := &http.Server{Handler: h.phoneHandler(), ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 120 * time.Second}
 		go func() { _ = srv.Serve(tls.NewListener(ln, conf)) }()
 		return srv, nil
 	})
@@ -139,11 +187,23 @@ func (h *Host) phoneWho(r *http.Request) (string, bool) {
 func (h *Host) phoneHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/phone/pair" && r.Method == http.MethodPost {
+			if !phoneRateAllow(r, "pair", 10) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Too many pairing attempts. Wait a minute and try again."}})
+				return
+			}
 			h.phonePair(w, r)
 			return
 		}
 		id, ok := h.phoneWho(r)
 		if !ok {
+			if !phoneRateAllow(r, "auth", 30) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Too many unauthorized attempts. Wait a minute and try again."}})
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "This phone is not paired with this computer any more. Pair it again from Potluck's control panel."}})
@@ -185,11 +245,14 @@ func (h *Host) phoneHandler() http.Handler {
 			var out []item
 			st := h.sessionStore()
 			for _, q := range st.questions() {
-				title := ""
+				title, kind := "", ""
 				if s := st.get(q.Session); s != nil {
 					s.mu.Lock()
-					title = s.Title
+					title, kind = s.Title, s.Kind
 					s.mu.Unlock()
+				}
+				if kind == "helper" && !fullOwner {
+					continue
 				}
 				out = append(out, item{q, title})
 			}
@@ -215,6 +278,13 @@ func (h *Host) phoneHandler() http.Handler {
 			s := st.get(in.Session)
 			if s == nil {
 				fail(w, errors.New("that task is gone"))
+				return
+			}
+			s.mu.Lock()
+			kind := s.Kind
+			s.mu.Unlock()
+			if kind == "helper" && !fullOwner {
+				http.NotFound(w, r)
 				return
 			}
 			if err := st.answer(s, in.Question, in.Answer); err != nil {
@@ -265,16 +335,35 @@ func (h *Host) phoneHandler() http.Handler {
 				return
 			}
 			st := h.sessionStore()
+			if in.Project != nil {
+				if _, err := projectInfo(h.a.dir, in.Project.Root); err != nil {
+					fail(w, err)
+					return
+				}
+			}
+			if in.Kind == "helper" {
+				in.Project = nil
+				h.EnsureHelper()
+			}
+			if in.Mode != "" && (in.Mode != "review" || in.Project == nil) {
+				fail(w, errors.New("a review needs a project folder"))
+				return
+			}
 			s := st.create(in.Project, in.Policy)
 			if in.Mode == "review" || in.Kind == "helper" {
 				s.mu.Lock()
 				if in.Mode == "review" {
 					s.Mode = "review"
+					if s.Policy.Files == "edit" {
+						s.Policy.Files = "read"
+					}
+					s.Policy.All = false
 				}
 				if in.Kind == "helper" {
 					s.Kind, s.Title = "helper", "Potluck helper"
 				}
 				s.mu.Unlock()
+				st.save(s)
 			}
 			if err := st.send(s, in.Text); err != nil {
 				fail(w, err)
@@ -285,7 +374,14 @@ func (h *Host) phoneHandler() http.Handler {
 			st := h.sessionStore()
 			tid, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/phone/tasks/"), "/")
 			s := st.get(tid)
-			if s == nil || (s.Kind == "helper" && !fullOwner) {
+			if s == nil {
+				http.NotFound(w, r)
+				return
+			}
+			s.mu.Lock()
+			isHelper := s.Kind == "helper"
+			s.mu.Unlock()
+			if isHelper && !fullOwner {
 				http.NotFound(w, r)
 				return
 			}
@@ -347,8 +443,13 @@ func (h *Host) phonePair(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "That pairing code has expired or was already used. Show a new one in Potluck's control panel."}})
 		return
 	}
-	name := strings.TrimSpace(in.Name)
-	if name == "" || len(name) > 60 {
+	name := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(in.Name))
+	if name == "" || utf8.RuneCountInString(name) > 60 {
 		name = "iPhone"
 	}
 	key, id := randomHex(32), randomHex(6)
@@ -442,6 +543,9 @@ func (h *Host) SetPhoneAccess(id string, fullOwner bool) error {
 // ForgetPhone takes a phone's key away.
 func (h *Host) ForgetPhone(id string) {
 	h.cfg.Update(func(c *Config) { delete(c.Phones, id) })
+	h.mu.Lock()
+	delete(h.phoneSeen, id)
+	h.mu.Unlock()
 	h.applyPhones()
 }
 

@@ -183,9 +183,16 @@ func allowThroughFirewall() error {
 			return nil
 		}
 		// Home and work networks only: on a network Windows calls Public, helpers stay out.
-		rule := `netsh advfirewall firewall delete rule name=Potluck & netsh advfirewall firewall add rule name=Potluck dir=in action=allow enable=yes profile=private,domain program="` + exe + `"`
-		ps := `Start-Process -FilePath cmd.exe -ArgumentList '/c ` + strings.ReplaceAll(rule, "'", "''") + `' -Verb RunAs -WindowStyle Hidden -Wait`
-		cmd := exec.Command("powershell", "-NoProfile", "-Command", ps)
+		// Invoke netsh.exe directly via PowerShell without cmd.exe shell parsing so metacharacters
+		// in exe cannot inject commands.
+		qExe := strings.ReplaceAll(exe, "'", "''")
+		ps := `$exe = '` + qExe + `'; ` +
+			`$del = @('advfirewall','firewall','delete','rule','name=Potluck'); ` +
+			`$add = @('advfirewall','firewall','add','rule','name=Potluck','dir=in','action=allow','enable=yes','profile=private,domain',"program=$exe"); ` +
+			`$p1 = Start-Process -FilePath netsh.exe -ArgumentList $del -Verb RunAs -WindowStyle Hidden -Wait -PassThru; ` +
+			`$p2 = Start-Process -FilePath netsh.exe -ArgumentList $add -Verb RunAs -WindowStyle Hidden -Wait -PassThru; ` +
+			`if ($p2.ExitCode -ne 0) { exit $p2.ExitCode }`
+		cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
 		hideWindow(cmd)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return errors.New("Windows did not allow it: " + strings.TrimSpace(string(out)))

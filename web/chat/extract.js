@@ -34,16 +34,30 @@ const Extract = (() => {
       files.set(name, { method, csize, off });
       p += 46 + nlen + xlen + clen;
     }
+    let totalInflated = 0;
     const read = async name => {
       const f = files.get(name); if (!f) return null;
-      const start = f.off + 30 + dv.getUint16(f.off + 26, true) + dv.getUint16(f.off + 28, true), data = bytes.subarray(start, start + f.csize);
-      if (f.method === 0) return dec.decode(data);
-      if (f.method === 8) return dec.decode(await inflate(data, "deflate-raw"));
+      if (f.off + 30 > bytes.length || dv.getUint32(f.off, true) !== 0x04034b50) throw new Error("This file is damaged.");
+      const start = f.off + 30 + dv.getUint16(f.off + 26, true) + dv.getUint16(f.off + 28, true);
+      if (start < 0 || start + f.csize > bytes.length) throw new Error("This file is damaged.");
+      const data = bytes.subarray(start, start + f.csize);
+      if (f.method === 0) {
+        totalInflated += data.length;
+        if (totalInflated > 64 << 20) throw new Error("This file unpacks to more than 64 MB.");
+        return dec.decode(data);
+      }
+      if (f.method === 8) {
+        const out = await inflate(data, "deflate-raw");
+        totalInflated += out.length;
+        if (totalInflated > 64 << 20) throw new Error("This file unpacks to more than 64 MB.");
+        return dec.decode(out);
+      }
       throw new Error("This file uses a kind of compression that cannot be read here.");
     };
     return { names: [...files.keys()], read };
   }
-  const unxml = s => s.replace(/<[^>]+>/g, "").replace(/&(lt|gt|quot|apos|amp|#(\d+)|#x([0-9a-f]+));/gi, (m, n, d, x) => d ? String.fromCodePoint(+d) : x ? String.fromCodePoint(parseInt(x, 16)) : { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" }[n.toLowerCase()]);
+  const safeCP = cp => Number.isFinite(cp) && cp >= 0 && cp <= 0x10FFFF ? String.fromCodePoint(cp) : "";
+  const unxml = s => s.replace(/<[^>]+>/g, "").replace(/&(lt|gt|quot|apos|amp|#(\d+)|#x([0-9a-f]+));/gi, (m, n, d, x) => d ? safeCP(parseInt(d, 10)) : x ? safeCP(parseInt(x, 16)) : { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" }[n.toLowerCase()]);
   const byNumber = (names, re) => names.filter(n => re.test(n)).sort((a, b) => +a.match(/(\d+)\.xml$/)[1] - +b.match(/(\d+)\.xml$/)[1]);
   const tidy = s => s.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 
@@ -99,6 +113,7 @@ const Extract = (() => {
       while (i < s.length && depth) {
         const ch = s[i];
         if (ch === "\\") {
+          if (i + 1 >= s.length) break;
           const n = s[i + 1];
           if (/[0-7]/.test(n)) { const m = /^[0-7]{1,3}/.exec(s.slice(i + 1, i + 4))[0]; r += String.fromCharCode(parseInt(m, 8)); i += 1 + m.length; continue; }
           r += { n: "\n", r: "", t: "\t", b: "", f: "", "\n": "", "\r": "" }[n] ?? n; i += 2; continue;
@@ -108,7 +123,7 @@ const Extract = (() => {
       }
       return [r, i + 1];
     };
-    const hex = (s, i) => { const j = s.indexOf(">", i); const h = s.slice(i + 1, j).replace(/\s/g, ""); let r = ""; for (let k = 0; k < h.length; k += 2) r += String.fromCharCode(parseInt((h.slice(k, k + 2) + "0").slice(0, 2), 16)); return [r, j + 1]; };
+    const hex = (s, i) => { const j = s.indexOf(">", i); if (j < 0) return ["", s.length]; const h = s.slice(i + 1, j).replace(/\s/g, ""); let r = ""; for (let k = 0; k < h.length; k += 2) r += String.fromCharCode(parseInt((h.slice(k, k + 2) + "0").slice(0, 2), 16)); return [r, j + 1]; };
     let i = 0, inText = false, pend = [];
     while (i < ops.length) {
       const ch = ops[i];
@@ -143,7 +158,9 @@ const Extract = (() => {
   async function pdf(bytes) {
     const s = latin1(bytes);
     if (!s.startsWith("%PDF")) throw new Error("This is not a PDF file.");
-    if (/\/Encrypt\s/.test(s)) throw new Error("This PDF is password-protected or encrypted.");
+    const trailerAt = s.lastIndexOf("trailer");
+    const tail = trailerAt >= 0 ? s.slice(trailerAt) : s.slice(-4096);
+    if (/\/Encrypt\s+\d+\s+\d+\s+R\b|\/Encrypt\s*<</.test(tail)) throw new Error("This PDF is password-protected or encrypted.");
     let text = "", re = /stream\r?\n/g, m;
     while ((m = re.exec(s))) {
       const start = m.index + m[0].length, objAt = s.lastIndexOf(" obj", m.index), dict = s.slice(objAt >= 0 && m.index - objAt < 8192 ? objAt : Math.max(0, m.index - 2048), m.index);

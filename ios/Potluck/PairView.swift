@@ -55,8 +55,10 @@ struct PairView: View {
                             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
                             .accessibilityLabel("Pairing link")
                         HStack {
-                            Button("Paste") { link = UIPasteboard.general.string ?? link }
-                                .buttonStyle(.bordered)
+                            PasteButton(payloadType: String.self) { items in
+                                if let first = items.first, !first.isEmpty { link = first }
+                            }
+                            .buttonBorderShape(.roundedRectangle)
                             Spacer()
                             Button {
                                 submit(link)
@@ -64,7 +66,7 @@ struct PairView: View {
                                 if working { ProgressView() } else { Text("Pair") }
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(working || link.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .disabled(working || link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
 
@@ -76,6 +78,7 @@ struct PairView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                         Button("Try the demo") { model.startDemo() }
                             .buttonStyle(.bordered)
+                            .disabled(working)
                             .accessibilityHint("Opens a demo chat that explains how Potluck works, without a computer")
                     }
 
@@ -140,14 +143,16 @@ struct Notice: View {
 }
 
 struct LogoMark: View {
+    @Environment(\.colorScheme) private var colorScheme
     var size: CGFloat = 28
     var body: some View {
+        let dotColor: Color = colorScheme == .dark ? Color(red: 0x1B/255, green: 0x0F/255, blue: 0x08/255) : .white
         ZStack {
             Circle().fill(Color.accentColor)
             let d = size * 0.23
-            Circle().fill(.white).frame(width: d, height: d).offset(y: -size * 0.11)
-            Circle().fill(.white).frame(width: d, height: d).offset(x: -size * 0.14, y: size * 0.12)
-            Circle().fill(.white).frame(width: d, height: d).offset(x: size * 0.14, y: size * 0.12)
+            Circle().fill(dotColor).frame(width: d, height: d).offset(y: -size * 0.11)
+            Circle().fill(dotColor).frame(width: d, height: d).offset(x: -size * 0.14, y: size * 0.12)
+            Circle().fill(dotColor).frame(width: d, height: d).offset(x: size * 0.14, y: size * 0.12)
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
@@ -176,8 +181,18 @@ struct ScannerSheet: View {
                 case .ready:
                     QRScanner(found: found).ignoresSafeArea()
                 case .denied:
-                    ContentUnavailableView("Camera access is off", systemImage: "camera.fill",
-                                           description: Text("Allow camera access for Potluck in Settings to scan QR codes, or paste the pairing link instead."))
+                    ContentUnavailableView {
+                        Label("Camera access is off", systemImage: "camera.fill")
+                    } description: {
+                        Text("Allow camera access for Potluck in Settings to scan QR codes, or paste the pairing link instead.")
+                    } actions: {
+                        Button("Open Settings") {
+                            if let u = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(u)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 case .unavailable:
                     ContentUnavailableView("No camera here", systemImage: "camera.fill",
                                            description: Text("Scanning needs the camera. Paste the pairing link instead: in Potluck's control panel it is under the code."))
@@ -200,7 +215,11 @@ struct ScannerSheet: View {
             cameraState = DataScannerViewController.isAvailable ? .ready : .unavailable
         case .notDetermined:
             let granted = await AVCaptureDevice.requestAccess(for: .video)
-            cameraState = granted && DataScannerViewController.isAvailable ? .ready : .denied
+            if !granted {
+                cameraState = .denied
+            } else {
+                cameraState = DataScannerViewController.isAvailable ? .ready : .unavailable
+            }
         case .denied, .restricted:
             cameraState = .denied
         @unknown default:
@@ -248,6 +267,16 @@ final class ScannerHostController: UIViewController, DataScannerViewControllerDe
         view.addSubview(vc.view)
         vc.didMove(toParent: self)
         scanner = vc
+        NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func appDidBecomeActive() {
+        guard !done, isViewLoaded, view.window != nil, let scanner, !scanner.isScanning else { return }
+        try? scanner.startScanning()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -263,7 +292,7 @@ final class ScannerHostController: UIViewController, DataScannerViewControllerDe
 
     func dataScanner(_ s: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
         for item in items {
-            if case .barcode(let b) = item, let v = b.payloadStringValue, v.hasPrefix("potluck://"), !done {
+            if case .barcode(let b) = item, let v = b.payloadStringValue, PairingCode(link: v) != nil, !done {
                 done = true
                 s.stopScanning()
                 UINotificationFeedbackGenerator().notificationOccurred(.success)

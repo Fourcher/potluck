@@ -35,27 +35,44 @@ else
 fi
 
 TMP=$(mktemp -d 2>/dev/null || mktemp -d -t potluck)
-trap 'rm -rf "$TMP"' EXIT INT TERM
+trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"; exit 130' INT
+trap 'rm -rf "$TMP"; exit 143' TERM
 
 say "Downloading Potluck for Linux ($ARCH)..."
 get "$BASE/$FILE" "$TMP/$FILE" || fail "download failed"
 get "$BASE/SHA256SUMS.txt" "$TMP/SHA256SUMS.txt" || fail "could not download the checksums"
 
-WANT=$(grep " $FILE\$" "$TMP/SHA256SUMS.txt" | head -n 1 | cut -d ' ' -f 1)
+WANT=$(awk -v f="$FILE" '$2 == f || $2 == ("*" f) { print $1; exit }' "$TMP/SHA256SUMS.txt")
 [ -n "$WANT" ] || fail "the release has no checksum for $FILE"
 if command -v sha256sum >/dev/null 2>&1; then
-  GOT=$(sha256sum "$TMP/$FILE" | cut -d ' ' -f 1)
+  GOT=$(sha256sum "$TMP/$FILE" | awk '{ print $1 }')
 elif command -v shasum >/dev/null 2>&1; then
-  GOT=$(shasum -a 256 "$TMP/$FILE" | cut -d ' ' -f 1)
-else
+  GOT=$(shasum -a 256 "$TMP/$FILE" | awk '{ print $1 }')
+elif command -v openssl >/dev/null 2>&1; then
   GOT=$(openssl dgst -sha256 "$TMP/$FILE" | sed 's/.*= //')
+else
+  fail "needs sha256sum, shasum, or openssl to verify checksums"
 fi
 [ "$WANT" = "$GOT" ] || fail "the download did not match its checksum, so it was not installed"
 
 mkdir -p "$BIN_DIR"
-# Stop a Potluck that is already running from here, so the new one can take its place.
-if [ -x "$BIN_DIR/potluck" ] && command -v pkill >/dev/null 2>&1; then
-  pkill -f "^$BIN_DIR/potluck" 2>/dev/null || true
+# Stop a Potluck that is already running from here, so the new one can take its place cleanly.
+if command -v curl >/dev/null 2>&1; then
+  curl -fsS -X POST -H "X-Potluck: 1" "http://127.0.0.1:7716/api/quit" >/dev/null 2>&1 || true
+elif command -v wget >/dev/null 2>&1; then
+  wget -q --method=POST --header="X-Potluck: 1" -O /dev/null "http://127.0.0.1:7716/api/quit" >/dev/null 2>&1 || true
+fi
+if [ -x "$BIN_DIR/potluck" ] && command -v pgrep >/dev/null 2>&1; then
+  i=0
+  while [ "$i" -lt 5 ] && pgrep -f "^$BIN_DIR/potluck([[:space:]]|$)" >/dev/null 2>&1; do
+    sleep 1
+    i=$((i + 1))
+  done
+  if pgrep -f "^$BIN_DIR/potluck([[:space:]]|$)" >/dev/null 2>&1 && command -v pkill >/dev/null 2>&1; then
+    pkill -f "^$BIN_DIR/potluck([[:space:]]|$)" 2>/dev/null || true
+    sleep 1
+  fi
 fi
 mv "$TMP/$FILE" "$BIN_DIR/potluck"
 chmod 755 "$BIN_DIR/potluck"
@@ -69,29 +86,49 @@ BIN_DIR="$(dirname "$0")"
 DATA_DIR="${POTLUCK_DATA:-$HOME/Potluck}"
 URL="${POTLUCK_URL:-http://127.0.0.1:7716}"
 mkdir -p "$DATA_DIR/logs"
-if ! curl -fsS -H "X-Potluck: 1" "$URL/api/state" >/dev/null 2>&1; then
+probe() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS -H "X-Potluck: 1" "$URL/api/state" >/dev/null 2>&1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --header="X-Potluck: 1" -O /dev/null "$URL/api/state" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+if ! probe; then
   nohup "$BIN_DIR/potluck" --data "$DATA_DIR" --no-browser >> "$DATA_DIR/logs/potluck.log" 2>&1 < /dev/null &
   i=0
-  while [ "$i" -lt 30 ]; do
-    curl -fsS -H "X-Potluck: 1" "$URL/api/state" >/dev/null 2>&1 && break
-    sleep 0.2
+  while [ "$i" -lt 10 ]; do
+    probe && break
+    sleep 1
     i=$((i + 1))
   done
 fi
 if command -v python3 >/dev/null 2>&1 && python3 -c "import gi; gi.require_version('Gtk', '3.0'); (gi.require_version('WebKit2', '4.1') if '4.1' in gi.Repository.get_default().enumerate_versions('WebKit2') else gi.require_version('WebKit2', '4.0')); from gi.repository import Gtk, WebKit2" 2>/dev/null; then
   exec python3 - "$URL" <<'PY'
-import sys, gi
+import sys, webbrowser, gi
 gi.require_version('Gtk', '3.0')
 vers = gi.Repository.get_default().enumerate_versions('WebKit2')
 gi.require_version('WebKit2', '4.1' if '4.1' in vers else '4.0')
 from gi.repository import Gtk, WebKit2
-w = Gtk.Window(title="Potluck")
-w.set_default_size(1180, 820)
-v = WebKit2.WebView()
-v.load_uri(sys.argv[1])
-w.add(v)
-w.connect("destroy", Gtk.main_quit)
-w.show_all()
+def open_win(uri):
+    w = Gtk.Window(title="Potluck")
+    w.set_default_size(1180, 820)
+    v = WebKit2.WebView()
+    def on_create(view, nav):
+        req = nav.get_request()
+        target = req.get_uri() if req else ""
+        if target.startswith("http://127.0.0.1:") or target.startswith("http://localhost:"):
+            open_win(target)
+        elif target.startswith("http://") or target.startswith("https://"):
+            webbrowser.open(target)
+        return None
+    v.connect("create", on_create)
+    v.load_uri(uri)
+    w.add(v)
+    w.connect("destroy", lambda *_: Gtk.main_quit() if len(Gtk.Window.list_toplevels()) <= 1 else None)
+    w.show_all()
+open_win(sys.argv[1])
 Gtk.main()
 PY
 fi
@@ -110,12 +147,13 @@ chmod 755 "$BIN_DIR/potluck-desktop"
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ -d "$APPS" ]; then
   mkdir -p "$APPS"
+  EXEC_PATH=$(printf '%s' "$BIN_DIR/potluck-desktop" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
   cat > "$APPS/potluck.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Potluck
 Comment=Private AI on the computers you already own
-Exec=$BIN_DIR/potluck-desktop
+Exec="$EXEC_PATH"
 Terminal=false
 Categories=Utility;Network;
 EOF

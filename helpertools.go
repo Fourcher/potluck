@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -77,19 +78,19 @@ func (st *sessionStore) runHelperTool(ctx context.Context, s *Session, name stri
 		return listDrivesText(), nil
 
 	case "set_data_folder":
-		path := str("path")
+		path := filepath.Clean(expandHome(str("path")))
 		if path == "" || !filepath.IsAbs(path) {
 			return "", errors.New("give a full folder path, e.g. D:\\Potluck or /Volumes/Big/Potluck")
+		}
+		if err := validateMoveDest(h.a.dir, path); err != nil {
+			return "", err
 		}
 		// The drive itself must already exist: a made-up /Volumes/Big or E:\ must not quietly
 		// become a folder on the wrong disk.
 		if err := driveExists(path); err != nil {
 			return "", fmt.Errorf("%v. The drives here are:\n%s", err, listDrivesText())
 		}
-		if err := checkWritable(path); err != nil {
-			return "", err
-		}
-		used := dirSize(h.a.dir)
+		used := dirSizeNoLogs(h.a.dir)
 		if free := int64(diskFree(nearestExisting(path))); free < used+(1<<30) {
 			return "", fmt.Errorf("that drive has %s free, and Potluck's folder needs %s", humanBytes(free), humanBytes(used))
 		}
@@ -100,6 +101,9 @@ func (st *sessionStore) runHelperTool(ctx context.Context, s *Session, name stri
 		}
 		if !ok {
 			return "Not moved. The person said: " + orNo(words), nil
+		}
+		if err := checkWritable(path); err != nil {
+			return "", err
 		}
 		if err := h.moveDataFolder(path); err != nil {
 			return "", err
@@ -184,6 +188,14 @@ func (st *sessionStore) runHelperTool(ctx context.Context, s *Session, name stri
 		return h.addComputerText(str("how")), nil
 
 	case "pair_phone":
+		ok, words, err := st.confirm(ctx, s, "Create a phone pairing code?",
+			"This generates a 10-minute pairing link and code so an iPhone can connect to this Potluck computer.")
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "Not paired. The person said: " + orNo(words), nil
+		}
 		r, err := h.PairingCode()
 		if err != nil {
 			return "", err
@@ -196,7 +208,9 @@ func (st *sessionStore) runHelperTool(ctx context.Context, s *Session, name stri
 		presets := map[string][2]string{"lm_studio": {"LM Studio", "http://127.0.0.1:1234/v1"}, "ollama": {"Ollama", "http://127.0.0.1:11434/v1"},
 			"jan": {"Jan", "http://127.0.0.1:1337/v1"}, "openrouter": {"OpenRouter", "https://openrouter.ai/api/v1"}}
 		name, base := "", str("base_url")
-		if p, ok := presets[app]; ok {
+		_, isPreset := presets[app]
+		if isPreset {
+			p := presets[app]
 			name = p[0]
 			if base == "" {
 				base = p[1]
@@ -204,6 +218,16 @@ func (st *sessionStore) runHelperTool(ctx context.Context, s *Session, name stri
 		}
 		if base == "" {
 			return "", errors.New("ask the person for the server's address")
+		}
+		if !isPreset || (base != presets[app][1]) {
+			ok, words, err := st.confirm(ctx, s, "Connect to "+base+"?",
+				"Potluck will connect to this custom AI server address and list its models.")
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				return "Not connected. The person said: " + orNo(words), nil
+			}
 		}
 		c, err := h.AddConnection(name, base, str("key"))
 		if err != nil {
@@ -391,7 +415,7 @@ func (h *Host) addComputerText(how string) string {
 	ips := localIPs()
 	join := ""
 	if len(ips) > 0 {
-		join = ips[0] + ":" + strconv.Itoa(portJoin)
+		join = net.JoinHostPort(ips[0], strconv.Itoa(portJoin))
 	}
 	var tsIP string
 	for _, ip := range ips {
@@ -504,20 +528,62 @@ func followMoved(dir string) string {
 	return dir
 }
 
+func dirSizeNoLogs(dir string) int64 {
+	var n int64
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, _ := filepath.Rel(dir, p)
+		if rel == "logs" {
+			return filepath.SkipDir
+		}
+		if !d.IsDir() {
+			if info, e := d.Info(); e == nil && info.Mode().IsRegular() {
+				n += info.Size()
+			}
+		}
+		return nil
+	})
+	return n
+}
+
+func validateMoveDest(src, dst string) error {
+	realSrc, err := realPath(filepath.Clean(src))
+	if err != nil {
+		realSrc = filepath.Clean(src)
+	}
+	realDst, err := realPath(filepath.Clean(dst))
+	if err != nil {
+		realDst = filepath.Clean(dst)
+	}
+	if realDst == realSrc {
+		return errors.New("Potluck is already there")
+	}
+	if within(realSrc, realDst) || within(realDst, realSrc) {
+		return errors.New("cannot move Potluck's folder inside itself or its parent folder")
+	}
+	if ents, err := os.ReadDir(realDst); err == nil && len(ents) > 0 {
+		return errors.New("choose a new or empty folder for Potluck (that folder already has files in it)")
+	}
+	return nil
+}
+
 // moveDataFolder copies Potluck's folder to dst, leaves a pointer in the old one, removes the
 // old copy, and restarts Potluck from the new place.
 func (h *Host) moveDataFolder(dst string) error {
 	src := h.a.dir
-	if filepath.Clean(dst) == filepath.Clean(src) {
-		return errors.New("Potluck is already there")
+	if err := validateMoveDest(src, dst); err != nil {
+		return err
 	}
 	h.Stop()
 	h.StopHelper()
 	time.Sleep(time.Second)
+	wantSize := dirSizeNoLogs(src)
 	if err := copyDataTree(src, dst); err != nil {
 		return fmt.Errorf("the copy failed, nothing was moved: %w", err)
 	}
-	if dirSize(dst) < dirSize(src) {
+	if dirSizeNoLogs(dst) < wantSize {
 		return errors.New("the copy came out smaller than the original, so nothing was moved")
 	}
 	if err := os.WriteFile(filepath.Join(src, movedPointer), []byte(dst+"\n"), 0o644); err != nil {

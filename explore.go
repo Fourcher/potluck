@@ -66,12 +66,13 @@ func (st *sessionStore) explore(ctx context.Context, proj *ProjectRef, pol Polic
 		return "", fmt.Errorf("no running crew member called %q (running: %s)", member, strings.Join(names, ", "))
 	}
 	x := &Session{ID: "explore-" + randomHex(4), Kind: "explore", Project: proj, Status: "working",
-		Policy: Policy{Files: "read", Commands: "ask", Thinking: pol.Thinking}, subs: map[chan SEvent]bool{},
-		crew: c.Name, crewCtx: c.Ctx}
+		Policy: Policy{Files: "read", Commands: "ask", Thinking: pol.Thinking, ThinkLevel: pol.ThinkLevel, ThinkBudget: pol.ThinkBudget, ExtraRoots: pol.ExtraRoots},
+		subs:   map[chan SEvent]bool{},
+		crew:   c.Name, crewCtx: c.Ctx}
 	x.deleted = true
 	x.Messages = []SMsg{{Role: "user", At: time.Now(), Content: question}}
 	_, ctxTok := st.taskModel(x)
-	pressed := false
+	pressed, shrinks := false, 0
 	for step := 0; step < 30; step++ {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -89,9 +90,17 @@ func (st *sessionStore) explore(ctx context.Context, proj *ProjectRef, pol Polic
 			x.mu.Unlock()
 		}
 		msg, err := st.complete(ctx, x)
+		if err != nil && ctx.Err() == nil && contextFull(err) && shrinks < 3 {
+			shrinks++
+			if st.shrinkLatest(x, ctxTok, true) {
+				step--
+				continue
+			}
+		}
 		if err != nil {
 			return "", fmt.Errorf("%s could not finish: %w", c.Name, err)
 		}
+		shrinks = 0
 		msg.At = time.Now()
 		x.mu.Lock()
 		x.Messages = append(x.Messages, msg)

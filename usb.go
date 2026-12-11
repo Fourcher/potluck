@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -37,9 +39,21 @@ func binName(goos, goarch string) string {
 	return n
 }
 
+func validPlatform(goos, goarch string) bool {
+	for _, p := range platforms {
+		if p.OS == goos && p.Arch == goarch {
+			return true
+		}
+	}
+	return false
+}
+
 // findBinary locates the Potluck program for another kind of computer: next to this one,
 // in a "dist" or "kit" folder beside it, or this program itself for its own platform.
 func findBinary(goos, goarch string) string {
+	if !validPlatform(goos, goarch) {
+		return ""
+	}
 	exe, _ := os.Executable()
 	dir := filepath.Dir(exe)
 	for _, d := range []string{dir, filepath.Join(dir, "dist"), filepath.Join(dir, "kit"), filepath.Join(dir, "..", "Resources", "kit")} {
@@ -54,31 +68,38 @@ func findBinary(goos, goarch string) string {
 	return ""
 }
 
-// compactToken packs "where is the main computer and how do I prove I may join" into 48
-// letters, short enough to ride in a file name.
+// compactToken packs "where is the main computer and how do I prove I may join" into a short
+// base32 token suitable for riding in a file name.
 func compactToken(ip string, fp, secret string) string {
-	raw := make([]byte, 0, 30)
-	raw = append(raw, net.ParseIP(ip).To4()...)
-	raw = append(raw, byte(portLink>>8), byte(portLink&0xff))
+	ip4 := net.ParseIP(ip).To4()
+	if ip4 == nil {
+		ip4 = net.IPv4(127, 0, 0, 1).To4()
+	}
 	f, _ := hex.DecodeString(fp)
-	raw = append(raw, f[:16]...)
+	if len(f) < 16 {
+		return ""
+	}
 	s, _ := hex.DecodeString(secret)
+	raw := make([]byte, 0, 22+len(s))
+	raw = append(raw, ip4...)
+	raw = append(raw, byte(portLink>>8), byte(portLink&0xff))
+	raw = append(raw, f[:16]...)
 	raw = append(raw, s...)
 	return strings.ToLower(b32.EncodeToString(raw))
 }
 
-var tokenInName = regexp.MustCompile(`join-([a-z2-7]{48})`)
+var tokenInName = regexp.MustCompile(`join-([a-z2-7]{48,64})`)
 
 func parseCompactToken(t string) (*JoinToken, error) {
 	raw, err := b32.DecodeString(strings.ToUpper(strings.TrimSpace(t)))
-	if err != nil || len(raw) != 30 {
+	if err != nil || (len(raw) != 30 && len(raw) != 38) {
 		return nil, errors.New("that join code is not valid")
 	}
 	return &JoinToken{
 		Addrs:  []string{net.IP(raw[:4]).String()},
 		Port:   int(raw[4])<<8 | int(raw[5]),
 		FP:     hex.EncodeToString(raw[6:22]),
-		Secret: hex.EncodeToString(raw[22:30]),
+		Secret: hex.EncodeToString(raw[22:]),
 	}, nil
 }
 
@@ -105,7 +126,7 @@ func readTokenFile(path string) *JoinToken {
 		return nil
 	}
 	var t JoinToken
-	if json.Unmarshal(b, &t) != nil || t.FP == "" || len(t.Addrs) == 0 {
+	if json.Unmarshal(b, &t) != nil || (len(t.FP) != 32 && len(t.FP) != 64) || len(t.Addrs) == 0 {
 		return nil
 	}
 	return &t
@@ -239,7 +260,7 @@ func (h *Host) serveJoinPage() {
 	token := func(r *http.Request) string { return compactToken(localIP(r), h.id.FP, h.cfg.Get().JoinSecret) }
 	mux.HandleFunc("/get/", func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/get/"), "-")
-		if len(parts) != 2 {
+		if len(parts) != 2 || !validPlatform(parts[0], parts[1]) {
 			http.NotFound(w, r)
 			return
 		}
@@ -269,15 +290,25 @@ func (h *Host) serveJoinPage() {
 		}
 		base := "http://" + net.JoinHostPort(localIP(r), strconv.Itoa(portJoin))
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
 		fmt.Fprintf(w, joinPageHTML, htmlEscape(h.selfName()), base)
 	})
-	srv := &http.Server{Addr: ":" + strconv.Itoa(portJoin), Handler: mux}
+	// Only accept requests from private LAN, Tailscale, or loopback addresses (never public internet).
+	guard := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() && !ip.IsPrivate() && !isTailscale(ip) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+	srv := &http.Server{Addr: ":" + strconv.Itoa(portJoin), Handler: guard, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	_ = srv.ListenAndServe()
 }
 
-func htmlEscape(s string) string {
-	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;").Replace(s)
-}
+func htmlEscape(s string) string { return html.EscapeString(s) }
 
 const joinPageHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Join Potluck</title><style>

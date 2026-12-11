@@ -49,8 +49,10 @@ def entry(m):
 
 
 def main():
-    picks = json.load(open(os.path.join(ROOT, "catalog", "picks.json")))["picks"]
-    lists = json.load(open(os.path.join(ROOT, "catalog", "lists.json")))["lists"]
+    with open(os.path.join(ROOT, "catalog", "picks.json"), encoding="utf-8") as f:
+        picks = json.load(f)["picks"]
+    with open(os.path.join(ROOT, "catalog", "lists.json"), encoding="utf-8") as f:
+        lists = json.load(f)["lists"]
     taken = {p["repo"] for p in picks}
 
     def take(models, n):
@@ -66,7 +68,7 @@ def main():
     hot = fetch({"sort": "trendingScore", "limit": "300"})
     trending = take(hot, 12)
     # New: released in the last 30 days and among what people are trying now.
-    month_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).isoformat()
+    month_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     recent = [m for m in hot if (m.get("createdAt") or "") >= month_ago and m.get("likes", 0) >= 15]
     recent.sort(key=lambda m: m.get("likes", 0), reverse=True)
     new = take(recent, 12)
@@ -100,15 +102,22 @@ def write(path, cat):
     old = None
     if os.path.exists(path):
         try:
-            old = json.load(open(path))
+            with open(path, encoding="utf-8") as f:
+                old = json.load(f)
         except ValueError:
             pass
     # Only write when a list changed, so the daily job doesn't commit just a new timestamp.
     if old and all(old.get(k) == cat[k] for k in ("picks", "trending", "new", "popular", "lists")):
         return False
-    with open(path, "w") as f:
-        json.dump(cat, f, indent=1)
-        f.write("\n")
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cat, f, indent=1)
+            f.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     return True
 
 if __name__ == "__main__":

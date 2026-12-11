@@ -38,6 +38,7 @@ func keepAwake(on bool) {
 	}
 	path, err := exec.LookPath("systemd-inhibit")
 	if err != nil {
+		awake.failed = time.Now()
 		return
 	}
 	// The lock is held while the program after it runs: one that waits, and ends by itself

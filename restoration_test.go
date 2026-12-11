@@ -405,7 +405,8 @@ func TestPirateFaceFitCheckAndDownload(t *testing.T) {
 
 	oldBase := pirateBaseURL
 	pirateBaseURL = srv.URL
-	t.Cleanup(func() { pirateBaseURL = oldBase })
+	allowPrivateWebSeeds = true
+	t.Cleanup(func() { pirateBaseURL = oldBase; allowPrivateWebSeeds = false })
 
 	dir := t.TempDir()
 	h := &Host{

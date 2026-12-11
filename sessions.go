@@ -86,8 +86,8 @@ func awayAnswer(kind string, waited time.Duration) string {
 
 // Grants are standing yeses given during a session ("yes, and don't ask again").
 type Grants struct {
-	Read, Write, Run, Browser, Screen bool
-	Connectors                        map[string]bool
+	Read, Write, Run, Browser, Screen, Memory bool
+	Connectors                                map[string]bool
 }
 
 type SMsg struct {
@@ -187,16 +187,17 @@ type Session struct {
 	// (cleaned up and cut to 64 characters, so it cannot be read back into the connector's
 	// own name, which may hold spaces or colons).
 	mcpByName map[string]MCPTool
-	systemKey string // what System was made for (taskSystem)
+	SystemKey string `json:"systemKey,omitempty"` // what System was made for (taskSystem)
 	subs      map[chan SEvent]bool
 	// saveMu keeps one save at a time from snapshot to rename (two could land in the wrong
 	// order); deleted, under it, stops a run that is still ending from writing a deleted task
 	// back to disk.
 	saveMu  sync.Mutex
 	deleted bool
-	web       int8   // whether the task is about the web: 0 not yet decided, 1 yes, 2 no (mentionsWeb)
-	crew      string // an explore helper: the crew member it runs on, and that member's memory
-	crewCtx   int
+	runDone chan struct{} // closed when the active run goroutine exits
+	web     int8          // whether the task is about the web: 0 not yet decided, 1 yes, 2 no (mentionsWeb)
+	crew    string        // an explore helper: the crew member it runs on, and that member's memory
+	crewCtx int
 	slotSaved bool // whether this session's KV/prompt cache slot has been saved to SSD
 }
 
@@ -218,6 +219,8 @@ type SEvent struct {
 
 type sessionStore struct {
 	mu             sync.Mutex
+	grantsMu       sync.Mutex
+	closed         bool
 	dir            string
 	host           *Host
 	sessions       map[string]*Session
@@ -248,6 +251,7 @@ func (st *sessionStore) unregisterSurvey(sr *surveyRun) {
 // close stops all active sessions and background survey goroutines and waits for them to exit.
 func (st *sessionStore) close() {
 	st.mu.Lock()
+	st.closed = true
 	sessions := make([]*Session, 0, len(st.sessions))
 	for _, s := range st.sessions {
 		sessions = append(sessions, s)
@@ -271,6 +275,10 @@ func newSessionStore(h *Host, data string) *sessionStore {
 	_ = os.MkdirAll(st.dir, 0o700)
 	files, _ := filepath.Glob(filepath.Join(st.dir, "*.json"))
 	for _, f := range files {
+		base := filepath.Base(f)
+		if base == "schedules.json" || base == "project-grants.json" {
+			continue
+		}
 		var s Session
 		if readJSONFile(f, &s) == nil && s.ID != "" {
 			if s.Status == "working" || s.Status == "waiting" {
@@ -301,12 +309,18 @@ func (st *sessionStore) resumeInterrupted() {
 	}
 	st.mu.Unlock()
 	for _, s := range list {
+		s.saveMu.Lock()
+		deleted := s.deleted
+		s.saveMu.Unlock()
+		if deleted {
+			continue
+		}
 		s.mu.Lock()
 		maxResumes := s.Policy.MaxResumes
 		if maxResumes == 0 {
 			maxResumes = 10
 		}
-		ok := s.interrupted && s.Status == "stopped" && (maxResumes < 0 || s.Resumed < maxResumes) && !s.deleted
+		ok := s.interrupted && s.Status == "stopped" && (maxResumes < 0 || s.Resumed < maxResumes)
 		if ok {
 			s.interrupted = false
 			s.Resumed++
@@ -385,6 +399,18 @@ func (st *sessionStore) get(id string) *Session {
 
 // send adds the person's message and starts the loop if it is not running.
 func (st *sessionStore) send(s *Session, text string) error {
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return errors.New("Potluck is shutting down")
+	}
+	st.mu.Unlock()
+	s.saveMu.Lock()
+	deleted := s.deleted
+	s.saveMu.Unlock()
+	if deleted {
+		return errors.New("this task was deleted")
+	}
 	s.mu.Lock()
 	if s.Status == "waiting" {
 		s.mu.Unlock()
@@ -399,6 +425,8 @@ func (st *sessionStore) send(s *Session, text string) error {
 		st.save(s)
 		return nil
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
 	if len(s.Messages) == 0 && s.Project != nil {
 		// A task starting in a git repository knows its branch, what is uncommitted and the
 		// latest commits (in its first message, not its instructions, which stay the same).
@@ -409,7 +437,19 @@ func (st *sessionStore) send(s *Session, text string) error {
 		s.mu.Unlock()
 		g := gitContext(root)
 		base, untracked := gitStart(root, s.ID)
+		s.saveMu.Lock()
+		deleted = s.deleted
+		s.saveMu.Unlock()
 		s.mu.Lock()
+		if deleted || ctx.Err() != nil {
+			s.cancel = nil
+			if s.Status == "working" {
+				s.Status = "stopped"
+			}
+			s.mu.Unlock()
+			cancel()
+			return errors.New("stopped")
+		}
 		s.GitBase, s.GitUntracked = base, untracked
 		if g != "" && len(s.Messages) == 0 {
 			s.Messages = append(s.Messages, SMsg{Role: "user", Content: g, GitContext: true, At: time.Now()})
@@ -419,14 +459,15 @@ func (st *sessionStore) send(s *Session, text string) error {
 	if s.Title == "" || (s.Project != nil && s.Title == s.Project.Name && len(s.Messages) <= 2) {
 		s.Title = titleOf(text, s.Project)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
+	runDone := make(chan struct{})
+	s.runDone = runDone
 	s.Status, s.Error = "working", "" // from the moment it is sent, so no one sees it as finished
 	s.mu.Unlock()
 	st.save(s)
 	st.bgWG.Add(1)
 	go func() {
 		defer st.bgWG.Done()
+		defer close(runDone)
 		st.run(ctx, s)
 	}()
 	return nil
@@ -586,8 +627,13 @@ func (st *sessionStore) allowed(ctx context.Context, s *Session, call SToolCall,
 		}
 	case call.Name == "read_file" || call.Name == "list_files" || call.Name == "search_files" ||
 		call.Name == "code_map" || call.Name == "outline_file" || call.Name == "find_definition" || call.Name == "find_references":
-		if p, _ := args["path"].(string); strings.HasPrefix(p, taskOutputPrefix) && call.Name != "list_files" {
-			return "", nil // the task's own saved results
+		if call.Name == "read_file" || call.Name == "search_files" {
+			if p, _ := args["path"].(string); strings.HasPrefix(p, taskOutputPrefix) {
+				rel := strings.TrimPrefix(p, taskOutputPrefix)
+				if rel != "" && !filepath.IsAbs(rel) && !strings.Contains(rel, "..") && !strings.ContainsAny(rel, `/\`) {
+					return "", nil // the task's own saved results
+				}
+			}
 		}
 		if pol.Files == "read" || pol.Files == "edit" || g.Read {
 			return "", nil
@@ -601,8 +647,12 @@ func (st *sessionStore) allowed(ctx context.Context, s *Session, call SToolCall,
 		if (scope == "project" || scope == "") && s.Project != nil && (pol.Files == "edit" || g.Write) {
 			return "", nil
 		}
-		kind, title, detail = "write", "Remember this for every later task?", str("note")
+		if scope == "global" && g.Memory {
+			return "", nil
+		}
+		kind, title, detail = "memory", "Remember this for every later task?", str("note")
 		if s.Project != nil && scope != "global" {
+			kind = "write"
 			title = "Remember this for later tasks on this project?"
 		}
 	case strings.HasPrefix(call.Name, "browser_"):
@@ -643,13 +693,13 @@ func (st *sessionStore) allowed(ctx context.Context, s *Session, call SToolCall,
 	case strings.HasPrefix(call.Name, "mcp__"):
 		s.mu.Lock()
 		mt, known := s.mcpByName[call.Name]
+		connAllowed := s.Grants.Connectors[mt.Server]
 		s.mu.Unlock()
 		connServer = mt.Server
-		server := mt.Server
 		if !known {
 			return "That connector tool is not available now.", nil
 		}
-		if g.Connectors[server] {
+		if connAllowed {
 			return "", nil
 		}
 		kind, title, detail = "connector", "Use "+strings.Replace(strings.TrimPrefix(call.Name, "mcp__"), "__", ": ", 1)+"?", trimTo(call.Args, 3000)
@@ -670,6 +720,8 @@ func (st *sessionStore) allowed(ctx context.Context, s *Session, call SToolCall,
 			s.Grants.Run = true
 		case "write":
 			s.Grants.Write, s.Grants.Read = true, true
+		case "memory":
+			s.Grants.Memory = true
 		case "read":
 			s.Grants.Read = true
 		case "browser":
@@ -703,6 +755,8 @@ func trimTo(s string, n int) string {
 
 // projectGrants are approvals kept for a project across sessions.
 func (st *sessionStore) projectGrants(root string) (Grants, bool) {
+	st.grantsMu.Lock()
+	defer st.grantsMu.Unlock()
 	var all map[string]Grants
 	_ = readJSONFile(filepath.Join(st.dir, "project-grants.json"), &all)
 	g, ok := all[root]
@@ -710,6 +764,8 @@ func (st *sessionStore) projectGrants(root string) (Grants, bool) {
 }
 
 func (st *sessionStore) keepGrants(root string, g *Grants) {
+	st.grantsMu.Lock()
+	defer st.grantsMu.Unlock()
 	var all map[string]Grants
 	_ = readJSONFile(filepath.Join(st.dir, "project-grants.json"), &all)
 	if all == nil {

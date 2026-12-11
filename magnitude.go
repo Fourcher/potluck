@@ -213,6 +213,8 @@ func magnitudeArgs(model string, port, ctx int, hostBudgetMiB int64, threads int
 
 // startMagnitude runs a GGUF MoE model on this computer alone using Magnitude.
 func (a *Agent) startMagnitude(in StartHeadReq) (any, error) {
+	a.procStart.Lock()
+	defer a.procStart.Unlock()
 	bin := magnitudeBin(a.cfg.Get().MagnitudePath, a.dir)
 	if bin == "" {
 		return nil, errors.New("Magnitude is not installed on this computer (install magnitude or set its path in settings)")
@@ -220,6 +222,7 @@ func (a *Agent) startMagnitude(in StartHeadReq) (any, error) {
 	a.mu.Lock()
 	old, oldL := a.head, a.listeners
 	a.listeners = nil
+	a.vision = false
 	a.mu.Unlock()
 	old.Stop()
 	for _, l := range oldL {
@@ -234,6 +237,9 @@ func (a *Agent) startMagnitude(in StartHeadReq) (any, error) {
 		return nil, err
 	}
 	info := a.Info()
+	if unsafe, why := metalPressureUnsafe(info); unsafe {
+		return nil, errors.New(why)
+	}
 	cpu, gpu, unified := offer(info, 0)
 	budgetBytes := cpu
 	if unified {

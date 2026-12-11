@@ -4,15 +4,15 @@ Run one large AI model across the spare computers you already own.
 
 A laptop with 16 GB, an old gaming PC, a Linux box in the closet: none of them can hold a big model alone, but together they can. Potluck pools their memory, splits the model between them, and gives you one chat page and one OpenAI-compatible API on your main computer.
 
-Version 1.11.0. Measured on 17 November 2026: a 36.6 GB, 122-billion-parameter model across a Windows PC and two 16 GB laptops on Wi-Fi, none of which could hold it alone, at 3.3 to 4 words per second (3.2 on 21 November with the newer engine in 1.6.0).
+Version 1.14.0. Measured on 17 November 2026: a 36.6 GB, 122-billion-parameter model across a Windows PC and two 16 GB laptops on Wi-Fi, none of which could hold it alone, at 3.3 to 4 words per second (3.2 on 21 November with the newer engine in 1.6.0).
 
-**Recommended model to start with: Inkling 2 Mini** (`AtomicChat/Inkling-2-Mini-Uncensored-GGUF`), starred in the Models tab. Its 8.7 GB IQ2_M size ran on one Windows PC with 30 GB and a 4 GB GTX 1050 Ti at 2.5 to 3 words per second on 21 November 2026. This version has had its refusals removed: it answers what it is asked. It always thinks briefly before answering; switching Think off in the chat page keeps that as short as the model allows.
+**Recommended starting models:** Potluck picks automatically for your hardware tier during QuickStart. On workstations and pooled clusters, it starts with **Qwen 3.6 35B-A3B** (MoE, fast and capable); on 12 to 16 GB laptops, **Inkling 2 Mini** (`AtomicChat/Inkling-2-Mini-Uncensored-GGUF`, 8.7 GB IQ2_M) or **Qwen 3 8B**; and on 8 GB laptops, **Qwen 3 4B** so QuickStart never dead-ends.
 
 ## Install
 
 - **Mac** (Apple Silicon and Intel, macOS 14 or later): download [Potluck-mac.dmg](https://github.com/Fourcher/potluck/releases/latest/download/Potluck-mac.dmg), open it, drag Potluck to Applications, open it. Signed and notarized by Apple. A welcome window asks what the computer is for and starts a model with one button. Potluck then lives in the menu bar.
 - **Windows** (10 and 11): download [Potluck-windows.exe](https://github.com/Fourcher/potluck/releases/latest/download/Potluck-windows.exe) and open it. It installs itself for you (no administrator needed), adds Start menu and desktop shortcuts, and opens its own window, with an icon by the clock. Remove it in Settings > Apps. Not yet signed for Windows, so the first time Windows says "Windows protected your PC": click "More info", then "Run anyway".
-- **Linux**: `curl -fsSL https://github.com/Fourcher/potluck/releases/latest/download/install.sh | sh` installs it for your user in `~/.local/bin`, checks it against the release checksums, adds it to the applications menu and starts it.
+- **Linux**: `curl -fsSL https://github.com/Fourcher/potluck/releases/latest/download/install.sh | sh` installs it for your user in `~/.local/bin`, checks it against the release checksums, adds a native-window desktop launcher (`potluck-desktop`) to the applications menu, and starts it.
 
 No account and nothing to pay. Your chats, files and prompts stay on your own computers. Potluck itself only contacts these places, and only to fetch things, never to send what you do:
 
@@ -103,7 +103,7 @@ The Models page starts with **Our picks** (chosen for quality and how well they 
 
 **Ranked lists** made by other people (such as a tier list of uncensored models) appear below, each saying who ranked it and how many days old it is; past its expiry date a list is folded away as out of date. Potluck has not measured these rankings: open a model from a list to check its sizes against your computers.
 
-**Gated models:** some Hugging Face models only download after you accept their terms on their page while signed in. Make a read key at huggingface.co/settings/tokens and paste it under Models, On this computer. Potluck sends it only to Hugging Face, and to your own computers when they download for you.
+- **Gated models:** some Hugging Face models only download after you accept their terms on their page while signed in. Sign in with Hugging Face OAuth or paste a read key from huggingface.co/settings/tokens under Models, On this computer. Potluck sends it only to Hugging Face, and to your own computers when they download for you.
 
 ## Your other AI setups, and other apps
 
@@ -120,7 +120,7 @@ The Potluck iPhone app (in `ios/`) chats with the model running on your computer
 
 - The connection is encrypted with your computer's own certificate, and the app accepts no other: the pairing code carries its fingerprint. Each phone gets a key of its own; **Remove** in the control panel takes it away at once.
 - The phone can chat (with thinking on or off, and with text files or PDFs attached), see what is running, and start another model that is already on your computers. It cannot run commands on your computer or change settings: agent mode stays on the computer's own chat page, where each command is shown before it runs.
-- **Tasks:** follow every task running in Potluck: its state, report and latest messages; tell one to carry on (or add a note while it works), or stop it. Its questions arrive as alerts you answer from the lock screen, and an alert says when a long task finishes. The phone carries on a task under the permissions it was given on the computer; it starts no new work.
+- **Tasks:** follow every task running in Potluck: its state, report and latest messages; tell one to carry on (or add a note while it works), or stop it. Its questions arrive as alerts you answer from the lock screen, and an alert says when a long task finishes. By default a phone carries on existing tasks under the permissions granted on the computer; turning on **Full Owner** access for a phone in the control panel lets it start new tasks, use your external AI setups (`ext:`), and ask the Potluck helper.
 - A model resting to free memory loads again with the phone's message.
 - Your computer only listens for phones while one is paired or a pairing code is showing, and only on its home-network and Tailscale addresses (port 7721). Chats are kept on the phone.
 
@@ -139,12 +139,14 @@ One self-contained program per platform (about 9 MB, no installer). Written in G
 - **Security** (`identity.go`, `host.go`, `worker.go`): every computer has its own key. Pairing pins the keys (USB kit and join link carry the main computer's fingerprint and a secret; network discovery uses a 4-digit comparison). All traffic between computers is encrypted with those pinned keys. llama.cpp's worker protocol has no authentication, so the engine only ever listens on the computer itself and is reached through that encrypted link.
 - **Helpers only connect outwards.** Only the main computer accepts connections (one firewall permission, with a button for it on macOS and Windows).
 - **Direct links** (`direct.go`): the computer that runs the model talks to each helper directly instead of through the main computer. The main computer introduces the two over the links it already trusts; both then send each other a few packets at the same moment, which every common firewall treats as a conversation it started, so no firewall rule is needed. The link is QUIC with the same pinned keys. If it cannot be made, the relay through the main computer is used and the control panel says so.
-- **Model store** (`store.go`): Hugging Face search, including models that come as several files, and a read-only listing of PirateFace (a community torrent index of Hugging Face models) for when Hugging Face is unreachable.
+- **Model store** (`store.go`): Hugging Face search, including models that come as several files, and PirateFace search with direct one-click downloads (over web-seeds or BitTorrent when a magnet link is provided).
+- **Continuity & Crew** (`continuity.go`, `crew.go`, `guard.go`, `queue.go`): import your standing instructions, memory, and MCP connectors from Claude Code, Codex, Cursor, or OpenClaw; run extra models as a Crew on spare computers for sub-tasks; protect every node with a live memory/OOM guard and FIFO request queue; and yield all cluster compute on demand with `potluck yield`.
+- **Magnitude & InferSSD** (`magnitude.go`, `stream.go`): optional local Magnitude binary support alongside InferSSD SSD-streaming for oversized MoE models.
 - **Chat page** (`chat.go`, `web/chat/`): plain JavaScript, no outside libraries, nothing fetched from the internet. It talks to the model through the OpenAI-compatible API on the same address. Folder access uses the browser's own folder permission, so the model can only reach the folder you picked, and files never pass through Potluck.
 - **Your own files:** any `.gguf` file placed in a computer's models folder (shown in the Models tab) can be run from there, for example one fetched with a torrent app. The Models tab can compute its SHA-256 so you can compare it with the one Hugging Face publishes.
 - **Graphics cards:** NVIDIA on Windows (CUDA), AMD and Intel cards with their own memory on Windows and Linux, and NVIDIA on Linux (Vulkan), Apple Silicon (Metal). Each engine reports the device it can really use; if it finds none, the model is planned again without it. After loading, Potluck checks the engine's own report against the plan.
 
-Ports on the main computer: 7716 control panel (this computer only), 7717 helpers (encrypted) and discovery, 7715 join page (local network), 7720 chat page and API (this computer only, unless you switch on sharing). Direct links use a UDP port the system picks.
+Ports on the main computer: 7715 join page (local network), 7716 control panel (this computer only), 7717 helpers (encrypted) and UDP discovery, 7720 chat page and OpenAI-compatible API (this computer only, unless you switch on sharing), 7721 paired phones (TLS with pinned fingerprint), and 7722 optional network sharing. Direct links use a UDP port the system picks.
 
 ## Measuring your computers, and expected speeds
 
@@ -209,7 +211,7 @@ What made the difference between 1.0 and 1.1, each measured on the cluster above
 
 ## Build
 
-    ./build.sh 1.10.0     # needs Go 1.26+; writes dist/potluck-<os>-<arch>, the Windows app, install.sh
+    ./build.sh 1.14.0     # needs Go 1.26+; writes dist/potluck-<os>-<arch>, the Windows app, install.sh
     go test ./...
 
 Run `dist/potluck-<your platform>` to start. Keep the other platforms' programs in `dist/` next to it: the USB kit and the join page hand them out. On a Mac the script also builds the Mac app (`macos/`, needs Xcode and xcodegen) into `dist/Potluck.app`, `dist/Potluck-mac.dmg` and the updater's zip, and writes `dist/SHA256SUMS.txt`. Set `POTLUCK_SIGN_ID` to a Developer ID and `POTLUCK_NOTARY_PROFILE` to a stored notarytool profile to sign and notarize.
@@ -237,13 +239,13 @@ Run `dist/potluck-<your platform>` to start. Keep the other platforms' programs 
 - With helpers in use, a follow-up message that does not continue exactly where the last answer ended (an edited message, or a model that hides its reasoning from the history) is read again from the start of the conversation.
 - The planner knows each helper's connection but not how fast its processor is.
 - A model file that is already on disk cannot be fetched by the helpers themselves: the head sends them their share over your network, which is slow the first time.
-- PirateFace is list-only: Potluck does not contain a torrent client. Copy the link into your own torrent app, then put the file in a models folder.
+- PirateFace downloads work over web-seeds (HTTP) or BitTorrent (when `aria2c` or `transmission-cli` is available); otherwise copy the magnet link into your own torrent app and place the `.gguf` file in a models folder.
 - The chat page and API are for this computer only unless you switch on sharing, which needs its key and answers only on home-network and Tailscale addresses.
 - Pictures are read only by models that can see (Potluck fetches a model's image add-on with it when there is one). Scanned PDFs and PDFs whose fonts use their own private encoding cannot be read as text; the page says so instead of sending garbage. Older Office formats (.doc, .xls, .ppt) are not read.
 - Working in a folder with write access needs a Chromium browser (Chrome, Edge). Safari and Firefox attach a read-only copy.
 - Dictation depends on the browser: some recognise speech on the computer, others send audio to the browser maker's service. The page says which. It needs a microphone and only works on the main computer itself or over a secure address.
 - Chats live in one browser on one computer. Use export and import in Settings to move them.
-- Nothing starts at login unless you switch on "Open Potluck when I log in" in the Mac app's settings (off by default).
+- Helper computers offer a "Start at login" switch on Windows, macOS, and Linux (enabled once by default when a helper is installed in a permanent folder, and remembered if you switch it off). On the Mac app, main-computer login startup stays off until you switch on "Open Potluck when I log in" in Settings.
 
 ## License
 

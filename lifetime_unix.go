@@ -34,6 +34,9 @@ func runEngineGuard(args []string) {
 		os.Exit(2)
 	}
 	parent := os.Getppid()
+	if parent <= 1 {
+		os.Exit(1) // parent already gone before watcher started
+	}
 	// Lead a group of our own (Potluck asks for one; this makes sure), so ending "the group"
 	// below can only ever reach this watcher and its engine.
 	_ = syscall.Setpgid(0, 0)

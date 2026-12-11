@@ -81,11 +81,6 @@ func (h *Host) CrewList() []CrewMember {
 	for _, c := range h.crew {
 		out = append(out, *c)
 	}
-	for name, r := range h.crew {
-		if !slices.ContainsFunc(out, func(c CrewMember) bool { return c.Name == name }) {
-			out = append(out, *r)
-		}
-	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
@@ -382,14 +377,21 @@ func (h *Host) startCrew(ctx context.Context, c *CrewMember) error {
 	if err := h.call(c.Node, "start_aux", auxReq, nil, time.Minute); err != nil {
 		return err
 	}
+	var offlineSince time.Time
 	for deadline := time.Now().Add(30 * time.Minute); time.Now().Before(deadline); time.Sleep(3 * time.Second) {
 		if !current() {
 			return errCrewStopped
 		}
 		var st AuxStatus
 		if err := h.call(c.Node, "aux_status", map[string]string{"name": c.Name}, &st, 20*time.Second); err != nil {
+			if offlineSince.IsZero() {
+				offlineSince = time.Now()
+			} else if time.Since(offlineSince) > 60*time.Second {
+				return fmt.Errorf("lost contact with %s while loading: %w", h.nodeName(c.Node), err)
+			}
 			continue
 		}
+		offlineSince = time.Time{}
 		if st.Ready {
 			if !current() {
 				return errCrewStopped
@@ -510,6 +512,14 @@ func (h *Host) crewKeep() {
 	online := map[string]bool{}
 	time.Sleep(30 * time.Second)
 	for {
+		h.mu.Lock()
+		yielded := h.yielded
+		h.mu.Unlock()
+		if yielded {
+			time.Sleep(30 * time.Second)
+			continue
+		}
+		nextOnline := map[string]bool{}
 		for _, s := range h.cfg.Get().Crew {
 			t := state[s.Name]
 			if t == nil {
@@ -522,7 +532,7 @@ func (h *Host) crewKeep() {
 			if up && !online[s.Node] {
 				t.fails = 0 // the computer came (back) online: worth trying again
 			}
-			online[s.Node] = up
+			nextOnline[s.Node] = up
 			var phase string
 			var since time.Time
 			guarded := s.Guarded
@@ -550,6 +560,9 @@ func (h *Host) crewKeep() {
 			}
 			t.last = time.Now()
 			_, _ = h.StartCrew(s.Name, s.Node, s.Model, s.Ctx) // a refusal (busy, not lending) is tried again later
+		}
+		for nodeID, up := range nextOnline {
+			online[nodeID] = up
 		}
 		time.Sleep(30 * time.Second)
 	}

@@ -38,7 +38,7 @@ type sessionSummary struct {
 }
 
 func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bool) {
-	if r.Method != http.MethodGet && (r.Header.Get("X-Potluck") != "1" || !sameOrigin(r)) {
+	if r.Method != http.MethodGet && (!mutate || r.Header.Get("X-Potluck") != "1" || !sameOrigin(r)) {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "send X-Potluck: 1 from this computer"})
 		return
@@ -104,6 +104,9 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 			s.mu.Lock()
 			s.Kind, s.Title = "helper", "Potluck helper"
 			s.mu.Unlock()
+		}
+		if in.Mode == "review" || in.Kind == "helper" {
+			st.save(s)
 		}
 		if strings.TrimSpace(in.Text) != "" {
 			if err := st.send(s, in.Text); err != nil {
@@ -194,6 +197,12 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 		st.stop(s)
 	case action == "policy":
 		s.mu.Lock()
+		if s.Mode == "review" {
+			if in.Policy.Files == "edit" {
+				in.Policy.Files = "read"
+			}
+			in.Policy.All = false
+		}
 		s.Policy = in.Policy
 		s.mu.Unlock()
 		st.save(s)
@@ -208,6 +217,15 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 		st.save(s)
 	case action == "delete":
 		st.stop(s)
+		s.mu.Lock()
+		runDone := s.runDone
+		s.mu.Unlock()
+		if runDone != nil {
+			select {
+			case <-runDone:
+			case <-time.After(10 * time.Second):
+			}
+		}
 		st.mu.Lock()
 		delete(st.sessions, s.ID)
 		st.mu.Unlock()

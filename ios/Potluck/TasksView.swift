@@ -9,9 +9,10 @@ struct TasksSheet: View {
     @State private var tasks: [PhoneTask] = []
     @State private var error: String?
     @State private var loaded = false
+    @State private var navPath: [String] = []
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             List {
                 if let error { Text(error).foregroundStyle(.red).font(.footnote) }
                 if loaded && tasks.isEmpty && error == nil {
@@ -19,7 +20,7 @@ struct TasksSheet: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 ForEach(tasks) { t in
-                    NavigationLink { TaskDetail(id: t.id, title: t.title) } label: {
+                    NavigationLink(value: t.id) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Circle().fill(color(t.status)).frame(width: 8, height: 8)
@@ -31,11 +32,20 @@ struct TasksSheet: View {
                     }
                 }
             }
+            .navigationDestination(for: String.self) { id in
+                TaskDetail(id: id, title: tasks.first { $0.id == id }?.title ?? "Task")
+            }
             .navigationTitle("Tasks")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .refreshable { await load() }
-            .task { await load() }
+            .task {
+                await load()
+                if let target = model.openTaskID {
+                    model.openTaskID = nil
+                    navPath = [target]
+                }
+            }
         }
     }
 
@@ -64,6 +74,7 @@ struct TaskDetail: View {
     let id: String
     let title: String
     @State private var task: PhoneTask?
+    @State private var loadError: String?
     @State private var draft = ""
     @State private var note: String?
     @State private var sending = false
@@ -75,10 +86,13 @@ struct TaskDetail: View {
                     if let t = task {
                         Label(label(t.status), systemImage: "circle.fill").foregroundStyle(color(t.status)).font(.footnote)
                         if let e = t.error, !e.isEmpty, t.status != "working" { Text(e).font(.footnote).foregroundStyle(.red) }
+                        if let q = t.question {
+                            QuestionCard(question: q)
+                        }
                         if let r = t.report, !r.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 Text("Report").font(.headline)
-                                Text(r).font(.footnote).textSelection(.enabled)
+                                MarkdownView(text: r).font(.footnote)
                             }
                             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
@@ -91,9 +105,16 @@ struct TaskDetail: View {
                                 Text(m.text).padding(10).background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
                                     .frame(maxWidth: .infinity, alignment: .trailing)
                             default:
-                                Text(m.text).textSelection(.enabled)
+                                MarkdownView(text: m.text)
                             }
                         }
+                    } else if let loadError {
+                        VStack(spacing: 10) {
+                            Text(loadError).font(.footnote).foregroundStyle(.red)
+                            Button("Retry") { Task { await load() } }.buttonStyle(.bordered)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 24)
                     } else {
                         ProgressView().frame(maxWidth: .infinity)
                     }
@@ -115,7 +136,16 @@ struct TaskDetail: View {
         .toolbar {
             if task?.status == "working" || task?.status == "waiting" {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Stop", role: .destructive) { Task { try? await model.client?.taskStop(id); await load() } }
+                    Button("Stop", role: .destructive) {
+                        Task {
+                            do {
+                                try await model.client?.taskStop(id)
+                                await load()
+                            } catch {
+                                note = error.localizedDescription
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -130,7 +160,13 @@ struct TaskDetail: View {
 
     private func load() async {
         guard let c = model.client else { return }
-        if let t = try? await c.task(id) { task = t }
+        do {
+            task = try await c.task(id)
+            loadError = nil
+        } catch {
+            if task == nil { loadError = error.localizedDescription }
+            else { note = error.localizedDescription }
+        }
     }
 
     private func send() async {

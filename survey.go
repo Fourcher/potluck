@@ -71,7 +71,7 @@ func (st *sessionStore) startSurvey(ctx context.Context, s *Session) *surveyRun 
 		}
 	}
 	s.mu.Unlock()
-	if !surveyOn || proj == nil || kind != "" && kind != "task" || steps > 0 || users != 1 || pol.Files == "ask" || st.host == nil {
+	if !surveyOn || proj == nil || kind != "" && kind != "task" || steps > 0 || users != 1 || (pol.Files == "ask" && !pol.All) || st.host == nil {
 		return nil
 	}
 	var members []string

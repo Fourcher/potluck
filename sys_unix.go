@@ -14,7 +14,7 @@ func sysMem() (total, avail uint64, ok bool) { return 0, 0, false }
 
 func diskFree(path string) uint64 {
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
+	if err := syscall.Statfs(path, &st); err != nil || st.Bavail <= 0 || st.Bsize <= 0 {
 		return 0
 	}
 	return uint64(st.Bavail) * uint64(st.Bsize)
@@ -46,7 +46,7 @@ func execSelf(exe string, args []string) {
 // procPath is the program a running process was started from ("" if unknown).
 func procPath(pid int) string {
 	if p, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe"); err == nil {
-		return p
+		return strings.TrimSuffix(p, " (deleted)")
 	}
 	out, err := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {

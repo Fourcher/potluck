@@ -57,6 +57,9 @@ func reqSource(r *http.Request) string {
 		return "shared"
 	}
 	if s := strings.TrimSpace(r.Header.Get("X-Potluck-Source")); s != "" {
+		if len(s) > 32 {
+			s = s[:32]
+		}
 		return s
 	}
 	if r.Header.Get("X-Potluck") == "1" {
@@ -134,6 +137,7 @@ func (q *modelQueue) release(w *queueWaiter) {
 		return
 	}
 	next := q.waiters[0]
+	q.waiters[0] = nil
 	q.waiters = q.waiters[1:]
 	q.active = next
 	close(next.ready)

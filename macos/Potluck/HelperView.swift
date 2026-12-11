@@ -19,54 +19,89 @@ final class HelperChat {
     var helperNote = ""          // while the helper's own model gets ready
     private var session: String?
     private var poller: Task<Void, Never>?
+    private var gen = 0
+    private var creating = false
 
     static let base = URL(string: "http://127.0.0.1:7720/potluck/")!
 
     func send(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
+        guard !t.isEmpty, !creating else { return }
         lines.append(Line(id: -lines.count - 1, who: "you", text: t)) // shown at once; replaced by the session's copy
         status = "working"; error = ""
+        let myGen = gen
+        if session == nil { creating = true }
         Task {
+            defer { if myGen == gen { creating = false } }
             do {
                 if let s = session {
                     _ = try await post("sessions/\(s)/message", ["text": t])
                 } else {
                     let d = try await post("sessions", ["kind": "helper", "text": t])
+                    guard myGen == gen else { return }
                     let j = try JSONSerialization.jsonObject(with: d) as? [String: Any]
                     session = j?["id"] as? String
                 }
+                guard myGen == gen else { return }
                 watch()
-            } catch { self.error = error.localizedDescription; status = "error" }
+            } catch {
+                guard myGen == gen else { return }
+                self.error = error.localizedDescription; status = "error"
+            }
         }
     }
 
     func answer(_ text: String) {
-        guard let s = session, let q = question else { return }
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, let s = session, let q = question else { return }
+        let myGen = gen
         question = nil
         status = "working"
-        Task { _ = try? await post("sessions/\(s)/answer", ["question": q.id, "answer": text]); watch() }
+        Task {
+            do {
+                _ = try await post("sessions/\(s)/answer", ["question": q.id, "answer": t])
+            } catch {
+                if myGen == gen { self.error = error.localizedDescription }
+            }
+            if myGen == gen { watch() }
+        }
     }
 
     func reset() {
+        gen += 1
+        creating = false
         poller?.cancel()
+        poller = nil
         if let s = session { Task { _ = try? await post("sessions/\(s)/stop", [:]) } }
-        session = nil; lines = []; status = "idle"; question = nil; error = ""
+        session = nil; lines = []; status = "idle"; question = nil; error = ""; helperNote = ""
+    }
+
+    func pausePolling() {
+        poller?.cancel()
+        poller = nil
+    }
+
+    func resumePollingIfNeeded() {
+        if session != nil && (status == "working" || status == "waiting") {
+            watch()
+        }
     }
 
     private func watch() {
         poller?.cancel()
+        let myGen = gen
         poller = Task {
-            while !Task.isCancelled {
-                await refresh()
-                if status == "idle" || status == "error" || status == "stopped" { break }
+            while !Task.isCancelled && myGen == gen {
+                await refresh(expectedGen: myGen)
+                if myGen != gen || status == "idle" || status == "error" || status == "stopped" { break }
                 try? await Task.sleep(for: .milliseconds(900))
             }
         }
     }
 
-    private func refresh() async {
+    private func refresh(expectedGen: Int) async {
         guard let s = session, let d = try? await get("sessions/\(s)"),
+              expectedGen == gen,
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
         status = j["status"] as? String ?? "idle"
         error = j["error"] as? String ?? ""
@@ -80,7 +115,7 @@ final class HelperChat {
                 if !content.isEmpty { out.append(Line(id: i, who: "helper", text: content)) }
             case "tool":
                 if let n = m["name"] as? String, n != "ask_user" {
-                    out.append(Line(id: i, who: "action", text: Self.actionText(n, ok: (m["state"] as? String) != "error")))
+                    out.append(Line(id: i, who: "action", text: Self.actionText(n, state: m["state"] as? String ?? "ok")))
                 }
             default: break
             }
@@ -90,17 +125,19 @@ final class HelperChat {
             question = Ask(id: id, title: q["title"] as? String ?? "", detail: q["detail"] as? String ?? "")
         } else { question = nil }
         if status == "working", out.last?.who == "you",
-           let hd = try? await getPanel("api/helper"), let hj = try? JSONSerialization.jsonObject(with: hd) as? [String: Any],
+           let hd = try? await getPanel("api/helper"), expectedGen == gen,
+           let hj = try? JSONSerialization.jsonObject(with: hd) as? [String: Any],
            (hj["phase"] as? String) != "ready" {
             helperNote = (hj["note"] as? String).map { "Getting the helper ready: " + $0 } ?? "Getting the helper ready…"
-        } else { helperNote = "" }
+        } else if expectedGen == gen { helperNote = "" }
     }
 
-    static func actionText(_ tool: String, ok: Bool) -> String {
+    static func actionText(_ tool: String, state: String) -> String {
         let names = ["get_status": "Looked at your computers", "list_drives": "Looked at your drives", "set_data_folder": "Moving Potluck's folder",
                      "recommend_model": "Compared models for your computers", "install_model": "Starting a model", "stop_model": "Stopping the model",
                      "add_computer_steps": "Looked up how to add a computer", "pair_phone": "Made a phone pairing code", "add_ai_connection": "Connecting your other AI app"]
-        return (names[tool] ?? tool) + (ok ? "" : " (didn't work)")
+        let suffix = state == "denied" ? " (not allowed)" : state == "error" ? " (didn't work)" : ""
+        return (names[tool] ?? tool) + suffix
     }
 
     private func get(_ path: String) async throws -> Data {
@@ -119,9 +156,11 @@ final class HelperChat {
         r.setValue("1", forHTTPHeaderField: "X-Potluck")
         r.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (d, resp) = try await URLSession.shared.data(for: r)
-        if (resp as? HTTPURLResponse)?.statusCode ?? 500 >= 400,
-           let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let e = j["error"] as? String {
-            throw NSError(domain: "Potluck", code: 1, userInfo: [NSLocalizedDescriptionKey: e])
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+        if code >= 400 {
+            let e = ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?["error"] as? String
+                ?? HTTPURLResponse.localizedString(forStatusCode: code)
+            throw NSError(domain: "Potluck", code: code, userInfo: [NSLocalizedDescriptionKey: e])
         }
         return d
     }
@@ -169,9 +208,14 @@ struct HelperView: View {
                     Text(q.title).font(.headline)
                     if !q.detail.isEmpty { Text(q.detail).font(.callout).foregroundStyle(.secondary) }
                     HStack {
-                        Button("Yes") { chat.answer("yes") }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                        Button("Yes") { chat.answer("yes") }.buttonStyle(.borderedProminent)
                         Button("No") { chat.answer("no") }
-                        TextField("Or type your answer", text: $reply).onSubmit { let r = reply; reply = ""; chat.answer(r) }
+                        TextField("Or type your answer", text: $reply).onSubmit {
+                            let r = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !r.isEmpty else { return }
+                            reply = ""
+                            chat.answer(r)
+                        }
                     }
                 }
                 .padding(14)
@@ -183,14 +227,15 @@ struct HelperView: View {
                     .lineLimit(1...4).textFieldStyle(.plain).focused($focused)
                     .onSubmit { let t = text; text = ""; chat.send(t) }
                 Button { let t = text; text = ""; chat.send(t) } label: { Image(systemName: "arrow.up.circle.fill").font(.title2) }
-                    .buttonStyle(.plain).disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .buttonStyle(.plain).disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Menu { Button("New conversation") { chat.reset() } } label: { Image(systemName: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).fixedSize()
             }
             .padding(12)
         }
         .frame(minWidth: 460, minHeight: 420)
-        .onAppear { focused = true }
+        .onAppear { focused = true; chat.resumePollingIfNeeded() }
+        .onDisappear { chat.pausePolling() }
     }
 
     @ViewBuilder private func bubble(_ l: HelperChat.Line) -> some View {

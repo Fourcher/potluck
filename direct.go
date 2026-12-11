@@ -281,7 +281,9 @@ func (d *Direct) Connect(fp, target string, introduce func(to string, port int) 
 		// The kept link is dead (the other computer restarted, say): make a new one.
 		_ = c.CloseWithError(3, "stale")
 		d.mu.Lock()
-		delete(d.conns, fp)
+		if d.conns[fp] == c {
+			delete(d.conns, fp)
+		}
 		d.mu.Unlock()
 	}
 	if wasBad && time.Now().Before(retry) {
@@ -311,6 +313,7 @@ func (d *Direct) Connect(fp, target string, introduce func(to string, port int) 
 	tr := d.tr
 	d.mu.Unlock()
 	last := errors.New("no answer")
+	handshook := false
 	for _, ua := range cands {
 		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 		c, err = tr.Dial(ctx, ua, d.tlsConf(), directQUIC)
@@ -324,16 +327,25 @@ func (d *Direct) Connect(fp, target string, introduce func(to string, port int) 
 			last = errors.New("the computer at that address is not the one expected")
 			continue
 		}
+		handshook = true
 		sc, err := d.open(c, target)
 		if err != nil {
+			_ = c.CloseWithError(4, "open failed")
 			last = err
 			continue
 		}
 		d.mu.Lock()
+		old := d.conns[fp]
 		d.conns[fp] = c
 		delete(d.bad, fp)
 		d.mu.Unlock()
+		if old != nil && old != c {
+			_ = old.CloseWithError(5, "replaced")
+		}
 		return sc, nil
+	}
+	if handshook {
+		return nil, last
 	}
 	return fail(last)
 }
