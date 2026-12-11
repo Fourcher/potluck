@@ -132,15 +132,16 @@ final class PotluckClient: @unchecked Sendable {
     }
 
     static func url(_ addr: String, _ port: Int, _ path: String) -> URL {
-        // An address from a hand-edited pairing link may not make a valid URL: fail the
+        // Bracket bare IPv6 addresses; an invalid address from a hand-edited link fails the
         // request (an unreachable host) rather than the whole app.
-        URL(string: "https://\(addr):\(port)\(path)") ?? URL(string: "https://invalid.invalid:\(port)")!
+        let host = (addr.contains(":") && !addr.hasPrefix("[")) ? "[\(addr)]" : addr
+        return URL(string: "https://\(host):\(port)\(path)") ?? URL(string: "https://invalid.invalid:\(port)")!
     }
 
     /// Pairs with a computer: swaps the code's one-time secret for a key of this phone's own.
     static func pair(_ code: PairingCode, phoneName: String) async throws -> (Computer, String) {
         let conf = URLSessionConfiguration.ephemeral
-        conf.timeoutIntervalForRequest = 6
+        conf.timeoutIntervalForRequest = 15 // leaves time for the first-run Local Network prompt
         let session = URLSession(configuration: conf, delegate: PinnedTrust(fingerprint: code.fingerprint), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         var lastError: Error = PotluckError.unreachable("Could not reach \(code.name).")
@@ -476,23 +477,4 @@ struct TaskQuestion: Codable, Identifiable, Equatable {
     let detail: String?
     let kind: String
     let task: String?
-}
-
-
-import Network
-
-/// Asks iOS for local-network access up front (it only asks the first time the app reaches
-/// for the home network, which would otherwise be in the middle of pairing): a tiny mDNS
-/// packet does it, and nothing is sent anywhere else.
-enum LocalNetwork {
-    static func ask() {
-        let c = NWConnection(host: "224.0.0.251", port: 5353, using: .udp)
-        c.stateUpdateHandler = { state in
-            if case .ready = state {
-                c.send(content: Data([0]), completion: .contentProcessed { _ in c.cancel() })
-            }
-        }
-        c.start(queue: .global())
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { c.cancel() }
-    }
 }

@@ -43,7 +43,9 @@ struct ChatsSheet: View {
                     }
                     if let c = model.computer {
                         LabeledContent("Computer", value: c.name)
-                        LabeledContent("Address", value: (model.client?.addr ?? c.lastAddr ?? c.addrs.first ?? "") + ":\(c.port)")
+                        if !model.isDemo {
+                            LabeledContent("Address", value: (model.client?.addr ?? c.lastAddr ?? c.addrs.first ?? "") + ":\(c.port)")
+                        }
                         if let v = model.state?.version { LabeledContent("Potluck", value: v) }
                     }
                     if model.isDemo {

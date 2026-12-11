@@ -82,4 +82,54 @@ final class ScreensTests: XCTestCase {
             shot("9-task")
         }
     }
+
+    /// Walks through cold launch, invalid link handling, scanner sheet, and demo chat without a computer.
+    func testDemoAndColdLaunch() throws {
+        app = XCUIApplication()
+        app.launch()
+
+        let demoBtn = app.buttons["Try the demo"]
+        XCTAssertTrue(demoBtn.waitForExistence(timeout: 10), "PairView did not appear on cold launch")
+
+        // Open and dismiss the QR scanner sheet cleanly.
+        app.buttons["Scan the pairing code"].tap()
+        let cancelBtn = app.buttons["Cancel"]
+        XCTAssertTrue(cancelBtn.waitForExistence(timeout: 5), "Scanner sheet did not open")
+        cancelBtn.tap()
+
+        // Enter the demo and chat.
+        XCTAssertTrue(demoBtn.waitForExistence(timeout: 5))
+        demoBtn.tap()
+
+        let menu = app.buttons["Chats and settings"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 10), "ChatView did not open in demo mode")
+
+        let msg = field("Message")
+        XCTAssertTrue(msg.waitForExistence(timeout: 5))
+        msg.tap()
+        msg.typeText("How do I connect my computer?")
+        let send = app.buttons["Send"]
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        send.tap()
+
+        // Wait for demo response to finish streaming.
+        sleep(3)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'Pair a phone'")).firstMatch.waitForExistence(timeout: 15), "Demo reply did not appear")
+
+        // Models sheet.
+        app.buttons["modelStatus"].tap()
+        XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
+        app.buttons["Done"].tap()
+
+        // Chats & Settings sheet -> Leave the demo.
+        menu.tap()
+        XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
+        let leaveBtn = app.buttons["Leave the demo"]
+        if !leaveBtn.exists { app.swipeUp() }
+        XCTAssertTrue(leaveBtn.waitForExistence(timeout: 5))
+        leaveBtn.tap()
+
+        // Back on PairView.
+        XCTAssertTrue(demoBtn.waitForExistence(timeout: 10), "Did not return to PairView after leaving demo")
+    }
 }

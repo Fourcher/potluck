@@ -94,7 +94,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     /// Called once the phone is paired: ask to show alerts and register for them.
     func enableAlerts() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge, .timeSensitive]) { ok, _ in
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { ok, _ in
             guard ok else { return }
             DispatchQueue.main.async { UIApplication.shared.registerForRemoteNotifications() }
         }
@@ -111,13 +111,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     // An alert arrives while the app is open: show it anyway and refresh the list.
-    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions {
         await MainActor.run { model.refreshNow() }
         return [.banner, .sound, .list]
     }
 
     // A button on the alert was pressed (or the alert itself).
-    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let info = response.notification.request.content.userInfo
         guard let session = info["session"] as? String, let question = info["question"] as? String else { return }
         var answer: String?
@@ -128,7 +128,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         default: break // the alert itself: the app opens on the list
         }
         if let a = answer, !a.trimmingCharacters(in: .whitespaces).isEmpty {
-            let sent = await model.answer(session: session, question: question, text: a)
+            let sent = await MainActor.run { model }.answer(session: session, question: question, text: a)
             if !sent, let again = response.notification.request.content.mutableCopy() as? UNMutableNotificationContent {
                 // Never lose an answer quietly: show the question again, saying why.
                 again.subtitle = "Your answer didn't reach your computer. Try again."

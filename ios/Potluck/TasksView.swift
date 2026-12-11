@@ -25,7 +25,7 @@ struct TasksSheet: View {
                                 Circle().fill(color(t.status)).frame(width: 8, height: 8)
                                 Text(t.title).lineLimit(1)
                             }
-                            Text(t.question != nil ? "Waiting for you: \(t.question!.title)" : (t.report ?? label(t.status)))
+                            Text(t.question.map { "Waiting for you: \($0.title)" } ?? (t.report ?? label(t.status)))
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                         }
                     }

@@ -85,7 +85,6 @@ struct PairView: View {
                 }
                 .padding(20)
             }
-            .task { LocalNetwork.ask() } // ask for local-network access now, not mid-pairing
             .sheet(isPresented: $scanning) {
                 ScannerSheet { text in
                     scanning = false
@@ -159,13 +158,27 @@ struct LogoMark: View {
 struct ScannerSheet: View {
     var found: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var cameraState: CameraState = .checking
+
+    enum CameraState {
+        case checking
+        case ready
+        case denied
+        case unavailable
+    }
 
     var body: some View {
         NavigationStack {
             Group {
-                if DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
+                switch cameraState {
+                case .checking:
+                    ProgressView()
+                case .ready:
                     QRScanner(found: found).ignoresSafeArea()
-                } else {
+                case .denied:
+                    ContentUnavailableView("Camera access is off", systemImage: "camera.fill",
+                                           description: Text("Allow camera access for Potluck in Settings to scan QR codes, or paste the pairing link instead."))
+                case .unavailable:
                     ContentUnavailableView("No camera here", systemImage: "camera.fill",
                                            description: Text("Scanning needs the camera. Paste the pairing link instead: in Potluck's control panel it is under the code."))
                 }
@@ -173,6 +186,25 @@ struct ScannerSheet: View {
             .navigationTitle("Scan the code")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            .task { await prepareCamera() }
+        }
+    }
+
+    private func prepareCamera() async {
+        guard DataScannerViewController.isSupported else {
+            cameraState = .unavailable
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            cameraState = DataScannerViewController.isAvailable ? .ready : .unavailable
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            cameraState = granted && DataScannerViewController.isAvailable ? .ready : .denied
+        case .denied, .restricted:
+            cameraState = .denied
+        @unknown default:
+            cameraState = .unavailable
         }
     }
 }
@@ -180,31 +212,62 @@ struct ScannerSheet: View {
 struct QRScanner: UIViewControllerRepresentable {
     var found: (String) -> Void
 
-    func makeUIViewController(context: Context) -> DataScannerViewController {
-        let vc = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])], qualityLevel: .fast,
-                                           isHighlightingEnabled: true)
-        vc.delegate = context.coordinator
-        try? vc.startScanning()
-        return vc
+    func makeUIViewController(context: Context) -> ScannerHostController {
+        ScannerHostController(found: found)
     }
 
-    func updateUIViewController(_ vc: DataScannerViewController, context: Context) {}
+    func updateUIViewController(_ vc: ScannerHostController, context: Context) {}
+}
 
-    func makeCoordinator() -> Coordinator { Coordinator(found: found) }
+/// Hosts DataScannerViewController and starts/stops scanning on viewDidAppear/viewWillDisappear
+/// so scanning never starts before the controller is in the window hierarchy.
+final class ScannerHostController: UIViewController, DataScannerViewControllerDelegate {
+    private let found: (String) -> Void
+    private var scanner: DataScannerViewController?
+    private var done = false
 
-    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
-        let found: (String) -> Void
-        var done = false
-        init(found: @escaping (String) -> Void) { self.found = found }
+    init(found: @escaping (String) -> Void) {
+        self.found = found
+        super.init(nibName: nil, bundle: nil)
+    }
 
-        func dataScanner(_ s: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
-            for item in items {
-                if case .barcode(let b) = item, let v = b.payloadStringValue, v.hasPrefix("potluck://"), !done {
-                    done = true
-                    s.stopScanning()
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
-                    found(v)
-                }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        let vc = DataScannerViewController(
+            recognizedDataTypes: [.barcode(symbologies: [.qr])],
+            qualityLevel: .fast,
+            isHighlightingEnabled: true
+        )
+        vc.delegate = self
+        addChild(vc)
+        vc.view.frame = view.bounds
+        vc.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(vc.view)
+        vc.didMove(toParent: self)
+        scanner = vc
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard !done, let scanner, !scanner.isScanning else { return }
+        try? scanner.startScanning()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        scanner?.stopScanning()
+    }
+
+    func dataScanner(_ s: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
+        for item in items {
+            if case .barcode(let b) = item, let v = b.payloadStringValue, v.hasPrefix("potluck://"), !done {
+                done = true
+                s.stopScanning()
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                found(v)
             }
         }
     }
