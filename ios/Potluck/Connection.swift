@@ -91,7 +91,7 @@ struct Hello: Decodable { var name: String; var version: String; var phone: Stri
 struct ServerState: Decodable, Equatable {
     struct Model: Decodable, Equatable { var title: String; var file: String; var size: Int64 }
     struct Step: Decodable, Equatable { var text: String; var state: String }
-    struct Node: Decodable, Equatable { var name: String; var role: String; var online: Bool }
+    struct Node: Decodable, Equatable { var name: String; var role: String; var online: Bool; var held: Int64?; var linkMs: Double? }
     var version: String?
     var phase: String
     var error: String?
@@ -99,8 +99,10 @@ struct ServerState: Decodable, Equatable {
     var steps: [Step]?
     var nodes: [Node]?
     var ctx: Int?
+    var tps: Double?
+    var vision: Bool?
 
-    var helpers: Int { (nodes ?? []).filter { $0.role == "worker" }.count }
+    var helpers: Int { (nodes ?? []).filter { $0.role == "worker" && $0.online }.count }
     var head: String? { (nodes ?? []).first { $0.role == "head" }?.name }
 }
 
@@ -169,47 +171,61 @@ final class PotluckClient: @unchecked Sendable {
     }
 
     /// Pairs with a computer: swaps the code's one-time secret for a key of this phone's own.
+    /// Races all candidate addresses in parallel so an unreachable Tailscale or LAN IP does not stall pairing.
     static func pair(_ code: PairingCode, phoneName: String) async throws -> (Computer, String) {
-        let conf = URLSessionConfiguration.ephemeral
-        conf.timeoutIntervalForRequest = 15 // leaves time for the first-run Local Network prompt
-        let trust = PinnedTrust(fingerprint: code.fingerprint)
-        let session = URLSession(configuration: conf, delegate: trust, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        var lastError: Error = PotluckError.unreachable("Could not reach \(code.name).")
-        var silent: [String] = [] // addresses that did not answer at all
-        for addr in code.addrs {
-            trust.resetMismatch()
-            var req = URLRequest(url: url(addr, code.port, "/phone/pair"))
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: ["secret": code.secret, "name": phoneName])
-            do {
-                let (data, resp) = try await session.data(for: req)
-                try check(data, resp)
-                struct Res: Decodable { var key: String; var id: String; var name: String }
-                let r = try JSONDecoder().decode(Res.self, from: data)
-                let c = Computer(name: r.name, addrs: code.addrs, port: code.port, fingerprint: code.fingerprint, id: r.id, lastAddr: addr)
-                return (c, r.key)
-            } catch let e as PotluckError {
-                if case .server = e { throw e } // the computer answered: no use trying other addresses
-                lastError = e
-                silent.append(addr)
-            } catch {
-                if trust.hadPinMismatch { throw friendly(error, name: code.name, pinMismatch: true) }
-                lastError = error
-                silent.append(addr)
+        guard !code.addrs.isEmpty else { throw PotluckError.unreachable("No addresses in pairing code.") }
+        let payload = try JSONSerialization.data(withJSONObject: ["secret": code.secret, "name": phoneName])
+        return try await withThrowingTaskGroup(of: (paired: (Computer, String)?, err: Error?, pin: Bool).self) { group in
+            for addr in code.addrs {
+                group.addTask {
+                    let conf = URLSessionConfiguration.ephemeral
+                    conf.timeoutIntervalForRequest = 15
+                    let trust = PinnedTrust(fingerprint: code.fingerprint)
+                    let session = URLSession(configuration: conf, delegate: trust, delegateQueue: nil)
+                    defer { session.finishTasksAndInvalidate() }
+                    var req = URLRequest(url: url(addr, code.port, "/phone/pair"))
+                    req.httpMethod = "POST"
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = payload
+                    do {
+                        let (data, resp) = try await session.data(for: req)
+                        try check(data, resp)
+                        struct Res: Decodable { var key: String; var id: String; var name: String }
+                        let r = try JSONDecoder().decode(Res.self, from: data)
+                        let c = Computer(name: r.name, addrs: code.addrs, port: code.port, fingerprint: code.fingerprint, id: r.id, lastAddr: addr)
+                        return ((c, r.key), nil, false)
+                    } catch {
+                        if trust.hadPinMismatch { return (nil, friendly(error, name: code.name, pinMismatch: true), true) }
+                        return (nil, error, false)
+                    }
+                }
             }
-        }
-        // Say which addresses were tried and what to do, not just that it failed.
-        if !silent.isEmpty, silent.count == code.addrs.count {
-            let tried = silent.map { isTailscaleAddr($0) ? "\($0) (Tailscale)" : "\($0) (home network)" }.joined(separator: " and ")
+            var lastError: Error = PotluckError.unreachable("Could not reach \(code.name).")
+            var pinError: Error?
+            var serverError: Error?
+            for try await res in group {
+                if let paired = res.paired {
+                    group.cancelAll()
+                    return paired
+                }
+                if let err = res.err {
+                    if res.pin { pinError = err }
+                    if let pe = err as? PotluckError, case .server = pe { serverError = pe }
+                    lastError = err
+                }
+            }
+            if let pinError { throw pinError }
+            if let serverError { throw serverError }
+            let tried = code.addrs.map { isTailscaleAddr($0) ? "\($0) (Tailscale)" : "\($0) (home network)" }.joined(separator: " and ")
             var hint = "Check the phone is on the same Wi-Fi as \(code.name), and that Potluck is running there."
-            if silent.contains(where: { isTailscaleAddr($0) }) {
+            if code.addrs.contains(where: { isTailscaleAddr($0) }) {
                 hint = "If this phone has Tailscale, turn it on in the Tailscale app and try again: it reaches \(code.name) from anywhere, and some computers only accept phones that way. Otherwise check the phone is on the same Wi-Fi."
             }
-            throw PotluckError.unreachable("No answer from \(code.name) at \(tried). \(hint)")
+            if lastError is URLError {
+                throw PotluckError.unreachable("No answer from \(code.name) at \(tried). \(hint)")
+            }
+            throw friendly(lastError, name: code.name, pinMismatch: false)
         }
-        throw friendly(lastError, name: code.name, pinMismatch: trust.hadPinMismatch)
     }
 
     // MARK: the demo (no computer): for trying the app, and for App Review
@@ -408,12 +424,70 @@ final class PotluckClient: @unchecked Sendable {
         try await get("/phone/tasks/\(id)")
     }
 
+    func createTask(_ text: String, kind: String = "") async throws -> String {
+        var req = try request("/phone/tasks")
+        req.httpMethod = "POST"
+        req.timeoutInterval = 20
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body: [String: String] = ["text": text]
+        if !kind.isEmpty { body["kind"] = kind }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, resp) = try await session.data(for: req)
+        try Self.check(data, resp)
+        struct Res: Decodable { let id: String }
+        return try JSONDecoder().decode(Res.self, from: data).id
+    }
+
+    /// Streams live SSE updates for one task so TaskDetail refreshes immediately on new events.
+    func taskEvents(_ id: String) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { cont in
+            let t = Task {
+                do {
+                    var req = try request("/phone/tasks/\(id)/events")
+                    req.timeoutInterval = 900
+                    let (bytes, resp) = try await session.bytes(for: req)
+                    guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                        throw PotluckError.server("Could not follow task events.")
+                    }
+                    for try await line in bytes.lines {
+                        if line.hasPrefix("data:") {
+                            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                            if !payload.isEmpty { cont.yield(payload) }
+                        }
+                    }
+                    cont.finish()
+                } catch {
+                    cont.finish(throwing: Task.isCancelled ? CancellationError() : error)
+                }
+            }
+            cont.onTermination = { _ in t.cancel() }
+        }
+    }
+
     func taskMessage(_ id: String, _ text: String) async throws {
         try await post("/phone/tasks/\(id)/message", ["text": text])
     }
 
     func taskStop(_ id: String) async throws {
         try await post("/phone/tasks/\(id)/stop", [:])
+    }
+
+    func sleepModel() async throws {
+        if isDemo { return }
+        try await post("/phone/sleep", [:])
+    }
+
+    func stopModel() async throws {
+        if isDemo { return }
+        try await post("/phone/stop", [:])
+    }
+
+    func unpairSelf() async {
+        if isDemo { return }
+        guard var req = try? request("/phone/self") else { return }
+        req.httpMethod = "DELETE"
+        req.timeoutInterval = 6
+        _ = try? await session.data(for: req)
     }
 
     func registerPush(token: String, development: Bool) async throws {
@@ -535,7 +609,7 @@ struct PhoneTask: Decodable, Identifiable, Equatable {
     let status: String
     let error: String?
     let report: String?
-    let question: TaskQuestion?
+    var question: TaskQuestion?
     let messages: [Msg]?
 }
 

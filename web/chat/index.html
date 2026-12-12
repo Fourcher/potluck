@@ -32,11 +32,14 @@
       <button class="icon" id="side-open" title="Show sidebar" aria-label="Show sidebar"></button>
       <h1 id="chat-title" title="Click to rename"></h1>
       <div class="grow"></div>
+      <button class="btn small ghost" id="chat-review" title="Review this project for bugs (read-only)" hidden>Review</button>
+      <button class="btn small ghost" id="chat-changes" title="See what this task changed" hidden>Changes</button>
       <button class="icon" id="chat-star" title="Star this chat" aria-label="Star this chat"></button>
       <button class="icon" id="chat-menu" title="More" aria-label="More"></button>
     </header>
     <div id="banner" hidden></div>
     <section id="thread"></section>
+    <button type="button" id="jump-bottom" title="Jump to bottom" aria-label="Jump to bottom" hidden>↓</button>
     <div id="announce" class="sr-only" role="status" aria-live="polite"></div>
     <footer id="composer-wrap">
       <div id="drop-hint" hidden>Drop files to attach them</div>

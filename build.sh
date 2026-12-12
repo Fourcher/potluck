@@ -11,7 +11,7 @@
 set -e
 cd "$(dirname "$0")"
 DEFAULT_VER="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
-VERSION="${1:-${DEFAULT_VER:-1.14.0}}"
+VERSION="${1:-${DEFAULT_VER:-1.15.0}}"
 mkdir -p dist
 rm -f dist/Potluck-mac.dmg dist/Potluck-*-mac.zip
 for t in windows/amd64 windows/arm64 darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do

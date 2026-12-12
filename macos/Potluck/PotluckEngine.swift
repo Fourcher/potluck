@@ -146,6 +146,11 @@ final class PotluckEngine {
 
     func stopModel() async { _ = try? await post(Self.panelURL.appendingPathComponent("api/stop"), [:]) }
 
+    func sleepModel() async {
+        _ = try? await post(Self.panelURL.appendingPathComponent("api/sleep"), [:])
+        await refresh()
+    }
+
     /// Loads the last model again (also wakes one that is resting).
     func startModel() async {
         guard let s = try? await getJSON(Self.panelURL.appendingPathComponent("api/state")),

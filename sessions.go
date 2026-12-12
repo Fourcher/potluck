@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -159,8 +160,9 @@ type Session struct {
 	Policy   Policy      `json:"policy"`
 	Grants   Grants      `json:"grants"`
 	Messages []SMsg      `json:"messages"`
-	Question *Question   `json:"question,omitempty"` // the open question, if waiting
-	Steps    int         `json:"steps"`
+	Question  *Question `json:"question,omitempty"`  // the open question, if waiting
+	Steps     int       `json:"steps"`
+	StartedAt time.Time `json:"startedAt,omitempty"` // when the current working run began
 	// System: the task's instructions as the model first read them (taskSystem), kept so
 	// every later step, and the task after a restart, starts with exactly the same text.
 	System string `json:"system,omitempty"`
@@ -208,13 +210,19 @@ type ProjectRef struct {
 
 // SEvent is what watchers of a session receive.
 type SEvent struct {
-	Type      string    `json:"type"` // delta | message | tool | question | status
-	Text      string    `json:"text,omitempty"`
-	Reasoning string    `json:"reasoning,omitempty"`
-	Msg       *SMsg     `json:"msg,omitempty"`
-	Question  *Question `json:"question,omitempty"`
-	Status    string    `json:"status,omitempty"`
-	Error     string    `json:"error,omitempty"`
+	Type       string     `json:"type"` // delta | message | tool | plan | sync | question | status
+	Text       string     `json:"text,omitempty"`
+	Reasoning  string     `json:"reasoning,omitempty"`
+	Msg        *SMsg      `json:"msg,omitempty"`
+	Question   *Question  `json:"question,omitempty"`
+	Status     string     `json:"status,omitempty"`
+	Error      string     `json:"error,omitempty"`
+	Steps      int        `json:"steps,omitempty"`
+	Plan       []PlanStep `json:"plan,omitempty"`
+	Tool       string     `json:"tool,omitempty"`
+	ToolTarget string     `json:"toolTarget,omitempty"`
+	StartedAt  *time.Time `json:"startedAt,omitempty"`
+	Report     string     `json:"report,omitempty"`
 }
 
 type sessionStore struct {
@@ -399,12 +407,62 @@ func (st *sessionStore) get(id string) *Session {
 
 // send adds the person's message and starts the loop if it is not running.
 func (st *sessionStore) send(s *Session, text string) error {
+	return st.sendWithImages(s, text, nil)
+}
+
+func (st *sessionStore) saveDataURIImages(s *Session, dataURIs []string) []string {
+	if len(dataURIs) == 0 {
+		return nil
+	}
+	dir := filepath.Join(st.dir, s.ID+"-output")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil
+	}
+	var saved []string
+	for i, raw := range dataURIs {
+		if i >= 4 {
+			break
+		}
+		header, payload, ok := strings.Cut(raw, ",")
+		if !ok || !strings.HasPrefix(header, "data:image/") || !strings.Contains(header, ";base64") {
+			continue
+		}
+		ext := ".png"
+		switch {
+		case strings.Contains(header, "jpeg"), strings.Contains(header, "jpg"):
+			ext = ".jpg"
+		case strings.Contains(header, "webp"):
+			ext = ".webp"
+		case strings.Contains(header, "gif"):
+			ext = ".gif"
+		}
+		b, err := base64.StdEncoding.DecodeString(payload)
+		if err != nil || len(b) == 0 || len(b) > 10<<20 {
+			continue
+		}
+		p := filepath.Join(dir, fmt.Sprintf("img-%d-%d%s", time.Now().UnixNano(), i, ext))
+		if os.WriteFile(p, b, 0o600) == nil {
+			saved = append(saved, p)
+		}
+	}
+	return saved
+}
+
+func (st *sessionStore) sendWithImages(s *Session, text string, images []string) error {
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
 		return errors.New("Potluck is shutting down")
 	}
 	st.mu.Unlock()
+	text = strings.TrimSpace(text)
+	if text == "" && len(images) == 0 {
+		return errors.New("write a message")
+	}
+	if text == "" && len(images) > 0 {
+		text = "(Attached image)"
+	}
+	savedImgs := st.saveDataURIImages(s, images)
 	s.saveMu.Lock()
 	deleted := s.deleted
 	s.saveMu.Unlock()
@@ -455,14 +513,16 @@ func (st *sessionStore) send(s *Session, text string) error {
 			s.Messages = append(s.Messages, SMsg{Role: "user", Content: g, GitContext: true, At: time.Now()})
 		}
 	}
-	s.Messages = append(s.Messages, SMsg{Role: "user", Content: text, At: time.Now()})
+	s.Messages = append(s.Messages, SMsg{Role: "user", Content: text, Images: savedImgs, At: time.Now()})
 	if s.Title == "" || (s.Project != nil && s.Title == s.Project.Name && len(s.Messages) <= 2) {
 		s.Title = titleOf(text, s.Project)
 	}
 	runDone := make(chan struct{})
 	s.runDone = runDone
-	s.Status, s.Error = "working", "" // from the moment it is sent, so no one sees it as finished
+	now := time.Now()
+	s.Status, s.Error, s.StartedAt = "working", "", now // from the moment it is sent, so no one sees it as finished
 	s.mu.Unlock()
+	s.emit(SEvent{Type: "status", Status: "working", StartedAt: &now})
 	st.save(s)
 	st.bgWG.Add(1)
 	go func() {

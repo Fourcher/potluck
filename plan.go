@@ -28,8 +28,10 @@ func (st *sessionStore) updatePlan(s *Session, args string) (string, error) {
 	}
 	s.mu.Lock()
 	s.Plan = in.Steps
+	cp := append([]PlanStep(nil), in.Steps...)
 	s.mu.Unlock()
 	st.save(s)
+	s.emit(SEvent{Type: "plan", Plan: cp})
 	left := 0
 	for _, p := range in.Steps {
 		if !p.Done {

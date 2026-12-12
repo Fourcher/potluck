@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // quickPrefs is the order in which a first model's size is chosen: good quality that still
@@ -162,20 +163,52 @@ func (h *Host) quickChoice(ctx context.Context) (QuickChoice, error) {
 		}
 	}
 	repos := tierRepos(biggest, total, len(nodes), h.recommended(), picks)
+	unique := make([]string, 0, len(repos))
 	seen := map[string]bool{}
+	for _, repo := range repos {
+		if !seen[repo] {
+			seen[repo] = true
+			unique = append(unique, repo)
+		}
+	}
+	// Prefetch Hugging Face file lists for the top candidate repos in parallel so QuickStart
+	// answers in ~1-2s instead of waiting serially on early misses, while still evaluating
+	// strictly in tier priority order.
+	type hfPrefetch struct {
+		files []StoreFile
+		err   error
+	}
+	prefetchN := len(unique)
+	if prefetchN > 6 {
+		prefetchN = 6
+	}
+	prefetched := make([]hfPrefetch, prefetchN)
+	var wg sync.WaitGroup
+	for i := 0; i < prefetchN; i++ {
+		wg.Add(1)
+		go func(idx int, repo string) {
+			defer wg.Done()
+			fs, err := hfFilesCtx(ctx, repo)
+			prefetched[idx] = hfPrefetch{files: fs, err: err}
+		}(i, unique[i])
+	}
+	wg.Wait()
+
 	reached, fitted := false, false
 	var smallest int64
 	var lastErr error // a lookup that failed for a model that would have fitted
 	var planErr error // the planner turned down a model that fitted by size
-	for _, repo := range repos {
-		if seen[repo] {
-			continue
-		}
-		seen[repo] = true
+	for i, repo := range unique {
 		if ctx.Err() != nil {
 			break
 		}
-		files, err := hfFilesCtx(ctx, repo)
+		var files []StoreFile
+		var err error
+		if i < prefetchN {
+			files, err = prefetched[i].files, prefetched[i].err
+		} else {
+			files, err = hfFilesCtx(ctx, repo)
+		}
 		if err != nil {
 			continue
 		}

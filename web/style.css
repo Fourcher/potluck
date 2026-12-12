@@ -116,3 +116,6 @@ footer{margin-top:40px;padding-top:14px;border-top:1px solid var(--line);overflo
 .tier-item { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 details.model > summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 details[data-pushadv] > summary{cursor:pointer;color:var(--muted)}
+.mini-bar{height:4px;background:var(--track,rgba(128,128,128,.2));border-radius:3px;overflow:hidden;margin-top:4px;max-width:220px}
+.mini-bar i{display:block;height:100%;background:var(--accent,#c2410c)}
+.filter-bar select{border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);padding:4px 8px;font-size:13px}

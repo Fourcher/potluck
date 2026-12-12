@@ -71,7 +71,22 @@ struct MarkdownView: View {
         var s = line.trimmingCharacters(in: .whitespaces)
         if s.hasPrefix("|") { s.removeFirst() }
         if s.hasSuffix("|") { s.removeLast() }
-        return s.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        var cells: [String] = []
+        var cur = ""
+        var inCode = false
+        for ch in s {
+            if ch == "`" {
+                inCode.toggle()
+                cur.append(ch)
+            } else if ch == "|" && !inCode {
+                cells.append(cur.trimmingCharacters(in: .whitespaces))
+                cur = ""
+            } else {
+                cur.append(ch)
+            }
+        }
+        cells.append(cur.trimmingCharacters(in: .whitespaces))
+        return cells
     }
 
     static func blocks(_ text: String) -> [Block] {
@@ -83,7 +98,18 @@ struct MarkdownView: View {
         var fenceLen = 3
         var lang = ""
         func flushPara() {
-            if !para.isEmpty { out.append(.paragraph(para.joined(separator: "\n"))); para = [] }
+            if !para.isEmpty {
+                var joined = ""
+                for (i, line) in para.enumerated() {
+                    if i > 0 {
+                        let prev = para[i - 1]
+                        joined += (prev.hasSuffix("  ") || prev.hasSuffix("\\")) ? "\n" : " "
+                    }
+                    joined += line
+                }
+                out.append(.paragraph(joined))
+                para = []
+            }
         }
         func flushQuote() {
             if !quote.isEmpty { out.append(.quote(quote.joined(separator: "\n"))); quote = [] }
@@ -138,7 +164,13 @@ struct MarkdownView: View {
                 while idx < lines.count {
                     let rline = lines[idx].trimmingCharacters(in: .whitespaces)
                     if rline.isEmpty || !rline.contains("|") { break }
-                    rows.append(splitCells(rline))
+                    var cells = splitCells(rline)
+                    if cells.count < headers.count {
+                        cells.append(contentsOf: Array(repeating: "", count: headers.count - cells.count))
+                    } else if cells.count > headers.count {
+                        cells = Array(cells.prefix(headers.count))
+                    }
+                    rows.append(cells)
                     idx += 1
                 }
                 out.append(.table(headers, rows))

@@ -221,6 +221,31 @@ func (h *Host) phoneHandler() http.Handler {
 		switch {
 		case r.URL.Path == "/phone/hello" && r.Method == http.MethodGet:
 			writeJSON(w, map[string]any{"name": h.selfName(), "version": version, "phone": phone.Name, "fullOwner": fullOwner})
+		case r.URL.Path == "/phone/sleep" && r.Method == http.MethodPost:
+			go h.Sleep()
+			writeJSON(w, map[string]bool{"ok": true})
+		case r.URL.Path == "/phone/stop" && r.Method == http.MethodPost:
+			h.mu.Lock()
+			h.paused, h.pauseWhy = nil, ""
+			h.mu.Unlock()
+			go h.Stop()
+			writeJSON(w, map[string]bool{"ok": true})
+		case r.URL.Path == "/phone/rename" && r.Method == http.MethodPost:
+			var in struct {
+				Name string `json:"name"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&in); err != nil {
+				fail(w, err)
+				return
+			}
+			if err := h.RenamePhone(id, in.Name); err != nil {
+				fail(w, err)
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true, "name": strings.TrimSpace(in.Name)})
+		case r.URL.Path == "/phone/self" && r.Method == http.MethodDelete:
+			h.ForgetPhone(id)
+			writeJSON(w, map[string]bool{"ok": true})
 		case r.URL.Path == "/phone/switch" && r.Method == http.MethodPost:
 			var in struct {
 				File string `json:"file"`
@@ -390,6 +415,8 @@ func (h *Host) phoneHandler() http.Handler {
 				limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 				writeJSON(w, st.phoneTaskPage(s, limit, offset))
+			case action == "events" && r.Method == http.MethodGet:
+				st.events(w, r, s)
 			case action == "message" && r.Method == http.MethodPost:
 				var in struct {
 					Text string `json:"text"`
@@ -512,7 +539,7 @@ func (h *Host) Phones() []map[string]any {
 	h.mu.Unlock()
 	out := []map[string]any{}
 	for id, p := range h.cfg.Get().Phones {
-		m := map[string]any{"id": id, "name": p.Name, "added": p.Added, "fullOwner": p.FullOwner}
+		m := map[string]any{"id": id, "name": p.Name, "added": p.Added, "fullOwner": p.FullOwner, "hasPush": p.PushToken != "", "pushEnv": p.PushEnv}
 		if t, ok := seen[id]; ok {
 			m["seen"] = t
 		}
@@ -523,6 +550,28 @@ func (h *Host) Phones() []map[string]any {
 		out = append(out, map[string]any{"pairing": true})
 	}
 	return out
+}
+
+// RenamePhone updates a paired phone's display name.
+func (h *Host) RenamePhone(id, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("phone name cannot be empty")
+	}
+	if len(name) > 60 {
+		name = name[:60]
+	}
+	found := false
+	h.cfg.Update(func(c *Config) {
+		if _, ok := c.Phones[id]; ok {
+			found = true
+			c.editPhone(id, func(p *PhoneKey) { p.Name = name })
+		}
+	})
+	if !found {
+		return errors.New("that phone is not paired")
+	}
+	return nil
 }
 
 // SetPhoneAccess toggles per-phone full-owner access (starting tasks, ext: models, helper).

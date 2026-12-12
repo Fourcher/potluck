@@ -24,6 +24,7 @@ struct QuestionsBanner: View {
 struct QuestionCard: View {
     @Environment(AppModel.self) private var model
     let question: TaskQuestion
+    var onAnswered: (() -> Void)? = nil
     @State private var reply = ""
     @State private var busy = false
     @State private var error: String?
@@ -78,7 +79,10 @@ struct QuestionCard: View {
         busy = true
         error = nil
         Task {
-            do { try await model.answer(question, text) } catch { self.error = error.localizedDescription }
+            do {
+                try await model.answer(question, text)
+                onAnswered?()
+            } catch { self.error = error.localizedDescription }
             busy = false
         }
     }
@@ -90,17 +94,19 @@ struct QuestionCard: View {
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     let model = AppModel()
 
-    static let category = "POTLUCK_QUESTION"
-    static let doneCategory = "POTLUCK_DONE"
+    nonisolated static let category = "POTLUCK_QUESTION"
+    nonisolated static let doneCategory = "POTLUCK_DONE"
 
     func application(_ app: UIApplication, didFinishLaunchingWithOptions opts: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         let yes = UNNotificationAction(identifier: "YES", title: "Yes", options: [])
+        let always = UNNotificationAction(identifier: "ALWAYS", title: "Always in this task", options: [])
         let no = UNNotificationAction(identifier: "NO", title: "No", options: [.destructive])
         let reply = UNTextInputNotificationAction(identifier: "REPLY", title: "Reply…", options: [], textInputButtonTitle: "Send", textInputPlaceholder: "Your answer")
-        let qCat = UNNotificationCategory(identifier: Self.category, actions: [yes, no, reply], intentIdentifiers: [], options: [])
-        let dCat = UNNotificationCategory(identifier: Self.doneCategory, actions: [], intentIdentifiers: [], options: [])
+        let followUp = UNTextInputNotificationAction(identifier: "FOLLOWUP", title: "Follow up…", options: [], textInputButtonTitle: "Send", textInputPlaceholder: "Tell the task what to do next")
+        let qCat = UNNotificationCategory(identifier: Self.category, actions: [yes, always, no, reply], intentIdentifiers: [], options: [])
+        let dCat = UNNotificationCategory(identifier: Self.doneCategory, actions: [followUp], intentIdentifiers: [], options: [])
         center.setNotificationCategories([qCat, dCat])
         return true
     }
@@ -134,6 +140,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let info = response.notification.request.content.userInfo
         let cat = response.notification.request.content.categoryIdentifier
         if cat == Self.doneCategory, let session = info["session"] as? String {
+            if response.actionIdentifier == "FOLLOWUP",
+               let text = (response as? UNTextInputNotificationResponse)?.userText.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                let c = await MainActor.run { model.client }
+                try? await c?.taskMessage(session, text)
+            }
             await MainActor.run {
                 model.openTaskID = session
                 model.refreshNow()
@@ -144,6 +156,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         var answer: String?
         switch response.actionIdentifier {
         case "YES": answer = "yes"
+        case "ALWAYS": answer = "always"
         case "NO": answer = "no"
         case "REPLY": answer = (response as? UNTextInputNotificationResponse)?.userText
         default: break // the alert itself: the app opens on the list

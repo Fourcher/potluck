@@ -115,7 +115,6 @@ func (h *Host) idleLoop() {
 		}
 		h.mu.Lock()
 		phase, model, last := h.cluster.Phase, h.cluster.Model, h.lastUse
-		ctxSize, solo := h.lastCtx, h.lastSolo
 		if last.IsZero() || h.cluster.Since.After(last) {
 			last = h.cluster.Since
 		}
@@ -131,14 +130,24 @@ func (h *Host) idleLoop() {
 		if h.sessionStore().busy() {
 			continue
 		}
-		m := *model
-		// Resting is set first, so a message that arrives while it stops waits and loads it
-		// again instead of finding no model.
-		h.mu.Lock()
-		h.asleep, h.asleepCtx, h.asleepSolo = &m, ctxSize, solo
-		h.mu.Unlock()
-		h.Stop()
+		h.Sleep()
 	}
+}
+
+// Sleep frees the running model's memory while remembering it so the next message wakes it
+// automatically. Returns false if no model is currently running.
+func (h *Host) Sleep() bool {
+	h.mu.Lock()
+	if h.cluster.Phase != "running" || h.cluster.Model == nil {
+		h.mu.Unlock()
+		return false
+	}
+	m := *h.cluster.Model
+	h.asleep, h.asleepCtx, h.asleepSolo = &m, h.lastCtx, h.lastSolo
+	h.paused, h.pauseWhy = nil, ""
+	h.mu.Unlock()
+	h.Stop()
+	return true
 }
 
 // wake loads the model let go by idleLoop again and waits until it is ready. Of several

@@ -89,10 +89,12 @@ type Node struct {
 	LastSeen   time.Time `json:"lastSeen"`
 	// LinkMs is the average round trip to this computer over the last couple of minutes,
 	// jitter included. 0 until measured.
-	LinkMs     float64 `json:"linkMs"`
-	rtts       []float64
-	peer       *Peer
-	refreshing bool
+	LinkMs        float64 `json:"linkMs"`
+	LinkMode      string  `json:"linkMode,omitempty"` // direct | relay
+	DisconnectWhy string  `json:"disconnectWhy,omitempty"`
+	rtts          []float64
+	peer          *Peer
+	refreshing    bool
 }
 
 // Pending is a computer that asked to join and waits for a click.
@@ -111,19 +113,31 @@ type Step struct {
 	State string `json:"state"` // todo | doing | done | failed
 }
 
+type RuntimeSummary struct {
+	Ctx       int  `json:"ctx,omitempty"`
+	KVKeyQ8   bool `json:"kvKeyQ8,omitempty"`
+	KVValQ8   bool `json:"kvValQ8,omitempty"`
+	OpOffload bool `json:"opOffload,omitempty"`
+	MTP       bool `json:"mtp,omitempty"`
+	Vision    bool `json:"vision,omitempty"`
+	Stream    bool `json:"stream,omitempty"`
+	Magnitude bool `json:"magnitude,omitempty"`
+}
+
 // ClusterState is the running (or starting) model.
 type ClusterState struct {
-	Phase   string    `json:"phase"` // idle | starting | running | stopping | error
-	Model   *ModelRef `json:"model"`
-	Steps   []Step    `json:"steps"`
-	Plan    *Plan     `json:"plan"`
-	Error   string    `json:"error"`
-	Head    string    `json:"head"`
-	Since   time.Time `json:"since"`
-	TPS     float64   `json:"tps"`
-	PTPS    float64   `json:"ptps"`
-	Testing bool      `json:"testing"`
-	Reply   string    `json:"reply"`
+	Phase   string          `json:"phase"` // idle | starting | running | stopping | error
+	Model   *ModelRef       `json:"model"`
+	Steps   []Step          `json:"steps"`
+	Plan    *Plan           `json:"plan"`
+	Runtime *RuntimeSummary `json:"runtime,omitempty"`
+	Error   string          `json:"error"`
+	Head    string          `json:"head"`
+	Since   time.Time       `json:"since"`
+	TPS     float64         `json:"tps"`
+	PTPS    float64         `json:"ptps"`
+	Testing bool            `json:"testing"`
+	Reply   string          `json:"reply"`
 }
 
 // Host is the main computer.
@@ -429,9 +443,11 @@ func (h *Host) serveControl(c *tls.Conn, fp string, hello Hello) {
 		n.peer.Close()
 	}
 	n.peer, n.Online, n.LastSeen = peer, true, time.Now()
-	n.NoGPU, n.rtts, n.LinkMs = false, nil, 0
+	n.NoGPU, n.rtts, n.LinkMs, n.LinkMode, n.DisconnectWhy = false, nil, 0, "", ""
 	if n.Info.ID == "" {
-		n.Info = NodeInfo{ID: fp, Name: name, OS: hello.OS}
+		n.Info = NodeInfo{ID: fp, Name: name, OS: hello.OS, Version: hello.Version}
+	} else if hello.Version != "" {
+		n.Info.Version = hello.Version
 	}
 	h.mu.Unlock()
 	go h.refreshNode(fp)
@@ -440,6 +456,12 @@ func (h *Host) serveControl(c *tls.Conn, fp string, hello Hello) {
 	if n.peer == peer {
 		n.peer, n.Online = nil, false
 		n.Status = ""
+		n.LinkMode = ""
+		if time.Since(n.LastSeen) > 40*time.Second {
+			n.DisconnectWhy = "link went silent (network drop or machine asleep)"
+		} else {
+			n.DisconnectWhy = "connection closed"
+		}
 	}
 	h.mu.Unlock()
 }
@@ -790,11 +812,9 @@ func (h *Host) applyShare() {
 		MaxIdleConns:    4,
 		IdleConnTimeout: 30 * time.Second,
 	}
-	rp.FlushInterval = 50 * time.Millisecond
+	rp.FlushInterval = -1
 	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadGateway)
-		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: " + err.Error() + ". Start a model first."}})
+		writeOpenAIError(w, http.StatusBadGateway, "Potluck: "+err.Error()+". Start a model first.", "server_error", "model_unreachable")
 	}
 	// The chat address is for this computer only; other devices use the share address
 	// (netapi.go), on home-network and Tailscale addresses, with the key.
@@ -1131,9 +1151,17 @@ func (h *Host) planNodes() []PlanNode {
 	now := time.Now()
 	loaded := h.cluster.Phase == "running"
 	single := h.cfg != nil && h.cfg.Get().Single
+	ignoreThermal := h.cfg != nil && h.cfg.Get().IgnoreThermal
+	activeCount := 0
+	for _, n := range h.nodes {
+		if n.Online && n.Info.Limits.ActiveNow(now) {
+			activeCount++
+		}
+	}
 	var out []PlanNode
 	for id, n := range h.nodes {
-		n.Active = n.Online && n.Info.Limits.ActiveNow(now)
+		throttledSkip := !ignoreThermal && activeCount > 1 && n.Info.throttled() != ""
+		n.Active = n.Online && n.Info.Limits.ActiveNow(now) && !throttledSkip
 		held := n.Held
 		if !loaded {
 			held = 0 // nothing is in memory yet while a model is still starting
@@ -1385,32 +1413,6 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 	h.yielded = false
 	h.paused, h.pausedInfo, h.pauseWhy = nil, nil, "" // what runs now was chosen: no old model comes back
 	h.cluster = ClusterState{Phase: "starting", Model: &model, Since: time.Now()}
-	h.mu.Unlock()
-	waitStart(prev)
-	// Stop any old model and wait until its engines have exited, then read every computer's
-	// free memory afresh: planning on the last report would count the old model as still
-	// there (seen: a 23.5 GB model planned to read 34 GB from disk on a computer with 27 GB
-	// free). Also when nothing is known to run: an engine from before this Potluck restarted
-	// can still be there (seen 2026-11-27: Monolith planned with nothing to lend, so the
-	// conversation memory fell from 16,384 to 8,192 tokens). Helpers' engines are left alone.
-	h.stopAll()
-	if h.a != nil && h.a.dir != "" {
-		h.sessionStore().clearLastSlot()
-	}
-	if running {
-		h.mu.Lock()
-		h.vision = false
-		h.mu.Unlock()
-	}
-	h.mu.Lock()
-	if h.startGen != gen {
-		// Stopped (or replaced) while the old model was being stopped.
-		h.mu.Unlock()
-		cancel()
-		close(finished)
-		return errors.New("stopped")
-	}
-	h.cluster = ClusterState{Phase: "starting", Model: &model, Since: time.Now()}
 	h.guardWhy = ""
 	h.lastCtx, h.lastSolo, h.stale = ctxSize, solo, false
 	h.asleep, h.lastUse = nil, time.Now()
@@ -1418,6 +1420,28 @@ func (h *Host) Start(model ModelRef, ctxSize int, solo string) error {
 	h.cfg.Update(func(c *Config) { c.LastModel = &model })
 	go func() {
 		defer close(finished)
+		waitStart(prev)
+		// Stop any old model and wait until its engines have exited, then read every computer's
+		// free memory afresh: planning on the last report would count the old model as still
+		// there. Also when nothing is known to run: an engine from before this Potluck restarted
+		// can still be there. Helpers' engines are left alone.
+		h.stopAll()
+		if h.a != nil && h.a.dir != "" {
+			h.sessionStore().clearLastSlot()
+		}
+		if running {
+			h.mu.Lock()
+			h.vision = false
+			h.mu.Unlock()
+		}
+		h.mu.Lock()
+		if h.startGen != gen {
+			h.mu.Unlock()
+			cancel()
+			return
+		}
+		h.cluster = ClusterState{Phase: "starting", Model: &model, Since: time.Now()}
+		h.mu.Unlock()
 		err := h.start(ctx, model, ctxSize, solo)
 		h.mu.Lock()
 		if h.startGen != gen {
@@ -1821,6 +1845,18 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		done(err)
 		return err
 	}
+	h.mu.Lock()
+	h.cluster.Runtime = &RuntimeSummary{
+		Ctx:       req.Ctx,
+		KVKeyQ8:   req.KVKeyQ8,
+		KVValQ8:   req.KVValQ8,
+		OpOffload: req.OpOffload,
+		MTP:       req.MTP,
+		Vision:    req.Vision != nil,
+		Stream:    req.Stream,
+		Magnitude: req.Magnitude,
+	}
+	h.mu.Unlock()
 	deadline := time.Now().Add(3 * time.Hour)
 	var offlineSince time.Time
 	for {
@@ -1900,14 +1936,24 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 	_ = h.call(plan.Head, "status", nil, &st, 20*time.Second)
 	for _, p := range parts {
 		msg := "Holding its part of the model"
+		mode := ""
 		switch {
 		case p.isHead:
 			msg = "Running the model"
 		case st.Links[p.id] == "direct":
 			msg += " (linked straight to " + h.nodeName(plan.Head) + ")"
+			mode = "direct"
 		case st.Links[p.id] == "relay" && plan.Head != h.id.FP:
 			msg += " (reached through this computer: a direct link could not be made)"
+			mode = "relay"
+		case st.Links[p.id] == "relay":
+			mode = "relay"
 		}
+		h.mu.Lock()
+		if n := h.nodes[p.id]; n != nil {
+			n.LinkMode = mode
+		}
+		h.mu.Unlock()
 		h.setProgress(p.id, ProgressNote{Msg: msg})
 	}
 	return nil

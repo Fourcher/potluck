@@ -21,7 +21,11 @@ const COLORS = ["var(--c0)", "var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)",
 let S = null;                       // latest state from the app
 let tab = location.hash.slice(1) || "computers";
 let holdUntil = 0;                  // do not redraw while someone is dragging a slider or typing
-let store = { source: "hf", q: "", results: null, loading: false, error: "", files: {}, open: {} };
+let store = { source: "hf", q: "", filter: "all", sort: "recommended", results: null, loading: false, error: "", files: {}, open: {} };
+let lastCapKey = "";
+let lastRenderedHTML = "";
+const nodeLogs = {};
+const updatingNodes = {};
 let sheet = null;                   // plan preview
 let planSeq = 0;                    // monotonic request sequence for openPlan
 let kit = { drives: null, msg: "" };
@@ -51,11 +55,15 @@ function pedalWord(p) {
 // ---------- pieces shared by the main computer and helpers ----------
 
 function specs(i) {
-  const gpus = (i.gpus || []).map(g => esc(g.name) + (g.vramTotal && !g.unified ? " " + gb(g.vramTotal) : "") + (g.usable ? "" : " (not used yet)")).join(", ") || "none";
+  const gpus = (i.gpus || []).map(g => {
+    const vram = g.vramTotal && !g.unified ? (g.vramFree ? ` (${gb(g.vramFree)} / ${gb(g.vramTotal)} free)` : " " + gb(g.vramTotal)) : "";
+    return esc(g.name) + vram + (g.usable ? "" : " (not used yet)");
+  }).join(", ") || "none";
+  const ramPct = i.ramTotal > 0 && i.ramAvail >= 0 ? Math.min(100, Math.max(0, Math.round((i.ramTotal - i.ramAvail) * 100 / i.ramTotal))) : -1;
   return `<ul class="specs">
     <li><b>${esc(i.osName || i.os)}</b></li>
     <li>${esc(i.cpu || "")}${i.cores ? " · " + i.cores + " cores" : ""}</li>
-    <li>Memory <b>${gb(i.ramTotal)}</b>${i.ramAvail ? " · " + gb(i.ramAvail) + " free now" : ""}</li>
+    <li>Memory <b>${gb(i.ramTotal)}</b>${i.ramAvail ? " · " + gb(i.ramAvail) + " free now" : ""}${ramPct >= 0 ? `<div class="mini-bar" title="RAM ${ramPct}% in use"><i style="width:${ramPct}%"></i></div>` : ""}</li>
     <li>Graphics: ${gpus}</li>
     <li>Disk free: ${gb(i.diskFree)}</li></ul>`;
 }
@@ -214,22 +222,29 @@ function activeCeilings() {
 function nodeCard(n) {
   const i = n.info, L = i.limits || {};
   const badge = n.role === "head" ? `<span class="badge ok">Runs the model</span>` : n.role === "worker" ? `<span class="badge ok">Holds part of the model</span>` : "";
-  const lend = !n.online ? `<span class="muted">${esc(lastSeen(n.lastSeen))}</span>` : !n.active ? `<span class="muted">${L.enabled ? "Resting (outside its hours)" : "Not lending"}</span>` : `Lends <b>${gb(n.offer)}</b> of memory, ${Math.max(1, Math.round((i.perfThreads || i.cores || 1) * (L.pedal || 0) / 100))} of ${i.perfThreads || i.cores || "?"} ${i.perfThreads ? "fast-core threads" : "cores"}`;
+  const linkBadge = !n.isMain && n.online && n.linkMs > 0 ? `<span class="badge ${n.linkMs > 30 ? "warn" : ""}" title="Round-trip latency">${Math.round(n.linkMs)} ms${n.linkMode ? " · " + (n.linkMode === "direct" ? "Direct" : "Relayed") : ""}</span>` : "";
+  const lend = !n.online ? `<span class="muted">${esc(lastSeen(n.lastSeen))}${n.disconnectWhy ? " (" + esc(n.disconnectWhy) + ")" : ""}</span>` : !n.active ? `<span class="muted">${L.enabled ? "Resting (outside its hours)" : "Not lending"}</span>` : `Lends <b>${gb(n.offer)}</b> of memory, ${Math.max(1, Math.round((i.perfThreads || i.cores || 1) * (L.pedal || 0) / 100))} of ${i.perfThreads || i.cores || "?"} ${i.perfThreads ? "fast-core threads" : "cores"}`;
   const ver = i.version ? `<div class="small muted" style="margin-top:4px">Potluck ${esc(i.version)}</div>` : "";
-  const old = !n.isMain && i.version && S.version && i.version !== S.version ? `<div class="note small">This computer has Potluck ${esc(i.version)} and the main computer has ${esc(S.version)}. Update Potluck on ${esc(i.name)} so the two work well together.</div>` : "";
+  const updating = !!updatingNodes[i.id];
+  const old = !n.isMain && n.online && i.version && S.version && i.version !== S.version ? `<div class="note small">This computer has Potluck ${esc(i.version)} and the main computer has ${esc(S.version)}. <button class="btn sm" data-a="updatenode" data-id="${esc(i.id)}" ${updating ? "disabled" : ""} style="margin-left:6px">${updating ? "Updating…" : "Update " + esc(i.name)}</button></div>` : "";
   const slow = !n.isMain && n.online && n.linkMs > 30 ? `<div class="note small">Slow connection to this computer: about ${Math.round(n.linkMs)} ms per round trip. A network cable, or a spot nearer the router, would speed it up.</div>` : "";
+  const noGPU = n.online && n.noGPU ? `<div class="note small">Graphics card not used on this node (running on CPU/RAM).</div>` : "";
   const therm = i.speedLimit > 0 && i.speedLimit < 60 ? `<div class="note small">System thermal speed limit: ${i.speedLimit}%${L.ignoreThermal || S.main.ignoreThermal ? " (override active)" : " (work paused unless overridden)"}</div>` : "";
   const ceil = (S.main.ceilings || {})[i.id];
   const ceilNote = ceil && Date.parse(ceil.until) > Date.now() ? `<div class="note small">Memory guard ceiling: capped at ${gb(ceil.bytes)} until ${new Date(ceil.until).toLocaleTimeString()}. <button class="link" data-a="clearceilings" data-id="${esc(i.id)}">Clear</button></div>` : "";
+  const nlog = nodeLogs[i.id];
+  const logBox = nlog && nlog.open ? `<div style="margin-top:8px"><pre class="log">${esc(nlog.loading ? "Loading log…" : (nlog.text || "(No engine log yet)"))}</pre></div>` : "";
   return `<div class="card ${n.online ? "" : "off"}" data-node="${esc(i.id)}">
     <div class="row spread"><div class="row"><span class="dot ${n.online ? "on" : ""}" title="${n.online ? "Connected" : "Not connected"}"></span><h3>${esc(i.name)}</h3></div>
-      <div class="row">${n.isMain ? `<span class="badge main">Main computer</span>` : ""}${badge}</div></div>
+      <div class="row">${linkBadge}${n.isMain ? `<span class="badge main">Main computer</span>` : ""}${badge}</div></div>
     ${specs(i)}
-    ${ver}<div class="lend">${lend}</div>${old}${slow}${therm}${ceilNote}${profileLine(n)}
+    ${ver}<div class="lend">${lend}</div>${old}${slow}${noGPU}${therm}${ceilNote}${profileLine(n)}
     ${limitsUI(i.id, L, n.isMain)}
     ${progress(n.status, n.done, n.total, n.info.id)}
     ${n.prepareErr ? `<div class="err small">Its AI engine could not be set up: ${esc(n.prepareErr)}. Potluck tries again by itself, waiting longer each time.</div>` : ""}
+    ${logBox}
     <div class="row small" style="margin-top:6px"><button class="link" data-a="rename" data-id="${esc(i.id)}" data-name="${esc(i.name)}">Rename</button>
+      ${n.online ? `<button class="link" data-a="nodelog" data-id="${esc(i.id)}">${nlog && nlog.open ? "Hide log" : "Logs"}</button>` : ""}
       ${n.isMain ? "" : `<button class="link" data-a="forget" data-id="${esc(i.id)}" data-name="${esc(i.name)}">Remove</button>`}</div>
   </div>`;
 }
@@ -245,7 +260,10 @@ function lastSeen(t) {
 
 function viewComputers() {
   const m = S.main, ready = m.nodes.filter(n => n.active).length;
-  const pend = m.pending.map(p => `<div class="banner"><div class="row spread">
+  const outdated = m.nodes.filter(n => !n.isMain && n.online && n.info.version && S.version && n.info.version !== S.version);
+  const outdatedBanner = outdated.length ? `<div class="banner"><div class="row spread"><div><b>${outdated.length} helper${outdated.length > 1 ? "s are" : " is"} running an older Potluck version</b> (${outdated.map(n => esc(n.info.name + " " + n.info.version)).join(", ")}).</div>
+      <button class="btn" data-a="updateall" ${updatingNodes._all ? "disabled" : ""}>${updatingNodes._all ? "Updating…" : "Update all helpers"}</button></div></div>` : "";
+  const pend = outdatedBanner + m.pending.map(p => `<div class="banner"><div class="row spread">
       <div><b>${esc(p.name)}</b> (${esc({ darwin: "Mac", windows: "Windows", linux: "Linux" }[p.os] || p.os)}) wants to join. Its screen should show <span class="code">${esc(p.code)}</span></div>
       <div class="row"><button class="btn" data-a="pending" data-id="${esc(p.id)}" data-ok="1">Add it</button>
       <button class="btn ghost" data-a="pending" data-id="${esc(p.id)}" data-ok="">Not mine</button></div></div></div>`).join("");
@@ -429,9 +447,29 @@ function modelCard(mod) {
       <button class="btn sm ghost" data-a="files" data-repo="${esc(mod.repo)}">${open ? "Hide sizes" : files ? `All ${files.length} sizes` : "Show sizes"}</button></div></div>${rows}</div>`;
 }
 
+function filterAndSortModels(list) {
+  let out = (list || []).slice();
+  const flt = store.filter || "all";
+  if (flt !== "all") {
+    out = out.filter(mod => {
+      const files = store.files[mod.repo] || mod.files || [];
+      if (flt === "one") return files.some(f => f.verdict === "one");
+      if (flt === "pool") return files.some(f => f.verdict === "pool");
+      if (flt === "fits") return files.some(f => f.verdict === "one" || f.verdict === "pool" || f.verdict === "stream");
+      const tags = (mod.goodFor || []).map(x => String(x).toLowerCase());
+      return tags.some(t => t.includes(flt)) || String(mod.repo || "").toLowerCase().includes(flt) || String(mod.blurb || "").toLowerCase().includes(flt);
+    });
+  }
+  if (store.sort === "downloads") out.sort((a, b) => (b.downloads || 0) - (a.downloads || 0));
+  else if (store.sort === "newest") out.sort((a, b) => String(b.created || "").localeCompare(String(a.created || "")));
+  return out;
+}
+
 // The starting shelf comes in sections (from the daily catalog); search results don't.
 function shelf(list) {
-  if (!list.some(m => m.section)) return list.map(modelCard).join("");
+  const filtered = filterAndSortModels(list);
+  if (!filtered.length) return "";
+  if (store.sort !== "recommended" || !filtered.some(m => m.section)) return filtered.map(modelCard).join("");
   const parts = [
     ["pick", "Our picks", "Chosen for quality and how well they run at home. Every size is checked against your computers."],
     ["trending", "Trending on Hugging Face", "What people are downloading right now. Open one to see which sizes fit."],
@@ -439,7 +477,7 @@ function shelf(list) {
     ["popular", "Most downloaded", "The most downloaded models of all time."],
   ];
   return parts.map(([key, title, note]) => {
-    const ms = list.filter(m => m.section === key);
+    const ms = filtered.filter(m => m.section === key);
     return ms.length ? `<h3 style="margin-top:22px">${title}</h3><p class="muted small">${note}</p>${ms.map(modelCard).join("")}` : "";
   }).join("");
 }
@@ -503,6 +541,14 @@ function viewModels() {
       <input type="search" id="q" placeholder="Search models, e.g. qwen 27b" value="${esc(store.q)}" aria-label="Search models">
       <button class="btn" data-a="search">Search</button>
     </div>
+    ${pf ? "" : `<div class="row small filter-bar" style="margin:10px 0;gap:6px;flex-wrap:wrap">
+      ${[["all", "All"], ["fits", "Fits cluster"], ["one", "Fits 1 computer"], ["pool", "Pooled"], ["coding", "Coding"], ["vision", "Vision"], ["reasoning", "Reasoning"]].map(([k, lbl]) => `<button class="btn sm ${store.filter === k ? "" : "ghost"}" data-a="modelfilter" data-f="${k}">${lbl}</button>`).join("")}
+      <select data-modelsort aria-label="Sort models" style="margin-left:auto">
+        <option value="recommended" ${store.sort === "recommended" ? "selected" : ""}>Sort: Recommended</option>
+        <option value="downloads" ${store.sort === "downloads" ? "selected" : ""}>Sort: Most downloaded</option>
+        <option value="newest" ${store.sort === "newest" ? "selected" : ""}>Sort: Newest</option>
+      </select>
+    </div>`}
     ${pf ? `<div class="note">PirateFace lists community torrents of Hugging Face models, for when Hugging Face is unreachable. Every result is checked against your computers. Click Download to fetch directly via web-seed or an installed BitTorrent CLI (aria2c, transmission-cli, or webtorrent), or copy the magnet link for your own torrent app.</div>` : ""}
     ${store.error ? `<div class="err">${esc(store.error)}</div>` : ""}
     ${store.loading ? `<p class="muted">Searching…</p>` : shelf(store.results || []) || `<p class="muted">Nothing found.</p>`}
@@ -530,7 +576,7 @@ function diskView() {
         <span class="row"><button class="btn sm" data-a="planlocal" data-node="${esc(id)}" data-file="${esc(f.file)}">Set up</button>
         <button class="btn sm quiet" data-a="forgetfound" data-node="${esc(id)}" data-file="${esc(f.file)}">Remove from list</button></span></div>`;
       return `<div class="file"><span class="q">${esc(f.file.replace(/\.gguf$/, ""))}</span><span>${gb(f.size)}</span>
-        <span class="n muted small">${f.complete ? (f.addOn ? "A model's helper file (image add-on or similar)" : later ? "Part of a model that comes in several files" : "On " + esc(n.info.name)) : "Unfinished download"}${sum ? `<br>SHA-256: <span style="user-select:all;overflow-wrap:anywhere">${esc(sum)}</span>` : ""}</span>
+        <span class="n muted small">${f.complete ? (f.addOn ? "A model's helper file (image add-on or similar)" : later ? "Part of a model that comes in several files" : "On " + esc(n.info.name)) : (f.doneBytes > 0 && f.size > 0 ? `Unfinished download · ${Math.min(99, Math.round(f.doneBytes * 100 / f.size))}% (${gb(f.doneBytes)} of ${gb(f.size)})` : "Unfinished download")}${sum ? `<br>SHA-256: <span style="user-select:all;overflow-wrap:anywhere">${esc(sum)}</span>` : ""}</span>
         <span class="row">${f.complete && !later && !f.addOn ? `<button class="btn sm" data-a="planlocal" data-node="${esc(id)}" data-file="${esc(f.file)}">Set up</button>` : ""}
         ${f.complete ? `<button class="btn sm quiet" data-a="checksum" data-node="${esc(id)}" data-file="${esc(f.file)}">${sum === "…" ? "Working…" : "Checksum"}</button>` : ""}
         <button class="btn sm quiet" data-a="delmodel" data-node="${esc(id)}" data-file="${esc(f.file)}" data-name="${esc(n.info.name)}">Delete</button></span></div>`;
@@ -776,7 +822,8 @@ function viewRunMain() {
     }
     return `<h1>Nothing is running</h1><p class="muted">Pick a model and Potluck spreads it over your computers.</p>
       <p style="margin-top:14px"><button class="btn" data-a="tab" data-tab="models">Choose a model</button>
-      ${m.lastModel ? ` <button class="btn ghost" data-a="again">Run ${esc(m.lastModel.title || m.lastModel.file)} again</button>` : ""}</p>`;
+      ${m.lastModel ? ` <button class="btn ghost" data-a="again">Run ${esc(m.lastModel.title || m.lastModel.file)} again</button>` : ""}
+      <button class="btn quiet" data-a="quick" ${quick.busy ? "disabled" : ""}>${quick.busy ? "Starting…" : "Pick best model for this cluster"}</button></p>`;
   }
   const title = c.model ? esc(c.model.title || c.model.file) : "Model";
   const steps = `<ul class="steps">${(c.steps || []).map(s => `<li class="${esc(s.state)}">${esc(s.text)}</li>`).join("")}</ul>`;
@@ -792,16 +839,26 @@ function viewRunMain() {
       ${logText.trim() ? `<details><summary class="small muted">Technical details</summary><pre class="log">${esc(logText.slice(-3500))}</pre></details>` : ""}
       <p style="margin-top:16px"><button class="btn" data-a="again">Try again</button> <button class="btn ghost" data-a="stop">Dismiss</button></p>`;
   }
-  const p = c.plan || {};
+  const p = c.plan || {}, rt = c.runtime || {}, q = m.queue || {};
   const pHead = esc(headName(p));
+  const rtChips = [];
+  if (rt.ctx || m.lastCtx) rtChips.push(`${Math.round((rt.ctx || m.lastCtx) / 1024)}k ctx`);
+  if (rt.kvKeyQ8 || rt.kvValQ8) rtChips.push("KV8");
+  if (rt.opOffload) rtChips.push("OpOffload");
+  if (rt.mtp) rtChips.push("MTP");
+  if (rt.vision) rtChips.push("Vision");
+  if (rt.stream) rtChips.push("InferSSD");
+  if (rt.magnitude) rtChips.push("Magnitude");
+  const qBadge = q.active || q.waiting ? `<span class="badge ${q.waiting ? "warn" : "ok"}">${q.active || 0} active${q.waiting ? `, ${q.waiting} waiting` : ""}</span>` : "";
   return `<div class="row spread"><div><h1>${title} is running</h1>
-      <p class="muted">${p.magnitude ? `Running on ${pHead} with Magnitude.` : p.stream ? `Running on ${pHead}, streaming from its disk with InferSSD.` : p.solo ? `Running on ${pHead} alone${p.overflow > 0 ? `, reading about ${gb(p.overflow)} of it from disk as needed` : ""}.` : p.needsPool ? `Too big for the memory of any one of your computers. Pooled across ${p.machines}.` : `Running on ${p.machines || 1} ${p.machines > 1 ? "computers" : "computer"}.`}</p></div>
-      <div class="row"><a class="btn" href="${esc(m.chatURL)}" target="_blank" rel="noopener">Open chat</a><button class="btn ghost" data-a="stop">Stop</button></div></div>
+      <p class="muted">${p.magnitude ? `Running on ${pHead} with Magnitude.` : p.stream ? `Running on ${pHead}, streaming from its disk with InferSSD.` : p.solo ? `Running on ${pHead} alone${p.overflow > 0 ? `, reading about ${gb(p.overflow)} of it from disk as needed` : ""}.` : p.needsPool ? `Too big for the memory of any one of your computers. Pooled across ${p.machines}.` : `Running on ${p.machines || 1} ${p.machines > 1 ? "computers" : "computer"}.`}</p>
+      ${rtChips.length || qBadge ? `<div class="row small" style="margin-top:6px;gap:6px;flex-wrap:wrap">${rtChips.map(x => `<span class="badge">${esc(x)}</span>`).join("")}${qBadge}</div>` : ""}</div>
+      <div class="row"><a class="btn" href="${esc(m.chatURL)}" target="_blank" rel="noopener">Open chat</a><button class="btn quiet" data-a="sleep" title="Free memory now; auto-wakes on next message">Sleep</button><button class="btn ghost" data-a="stop">Stop</button><button class="btn ghost" data-a="yieldall" title="Unload main model, crew, and helper across all nodes">Yield all</button></div></div>
     ${m.stale ? `<div class="banner"><div class="row spread"><div>A pedal changed on a computer that is part of this model. It takes effect when the model is laid out again.</div><button class="btn" data-a="again">Apply now</button></div></div>` : ""}
     ${planBar(p)}
     <div class="grid" style="margin-top:18px">
       <div class="card speed"><h3>Speed</h3>
-        ${c.tps ? `<p><b>${c.tps.toFixed(1)}</b> words a second</p><p class="muted small">Measured on a short question. People read roughly 5 words a second.</p>` : `<p class="muted">Not measured yet.</p>`}
+        ${c.tps ? `<p><b>${c.tps.toFixed(1)}</b> tokens/s</p><p class="muted small">Measured on a short question. People read roughly 6 to 7 tokens/s.</p>` : `<p class="muted">Not measured yet.</p>`}
         <p><button class="btn quiet sm" data-a="test" ${c.testing ? "disabled" : ""}>${c.testing ? "Measuring…" : "Measure speed"}</button></p>
         ${c.reply ? `<p class="small muted" style="margin-top:8px">"${esc(c.reply.slice(0, 360))}"</p>` : ""}</div>
       <div class="card"><h3>Use it from other apps and devices</h3>
@@ -840,12 +897,25 @@ function aiCard() {
 
 function busy() {
   if (Date.now() < holdUntil) return true;
+  const sel = window.getSelection && window.getSelection();
+  if (sel && sel.toString().length > 0) {
+    const node = sel.anchorNode && (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement);
+    if (node && node.closest && node.closest("#app")) return true;
+  }
   const a = document.activeElement;
   return a && a.closest("#app") && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.type !== "checkbox";
 }
 
 function draw(force) {
   if (!S) return;
+  if (S.main) {
+    const capKey = `${S.main.totalOffer}|${S.main.biggestOffer}|${(S.main.nodes || []).filter(n => n.active).length}`;
+    if (lastCapKey && capKey !== lastCapKey) {
+      store.files = {};
+      quick.choice = undefined;
+    }
+    lastCapKey = capKey;
+  }
   const tabs = $("#tabs"), pill = $("#pill");
   tabs.hidden = !S.main; pill.hidden = !S.main && !S.helper;
   const askBtn = $(".ask-btn");
@@ -872,7 +942,10 @@ function draw(force) {
   const where = (S.main && S.main.dataDir) || (S.helper && S.helper.dataDir) || "";
   html += `<footer class="muted small">Potluck ${esc(S.version)}${where ? ` · everything it stores is in ${esc(where)}` : ""} · <button class="link" data-a="quit">Quit Potluck</button></footer>`;
   if (!force && busy()) return;
+  if (!force && html === lastRenderedHTML) return;
+  lastRenderedHTML = html;
   const app = $("#app"), y = window.scrollY;
+  const logScrolls = [...app.querySelectorAll("pre.log")].map(el => el.scrollTop);
   const openDetails = new Set();
   app.querySelectorAll("details[open]").forEach(d => {
     const key = d.dataset.pushadv !== undefined ? "pushadv" : (d.querySelector("summary") ? d.querySelector("summary").textContent.trim().slice(0, 80) : "");
@@ -885,6 +958,7 @@ function draw(force) {
       if (key && openDetails.has(key)) d.open = true;
     });
   }
+  app.querySelectorAll("pre.log").forEach((el, idx) => { if (logScrolls[idx]) el.scrollTop = logScrolls[idx]; });
   window.scrollTo(0, y);
 }
 
@@ -965,6 +1039,35 @@ const actions = {
     act(() => api("/api/ceilings", { action: "clear", id }).then(() => toast(id ? "Memory ceiling cleared." : "All memory ceilings cleared.")));
   },
   stop() { logText = ""; act(() => api("/api/stop", {})); },
+  sleep() { logText = ""; act(() => api("/api/sleep", {}).then(() => toast("Model resting. Memory is free and it wakes on your next message."))); },
+  yieldall() { if (confirm("Yield all compute? Unloads the main model, crew, and helper across all nodes.")) act(() => api("/api/yield", {}).then(() => toast("All compute yielded."))); },
+  updatenode(t) {
+    const id = t.dataset.id; updatingNodes[id] = true; draw(true);
+    api("/api/update_node", { id }).then(r => {
+      const res = (r.results || {})[id];
+      if (res && res.error) toast("Update failed: " + res.error);
+      else toast("Update triggered on " + (res && res.name || "helper") + ". It will reconnect shortly.");
+    }).catch(e => toast(e.message)).finally(() => { delete updatingNodes[id]; draw(true); });
+  },
+  updateall() {
+    updatingNodes._all = true; draw(true);
+    api("/api/update_node", { all: true }).then(r => {
+      const entries = Object.values(r.results || {});
+      const errs = entries.filter(x => x.error);
+      if (errs.length) toast(errs.map(x => `${x.name}: ${x.error}`).join("; "));
+      else toast(`Triggered update on ${entries.length} helper(s).`);
+    }).catch(e => toast(e.message)).finally(() => { delete updatingNodes._all; draw(true); });
+  },
+  nodelog(t) {
+    const id = t.dataset.id, cur = nodeLogs[id] || { open: false, text: "", loading: false };
+    if (cur.open) { cur.open = false; nodeLogs[id] = cur; return draw(true); }
+    nodeLogs[id] = { open: true, text: cur.text, loading: true }; draw(true);
+    api("/api/log?node=" + encodeURIComponent(id)).then(r => {
+      nodeLogs[id] = { open: true, text: (r.log || r.headLog || r.workerLog || "").slice(-4000), loading: false };
+      draw(true);
+    }).catch(e => { nodeLogs[id] = { open: true, text: "Error loading log: " + e.message, loading: false }; draw(true); });
+  },
+  modelfilter(t) { store.filter = t.dataset.f || "all"; draw(true); },
   test() { act(() => api("/api/test", {})); },
   planlocal(t) { openPlan({ source: "local", node: t.dataset.node, file: t.dataset.file }); },
   phonepair() { phones.error = ""; api("/api/phones", { action: "pair" }).then(r => { phones.code = r; phones.step = phones.list && phones.list.some(p => !p.pairing) ? "pair" : "app"; loadPhones(true); }).catch(e => { phones.error = e.message; draw(true); }); },
@@ -1095,6 +1198,7 @@ document.addEventListener("input", e => {
   if (e.target.matches("[data-c=pedal]")) { const b = $("[data-pedal]", e.target.closest(".limits")); b.textContent = `${e.target.value}% · ${pedalWord(+e.target.value)}`; }
 });
 document.addEventListener("change", e => {
+  if (e.target.matches("[data-modelsort]")) { store.sort = e.target.value; holdUntil = 0; return draw(true); }
   if (e.target.matches("[data-share]")) { const on = e.target.checked; holdUntil = 0; return act(() => api("/api/share", { on })); }
   if (e.target.matches("[data-phoneowner]")) {
     const id = e.target.dataset.phoneowner, fullOwner = e.target.checked;

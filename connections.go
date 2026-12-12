@@ -189,20 +189,43 @@ func (h *Host) mergedModels(w http.ResponseWriter, r *http.Request, api http.Han
 		_ = json.Unmarshal(rec.Body.Bytes(), &list)
 	}
 	list.Object = "list"
+	if list.Data == nil {
+		list.Data = []map[string]any{}
+	}
 	h.mu.Lock()
-	ctx := h.lastCtx
+	ctx, vision, phase, asleep, asleepCtx := h.lastCtx, h.vision, h.cluster.Phase, h.asleep, h.asleepCtx
 	h.mu.Unlock()
 	for _, m := range list.Data {
 		if ctx > 0 {
 			m["context_length"] = ctx
 		}
+		if vision {
+			m["vision"] = true
+		}
+	}
+	// If the model is resting (idle-unloaded), still advertise it so external OpenAI/Anthropic
+	// clients (Open WebUI, Cursor, Claude Code) see it and send a POST that wakes it up.
+	if len(list.Data) == 0 && phase == "idle" && asleep != nil {
+		id := asleep.File
+		if id == "" {
+			id = asleep.Title
+		}
+		entry := map[string]any{"id": id, "object": "model", "owned_by": "potluck", "status": "resting"}
+		if asleepCtx > 0 {
+			entry["context_length"] = asleepCtx
+		}
+		list.Data = append(list.Data, entry)
 	}
 	more := h.crewChatModels()
 	if !shared {
 		more = append(more, h.connChatModels()...)
 	}
 	for _, m := range more {
-		list.Data = append(list.Data, map[string]any{"id": m.File, "object": "model", "owned_by": m.NodeName})
+		entry := map[string]any{"id": m.File, "object": "model", "owned_by": m.NodeName}
+		if m.Ctx > 0 {
+			entry["context_length"] = m.Ctx
+		}
+		list.Data = append(list.Data, entry)
 	}
 	writeJSON(w, list)
 }
@@ -225,7 +248,7 @@ func (h *Host) connChatModels() []chatModel {
 func connPathAllowed(p string) (string, bool) {
 	clean := path.Clean("/" + p)
 	switch clean {
-	case "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models", "/v1/responses":
+	case "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models", "/v1/responses", "/v1/messages":
 		return clean, true
 	}
 	return "", false
@@ -252,20 +275,16 @@ func (h *Host) connRoute(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if !pathOK {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":{"message":"Unsupported endpoint for external model connection."}}`))
+		writeOpenAIError(w, http.StatusBadRequest, "Unsupported endpoint for external model connection.", "invalid_request_error", "unsupported_endpoint")
 		return true
 	}
 	if isShared(r) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"error":{"message":"Models from your other AI setups can only be used on the computer running Potluck."}}`))
+		writeOpenAIError(w, http.StatusForbidden, "Models from your other AI setups can only be used on the computer running Potluck.", "invalid_request_error", "forbidden")
 		return true
 	}
 	id, model, hasColon := strings.Cut(rest, ":")
 	if !hasColon || id == "" || strings.TrimSpace(model) == "" {
-		fail(w, errors.New("invalid external model name"))
+		writeOpenAIError(w, http.StatusBadRequest, "invalid external model name", "invalid_request_error", "invalid_model")
 		return true
 	}
 	var conn *AIConnection
@@ -276,12 +295,12 @@ func (h *Host) connRoute(w http.ResponseWriter, r *http.Request) bool {
 		}
 	}
 	if conn == nil {
-		fail(w, errors.New("that connection was removed"))
+		writeOpenAIError(w, http.StatusNotFound, "that connection was removed", "invalid_request_error", "connection_not_found")
 		return true
 	}
 	var body map[string]any
 	if json.Unmarshal(raw, &body) != nil {
-		fail(w, errors.New("could not read the request"))
+		writeOpenAIError(w, http.StatusBadRequest, "could not read the request", "invalid_request_error", "invalid_json")
 		return true
 	}
 	body["model"] = model
@@ -303,11 +322,9 @@ func (h *Host) connRoute(w http.ResponseWriter, r *http.Request) bool {
 			pr.Out.Body = io.NopCloser(bytes.NewReader(out))
 			pr.Out.ContentLength = int64(len(out))
 		},
-		FlushInterval: 50 * time.Millisecond,
+		FlushInterval: -1,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadGateway)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck could not reach " + conn.Name + ": " + err.Error()}})
+			writeOpenAIError(w, http.StatusBadGateway, "Potluck could not reach "+conn.Name+": "+err.Error(), "server_error", "upstream_error")
 		},
 	}
 	rp.ServeHTTP(w, r)

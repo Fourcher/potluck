@@ -315,7 +315,7 @@ func (h *Host) helperReserveLocked(node string) int64 {
 // helperRoute passes a chat request for a crew member to its engine, and one for the
 // "potluck-helper" model to the helper's engine (never for a shared device or phone).
 func (h *Host) helperRoute(w http.ResponseWriter, r *http.Request, shared bool) bool {
-	if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+	if r.Method != http.MethodPost || (r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/messages") {
 		return false
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
@@ -373,14 +373,12 @@ func (h *Host) proxyAux(w http.ResponseWriter, r *http.Request, node, target str
 	defer tr.CloseIdleConnections()
 	rp := httputil.NewSingleHostReverseProxy(u)
 	rp.Transport = tr
-	rp.FlushInterval = 50 * time.Millisecond
+	rp.FlushInterval = -1
 	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
 		if onFail != nil {
 			onFail()
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadGateway)
-		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Could not reach that model: " + err.Error()}})
+		writeOpenAIError(w, http.StatusBadGateway, "Could not reach that model: "+err.Error(), "server_error", "aux_unreachable")
 	}
 	rp.ServeHTTP(w, r)
 }

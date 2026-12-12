@@ -661,8 +661,9 @@ func (app *App) serveUI() error {
 			return map[string]any{"phones": h.Phones(), "push": push}, nil
 		}
 		var in struct {
-			Action    string `json:"action"` // pair | stop | forget | access | push | test
+			Action    string `json:"action"` // pair | stop | forget | access | rename | push | test
 			ID        string `json:"id"`
+			Name      string `json:"name"`
 			FullOwner bool   `json:"fullOwner"`
 			PushConfig
 		}
@@ -700,6 +701,11 @@ func (app *App) serveUI() error {
 				return nil, err
 			}
 			return map[string]any{"ok": true, "fullOwner": in.FullOwner}, nil
+		case "rename":
+			if err := h.RenamePhone(in.ID, in.Name); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "name": strings.TrimSpace(in.Name)}, nil
 		default:
 			return nil, errors.New("unknown action")
 		}
@@ -931,6 +937,67 @@ func (app *App) serveUI() error {
 		return nil, nil
 	})
 
+	apiPost("/api/sleep", func(r *http.Request) (any, error) {
+		h, err := needMain()
+		if err != nil {
+			return nil, err
+		}
+		var in struct {
+			Sync bool `json:"sync"`
+		}
+		_ = body(r, &in)
+		if in.Sync {
+			return map[string]bool{"slept": h.Sleep()}, nil
+		}
+		go h.Sleep()
+		return map[string]bool{"ok": true}, nil
+	})
+
+	apiPost("/api/update_node", func(r *http.Request) (any, error) {
+		h, err := needMain()
+		if err != nil {
+			return nil, err
+		}
+		var in struct {
+			ID    string `json:"id"`
+			All   bool   `json:"all"`
+			Force bool   `json:"force"`
+		}
+		if err := body(r, &in); err != nil {
+			return nil, err
+		}
+		var targets []Node
+		h.mu.Lock()
+		for _, n := range h.nodes {
+			if !n.Online || n.IsMain {
+				continue
+			}
+			if in.All || n.Info.ID == in.ID {
+				targets = append(targets, *n)
+			}
+		}
+		h.mu.Unlock()
+		if len(targets) == 0 {
+			return nil, errors.New("no matching online helper to update")
+		}
+		results := map[string]any{}
+		for _, n := range targets {
+			ver, dlURL, sha, err := fetchLatestReleaseAsset(r.Context(), n.Info.OS, n.Info.Arch)
+			if err != nil {
+				results[n.Info.ID] = map[string]any{"name": n.Info.Name, "error": err.Error()}
+				continue
+			}
+			var res SelfUpdateResult
+			err = h.call(n.Info.ID, "self_update", SelfUpdateReq{Version: ver, URL: dlURL, SHA256: sha, Force: in.Force}, &res, 5*time.Minute)
+			if err != nil {
+				results[n.Info.ID] = map[string]any{"name": n.Info.Name, "error": err.Error()}
+			} else {
+				results[n.Info.ID] = map[string]any{"name": n.Info.Name, "result": res}
+			}
+		}
+		return map[string]any{"results": results}, nil
+	})
+
 	api("/api/bench", func(r *http.Request) (any, error) {
 		h, err := needMain()
 		if err != nil {
@@ -1069,6 +1136,7 @@ func (app *App) serveUI() error {
 
 	api("/api/log", func(r *http.Request) (any, error) {
 		var st AgentStatus
+		kind := r.URL.Query().Get("kind")
 		if app.host != nil {
 			id := r.URL.Query().Get("node")
 			if id == "" {
@@ -1077,7 +1145,7 @@ func (app *App) serveUI() error {
 				app.host.mu.Unlock()
 			}
 			if id == "" {
-				return map[string]string{"log": ""}, nil
+				return map[string]string{"log": "", "headLog": "", "workerLog": ""}, nil
 			}
 			if err := app.host.call(id, "status", nil, &st, 20*time.Second); err != nil {
 				return nil, err
@@ -1085,7 +1153,11 @@ func (app *App) serveUI() error {
 		} else {
 			st = app.agent.Status()
 		}
-		return map[string]string{"log": st.HeadLog}, nil
+		logText := st.HeadLog
+		if kind == "worker" || (kind == "" && logText == "" && st.WorkerLog != "") {
+			logText = st.WorkerLog
+		}
+		return map[string]string{"log": logText, "headLog": st.HeadLog, "workerLog": st.WorkerLog}, nil
 	})
 
 	srv := &http.Server{Addr: "127.0.0.1:" + strconv.Itoa(portUI), Handler: mux, ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 120 * time.Second}
@@ -1156,7 +1228,7 @@ func (app *App) state() map[string]any {
 			}
 		}
 		out["main"] = map[string]any{
-			"nodes": nodes, "pending": pend, "cluster": cl, "joinURL": join, "addrs": ips,
+			"nodes": nodes, "pending": pend, "cluster": cl, "queue": h.modelQueue().Snapshot(), "joinURL": join, "addrs": ips,
 			"headChoice": c.HeadChoice, "chatURL": "http://127.0.0.1:" + strconv.Itoa(portChat),
 			"totalOffer": total, "biggestOffer": biggest, "lastModel": c.LastModel, "firewall": app.firewall(), "profiles": c.Profiles, "measured": c.Measured,
 			"shareChat": c.ShareChat, "sharedURL": shared, "shareURLs": shareURLs, "shareKey": shareKey, "dataDir": app.dir, "pauseWhy": pauseWhy, "stale": stale,

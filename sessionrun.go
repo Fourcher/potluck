@@ -69,17 +69,18 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 		s.mu.Lock()
 		s.cancel = nil
 		status := s.Status
-		s.mu.Unlock()
-		if ctx.Err() != nil && status != "error" {
-			s.setStatus("stopped", "")
-		} else if status == "working" {
-			s.setStatus("idle", "")
-		}
-		// In a git repository, the files it changed however it changed them (commands too).
-		var gitFiles []string
-		s.mu.Lock()
 		base, untracked, proj := s.GitBase, s.GitUntracked, s.Project
 		s.mu.Unlock()
+		finalStatus := status
+		finalErr := ""
+		if ctx.Err() != nil && status != "error" {
+			finalStatus = "stopped"
+		} else if status == "working" {
+			finalStatus = "idle"
+		}
+		// Compute task end hashes, git diffs, and final report BEFORE emitting the final status
+		// event so any browser watching SSE immediately sees the completed report.
+		var gitFiles []string
 		if proj != nil {
 			st.noteTaskEnd(s)
 		}
@@ -90,19 +91,26 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			}
 		}
 		s.mu.Lock()
+		if finalStatus == "error" {
+			finalErr = s.Error
+		}
 		var this []SMsg
 		for _, m := range s.Messages {
 			if !m.At.Before(since) {
 				this = append(this, m)
 			}
 		}
+		s.Status, s.Error, s.StartedAt = finalStatus, finalErr, time.Time{}
+		s.Updated = time.Now()
 		s.Report = taskReport(this, time.Since(began), s.Status, s.Error, gitFiles)
+		report := s.Report
 		end, waitingMsgs := s.Status, s.Inbox
 		if end == "idle" {
 			s.Inbox = nil
 		}
 		s.mu.Unlock()
 		st.save(s)
+		s.emit(SEvent{Type: "status", Status: finalStatus, Error: finalErr, Report: report})
 		if end == "idle" && len(waitingMsgs) > 0 {
 			// Written just as it finished: carry on with it rather than leave it unread.
 			_ = st.send(s, strings.Join(waitingMsgs, "\n\n"))
@@ -251,6 +259,10 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 			if results[i] != nil {
 				res = *results[i]
 			} else {
+				s.mu.Lock()
+				steps := s.Steps
+				s.mu.Unlock()
+				s.emit(SEvent{Type: "tool", Tool: call.Name, ToolTarget: shortToolTarget(call.Args), Steps: steps})
 				res = st.runTool(ctx, s, call)
 			}
 			pics = append(pics, res.Images...)
@@ -264,11 +276,29 @@ func (st *sessionStore) run(ctx context.Context, s *Session) {
 		s.Steps++
 		n, helper, nudgeEvery := s.Steps, s.Kind == "helper", s.Policy.NudgeEvery
 		s.mu.Unlock()
+		s.emit(SEvent{Type: "tool", Steps: n})
 		if !helper && nudgeEvery > 0 && answerNudgeEvery(n, nudgeEvery) {
 			st.addMsg(s, SMsg{Role: "user", Content: fmt.Sprintf(nudgeText, n)})
 		}
 		st.save(s)
 	}
+}
+
+func shortToolTarget(args string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(args), &m) != nil {
+		return ""
+	}
+	for _, k := range []string{"command", "path", "file", "symbol", "pattern", "query", "url", "task"} {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			v = strings.TrimSpace(strings.ReplaceAll(v, "\n", " "))
+			if len(v) > 64 {
+				v = v[:61] + "..."
+			}
+			return v
+		}
+	}
+	return ""
 }
 
 func (st *sessionStore) addMsg(s *Session, m SMsg) {
@@ -1042,6 +1072,7 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 	}
 	text, err := st.summarise(ctx, s, model, old, ctxTok, used)
 	if err != nil {
+		s.emit(SEvent{Type: "status", Status: "working", Error: ""})
 		return err
 	}
 	s.mu.Lock()
@@ -1050,6 +1081,9 @@ func (st *sessionStore) compactIfNeeded(ctx context.Context, s *Session) error {
 	s.lastPrompt, s.lastPromptN = 0, 0
 	fitKept(s.Messages[1:], ctxTok)
 	s.mu.Unlock()
+	st.save(s)
+	s.emit(SEvent{Type: "sync"})
+	s.emit(SEvent{Type: "status", Status: "working", Error: ""})
 	return nil
 }
 
@@ -1766,6 +1800,9 @@ func (st *sessionStore) takeInbox(s *Session) {
 	s.mu.Unlock()
 	for _, t := range in {
 		st.addMsg(s, SMsg{Role: "user", Content: t})
+	}
+	if len(in) > 0 {
+		s.emit(SEvent{Type: "status", Status: "working", Error: ""})
 	}
 }
 

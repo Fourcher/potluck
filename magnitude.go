@@ -220,6 +220,7 @@ func (a *Agent) startMagnitude(in StartHeadReq) (any, error) {
 		return nil, errors.New("Magnitude is not installed on this computer (install magnitude or set its path in settings)")
 	}
 	a.mu.Lock()
+	epoch := a.procEpoch
 	old, oldL := a.head, a.listeners
 	a.listeners = nil
 	a.vision = false
@@ -250,11 +251,22 @@ func (a *Agent) startMagnitude(in StartHeadReq) (any, error) {
 		budgetMiB = 1024
 	}
 	threads := threadsFor(info, in.AllThreads)
+	a.mu.Lock()
+	if a.procEpoch != epoch {
+		a.mu.Unlock()
+		return nil, errors.New("stopped")
+	}
+	a.mu.Unlock()
 	p, err := a.startProc("head", filepath.Dir(bin), bin, magnitudeArgs(model, api, in.Ctx, budgetMiB, threads), false, info.Limits.Pedal < 100)
 	if err != nil {
 		return nil, err
 	}
 	a.mu.Lock()
+	if a.procEpoch != epoch {
+		a.mu.Unlock()
+		p.Stop()
+		return nil, errors.New("stopped")
+	}
 	a.head, a.apiPort, a.links, a.headLog = p, api, nil, p.logPath
 	a.mu.Unlock()
 	a.note("Loading the model with Magnitude", 0, 0)

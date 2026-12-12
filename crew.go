@@ -453,7 +453,7 @@ func (h *Host) crewChatModels() []chatModel {
 		if c.Phase != "running" {
 			continue
 		}
-		out = append(out, chatModel{Title: c.Name + " (" + strings.TrimSuffix(c.Model.File, ".gguf") + ")", File: "crew:" + c.Name, Size: c.Model.Size, Node: "ext:crew", NodeName: c.NodeName + " (crew)"})
+		out = append(out, chatModel{Title: c.Name + " (" + strings.TrimSuffix(c.Model.File, ".gguf") + ")", File: "crew:" + c.Name, Size: c.Model.Size, Node: "crew:" + c.Name, NodeName: c.NodeName + " (crew)", Ctx: c.Ctx})
 	}
 	return out
 }

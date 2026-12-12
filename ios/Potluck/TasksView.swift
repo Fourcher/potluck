@@ -10,13 +10,16 @@ struct TasksSheet: View {
     @State private var error: String?
     @State private var loaded = false
     @State private var navPath: [String] = []
+    @State private var showNewTask = false
+    @State private var newTaskText = ""
+    @State private var creatingTask = false
 
     var body: some View {
         NavigationStack(path: $navPath) {
             List {
                 if let error { Text(error).foregroundStyle(.red).font(.footnote) }
                 if loaded && tasks.isEmpty && error == nil {
-                    Text("No tasks yet. Start one in Potluck's chat on your computer; it keeps going there, and you can follow it here.")
+                    Text(model.fullOwner ? "No tasks yet. Tap + to start a background task on your computer, or start one from Potluck chat." : "No tasks yet. Start one in Potluck's chat on your computer; it keeps going there, and you can follow it here.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 ForEach(tasks) { t in
@@ -37,7 +40,37 @@ struct TasksSheet: View {
             }
             .navigationTitle("Tasks")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .toolbar {
+                if model.fullOwner {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button { showNewTask = true } label: { Image(systemName: "plus") }
+                            .accessibilityLabel("New task")
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .alert("New task", isPresented: $showNewTask) {
+                TextField("What should Potluck do?", text: $newTaskText)
+                Button("Start") {
+                    let t = newTaskText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !t.isEmpty, let c = model.client else { return }
+                    newTaskText = ""
+                    creatingTask = true
+                    Task {
+                        defer { creatingTask = false }
+                        do {
+                            let tid = try await c.createTask(t)
+                            await load()
+                            navPath = [tid]
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) { newTaskText = "" }
+            } message: {
+                Text("Runs in the background on \(model.computer?.name ?? "your computer").")
+            }
             .refreshable { await load() }
             .task {
                 await load()
@@ -81,46 +114,55 @@ struct TaskDetail: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if let t = task {
-                        Label(label(t.status), systemImage: "circle.fill").foregroundStyle(color(t.status)).font(.footnote)
-                        if let e = t.error, !e.isEmpty, t.status != "working" { Text(e).font(.footnote).foregroundStyle(.red) }
-                        if let q = t.question {
-                            QuestionCard(question: q)
-                        }
-                        if let r = t.report, !r.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Report").font(.headline)
-                                MarkdownView(text: r).font(.footnote)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let t = task {
+                            Label(label(t.status), systemImage: "circle.fill").foregroundStyle(color(t.status)).font(.footnote)
+                            if let e = t.error, !e.isEmpty, t.status != "working" { Text(e).font(.footnote).foregroundStyle(.red) }
+                            if let q = t.question {
+                                QuestionCard(question: q) {
+                                    task?.question = nil
+                                    Task { await load() }
+                                }
                             }
-                            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
-                        }
-                        ForEach(Array((t.messages ?? []).enumerated()), id: \.offset) { _, m in
-                            switch m.role {
-                            case "step":
-                                Label(m.text, systemImage: "wrench.and.screwdriver").font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            case "user":
-                                Text(m.text).padding(10).background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
-                                    .frame(maxWidth: .infinity, alignment: .trailing)
-                            default:
-                                MarkdownView(text: m.text)
+                            if let r = t.report, !r.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Report").font(.headline)
+                                    MarkdownView(text: r).font(.footnote)
+                                }
+                                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
                             }
+                            ForEach(Array((t.messages ?? []).enumerated()), id: \.offset) { _, m in
+                                switch m.role {
+                                case "step":
+                                    Label(m.text, systemImage: "wrench.and.screwdriver").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                case "user":
+                                    Text(m.text).padding(10).background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
+                                        .frame(maxWidth: .infinity, alignment: .trailing)
+                                default:
+                                    MarkdownView(text: m.text)
+                                }
+                            }
+                            Color.clear.frame(height: 1).id("taskBottom")
+                        } else if let loadError {
+                            VStack(spacing: 10) {
+                                Text(loadError).font(.footnote).foregroundStyle(.red)
+                                Button("Retry") { Task { await load() } }.buttonStyle(.bordered)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 24)
+                        } else {
+                            ProgressView().frame(maxWidth: .infinity)
                         }
-                    } else if let loadError {
-                        VStack(spacing: 10) {
-                            Text(loadError).font(.footnote).foregroundStyle(.red)
-                            Button("Retry") { Task { await load() } }.buttonStyle(.bordered)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 24)
-                    } else {
-                        ProgressView().frame(maxWidth: .infinity)
+                        if let note { Text(note).font(.footnote).foregroundStyle(.secondary) }
                     }
-                    if let note { Text(note).font(.footnote).foregroundStyle(.secondary) }
+                    .padding(16)
                 }
-                .padding(16)
+                .onChange(of: task?.messages?.count ?? 0) { _, _ in
+                    withAnimation { proxy.scrollTo("taskBottom", anchor: .bottom) }
+                }
             }
             HStack(spacing: 8) {
                 TextField(task?.status == "working" ? "Add a note for its next step" : "Tell it to carry on", text: $draft, axis: .vertical)
@@ -150,10 +192,20 @@ struct TaskDetail: View {
             }
         }
         .task {
-            // Followed while open: a slow model's task changes every minute or so.
+            await load()
+            guard let c = model.client else { return }
+            // Stream live task events over SSE; fall back to 10s refresh if the stream disconnects.
             while !Task.isCancelled {
+                do {
+                    for try await raw in c.taskEvents(id) {
+                        if raw.contains("\"message\"") || raw.contains("\"question\"") || raw.contains("\"status\"") || raw.contains("\"sync\"") {
+                            await load()
+                        }
+                    }
+                } catch {}
+                if Task.isCancelled { break }
+                try? await Task.sleep(for: .seconds(5))
                 await load()
-                try? await Task.sleep(for: .seconds(15))
             }
         }
     }

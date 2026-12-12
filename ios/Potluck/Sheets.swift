@@ -83,14 +83,41 @@ struct ModelsSheet: View {
             List {
                 if let s = model.state, let m = s.model {
                     Section("Now") {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             Text(m.title).font(.headline)
-                            Text(phaseText(s)).font(.footnote).foregroundStyle(.secondary)
+                            Text(phaseText(s) + ((s.tps ?? 0) > 0 && s.phase == "running" ? String(format: " · %.1f tok/s", s.tps ?? 0) : ""))
+                                .font(.footnote).foregroundStyle(.secondary)
+                            if let nodes = s.nodes, !nodes.isEmpty {
+                                ForEach(Array(nodes.enumerated()), id: \.offset) { _, n in
+                                    HStack(spacing: 6) {
+                                        Circle().fill(n.online ? .green : .gray).frame(width: 6, height: 6)
+                                        Text(n.name).font(.caption)
+                                        Spacer()
+                                        Text(n.role == "head" ? "runs model" : n.role == "worker" ? "helper" : n.online ? "online" : "offline")
+                                            .font(.caption2).foregroundStyle(.secondary)
+                                        if let ms = n.linkMs, ms > 0 {
+                                            Text("\(Int(ms.rounded())) ms").font(.caption2).foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                }
+                            }
                             if s.phase == "starting", let steps = s.steps {
                                 ForEach(Array(steps.enumerated()), id: \.offset) { _, st in
                                     Label(st.text, systemImage: st.state == "done" ? "checkmark.circle.fill" : "circle.dotted")
                                         .font(.caption).foregroundStyle(st.state == "done" ? .green : .secondary)
                                 }
+                            }
+                            if !model.isDemo && (s.phase == "running" || s.phase == "starting") {
+                                HStack(spacing: 10) {
+                                    if s.phase == "running" {
+                                        Button("Sleep model") {
+                                            Task { try? await model.client?.sleepModel(); model.refreshNow() }
+                                        }.buttonStyle(.bordered).font(.caption)
+                                    }
+                                    Button("Stop", role: .destructive) {
+                                        Task { try? await model.client?.stopModel(); model.refreshNow() }
+                                    }.buttonStyle(.bordered).font(.caption)
+                                }.padding(.top, 4)
                             }
                         }
                     }

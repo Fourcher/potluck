@@ -10,12 +10,15 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -86,7 +89,17 @@ func winInstall(self, dest string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	// An older Potluck may be running from there: stop only other Potluck.exe processes
+	// Ask any running Potluck to shut down cleanly first (yielding engines/helpers) before taskkill.
+	if req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(portUI)+"/api/quit", strings.NewReader("{}")); err == nil {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Potluck", "1")
+		c := &http.Client{Timeout: 2 * time.Second}
+		if res, err := c.Do(req); err == nil {
+			res.Body.Close()
+			time.Sleep(1200 * time.Millisecond)
+		}
+	}
+	// An older Potluck may still be running: stop only other Potluck.exe processes
 	// (never our own PID) so the file can be replaced cleanly.
 	kill := exec.Command("taskkill", "/IM", "Potluck.exe", "/FI", "PID ne "+strconv.Itoa(os.Getpid()), "/F")
 	kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -161,7 +174,21 @@ func winUninstall() {
 var (
 	winMu   sync.Mutex
 	winOpen bool
+	winHWND uintptr
 )
+
+func winAPIPost(endpoint string) {
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(portUI)+endpoint, strings.NewReader("{}"))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Potluck", "1")
+	c := &http.Client{Timeout: 4 * time.Second}
+	if res, err := c.Do(req); err == nil {
+		res.Body.Close()
+	}
+}
 
 // winRun puts Potluck's icon by the clock and opens its window.
 func winRun(ui string) {
@@ -170,10 +197,80 @@ func winRun(ui string) {
 		systray.Run(func() {
 			systray.SetIcon(trayIcon)
 			systray.SetTooltip("Potluck")
-			open := systray.AddMenuItem("Open Potluck", "Show the Potluck window")
+			statusItem := systray.AddMenuItem("Potluck "+version, "Current status")
+			statusItem.Disable()
+			systray.AddSeparator()
+			openChat := systray.AddMenuItem("Open Chat", "Open Potluck Chat")
+			open := systray.AddMenuItem("Open Control Panel", "Show the Potluck window")
+			sleepModel := systray.AddMenuItem("Sleep Model", "Free memory now; auto-wakes on next message")
+			stopModel := systray.AddMenuItem("Stop Model", "Unload the current model")
+			sleepModel.Hide()
+			stopModel.Hide()
+			systray.AddSeparator()
+			autoItem := systray.AddMenuItemCheckbox("Start at Login", "Start Potluck when signing in to Windows", autostartEnabled())
+			logsItem := systray.AddMenuItem("Open Logs", "Show Potluck log file in Explorer")
 			upd := systray.AddMenuItem("Check for updates", "Look for a newer Potluck")
 			systray.AddSeparator()
 			quit := systray.AddMenuItem("Quit Potluck", "Stop Potluck on this computer")
+			go func() { // live 3s status poll for tooltip & model actions
+				client := &http.Client{Timeout: 2 * time.Second}
+				for {
+					req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(portUI)+"/api/state", nil)
+					req.Header.Set("X-Potluck", "1")
+					if res, err := client.Do(req); err == nil {
+						var st struct {
+							Main *struct {
+								Nodes []struct {
+									Online bool `json:"online"`
+								} `json:"nodes"`
+								Cluster struct {
+									Phase string  `json:"phase"`
+									TPS   float64 `json:"tps"`
+									Model *struct {
+										Title string `json:"title"`
+										File  string `json:"file"`
+									} `json:"model"`
+								} `json:"cluster"`
+							} `json:"main"`
+						}
+						_ = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&st)
+						res.Body.Close()
+						if st.Main != nil {
+							online := 0
+							for _, n := range st.Main.Nodes {
+								if n.Online {
+									online++
+								}
+							}
+							cl := st.Main.Cluster
+							title := "Idle"
+							if cl.Model != nil {
+								title = cl.Model.Title
+								if title == "" {
+									title = cl.Model.File
+								}
+							}
+							summary := fmt.Sprintf("Potluck: %s (%d/%d online)", title, online, len(st.Main.Nodes))
+							if cl.Phase == "running" && cl.TPS > 0 {
+								summary = fmt.Sprintf("Potluck: %s (%.1f tok/s, %d/%d)", title, cl.TPS, online, len(st.Main.Nodes))
+							}
+							statusItem.SetTitle(summary)
+							systray.SetTooltip(summary)
+							if cl.Phase == "running" {
+								sleepModel.Show()
+								stopModel.Show()
+							} else if cl.Phase == "starting" {
+								sleepModel.Hide()
+								stopModel.Show()
+							} else {
+								sleepModel.Hide()
+								stopModel.Hide()
+							}
+						}
+					}
+					time.Sleep(3 * time.Second)
+				}
+			}()
 			go func() { // once soon after starting, then daily
 				time.Sleep(30 * time.Second)
 				for {
@@ -188,8 +285,26 @@ func winRun(ui string) {
 					select {
 					case <-upd.ClickedCh:
 						go winUpdate(upd)
+					case <-openChat.ClickedCh:
+						openBrowser("http://127.0.0.1:" + strconv.Itoa(portChat))
 					case <-open.ClickedCh:
 						winShow(ui)
+					case <-sleepModel.ClickedCh:
+						go winAPIPost("/api/sleep")
+					case <-stopModel.ClickedCh:
+						go winAPIPost("/api/stop")
+					case <-autoItem.ClickedCh:
+						on := !autoItem.Checked()
+						if setAutostart(on, "") == nil {
+							if on {
+								autoItem.Check()
+							} else {
+								autoItem.Uncheck()
+							}
+						}
+					case <-logsItem.ClickedCh:
+						logPath := filepath.Join(defaultDataDir(), "logs", "potluck-app.log")
+						_ = exec.Command("explorer.exe", "/select,"+logPath).Start()
 					case <-quit.ClickedCh:
 						runQuitHook()
 						killAllEngines()
@@ -225,17 +340,29 @@ func winShowWait(ui string) {
 		openBrowser(ui)
 		return
 	}
-	defer w.Destroy()
+	winMu.Lock()
+	winHWND = uintptr(w.Window())
+	winMu.Unlock()
+	defer func() {
+		winMu.Lock()
+		winHWND = 0
+		winMu.Unlock()
+		w.Destroy()
+	}()
 	w.Navigate(ui)
 	w.Run()
 }
 
-// winShow opens Potluck's window (one at a time). Without the WebView2 runtime, which comes
-// with Windows 10 and 11, it falls back to the browser.
+// winShow opens Potluck's window (one at a time) or brings the existing window to the front.
 func winShow(ui string) {
 	winMu.Lock()
 	if winOpen {
+		hwnd := winHWND
 		winMu.Unlock()
+		if hwnd != 0 {
+			showWindow.Call(hwnd, 9) // SW_RESTORE
+			setForegroundWindow.Call(hwnd)
+		}
 		return
 	}
 	winOpen = true
@@ -378,10 +505,13 @@ func winUpdate(item *systray.MenuItem) {
 		if sres.StatusCode == http.StatusOK {
 			b, rerr := io.ReadAll(io.LimitReader(sres.Body, 1<<20))
 			if rerr == nil {
-				wantName := filepath.Base(u)
+				wantName := path.Base(u)
+				if parsed, perr := url.Parse(u); perr == nil && parsed.Path != "" {
+					wantName = path.Base(parsed.Path)
+				}
 				for _, line := range strings.Split(string(b), "\n") {
 					f := strings.Fields(line)
-					if len(f) == 2 && f[1] == wantName && strings.EqualFold(f[0], gotHex) {
+					if len(f) == 2 && strings.TrimPrefix(f[1], "*") == wantName && strings.EqualFold(f[0], gotHex) {
 						ok = true
 						break
 					}
@@ -405,8 +535,10 @@ func winUpdate(item *systray.MenuItem) {
 }
 
 var (
-	user32     = syscall.NewLazyDLL("user32.dll")
-	messageBox = user32.NewProc("MessageBoxW")
+	user32              = syscall.NewLazyDLL("user32.dll")
+	messageBox          = user32.NewProc("MessageBoxW")
+	showWindow          = user32.NewProc("ShowWindow")
+	setForegroundWindow = user32.NewProc("SetForegroundWindow")
 )
 
 func winMessage(title, text string) {

@@ -278,3 +278,36 @@ pre.diff{max-height:360px;overflow:auto;font-size:.85em;white-space:pre}
 .tdot.wait{background:var(--warn);opacity:1;box-shadow:0 0 0 3px color-mix(in srgb,var(--warn) 30%,transparent)}
 @keyframes tdot-pulse{50%{opacity:.35}}
 #project-list h4 .icon.small{float:right;margin-top:-4px}
+
+/* v1.15.0 UX upgrades */
+.sheet.wide{width:min(920px,100%)}
+.diff-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}
+.diff-stats{font-size:12.5px;font-variant-numeric:tabular-nums;margin-left:4px}
+.diff-stats .add{color:var(--ok,#2e7d32);font-weight:600}
+.diff-stats .del{color:var(--bad,#c0392b);font-weight:600}
+pre.diff{padding:8px 0;background:var(--code);border-radius:8px;line-height:1.45}
+pre.diff .dl{display:block;padding:0 12px}
+pre.diff .dl.add{background:color-mix(in srgb,var(--ok,#2e7d32) 14%,transparent);color:var(--ink)}
+pre.diff .dl.del{background:color-mix(in srgb,var(--bad,#c0392b) 14%,transparent);color:var(--ink)}
+pre.diff .dl.hunk{background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);font-weight:600}
+.inline-warn{border:1px solid var(--bad);background:var(--bad-soft);color:var(--ink);border-radius:10px;padding:9px 12px;margin:8px 0;font-size:13.5px}
+.plan-card{border:1px solid var(--line);border-radius:12px;padding:10px 14px;margin:8px 0;background:var(--card);font-size:14px}
+.plan-card summary{cursor:pointer;font-weight:600;display:flex;align-items:center;gap:8px}
+.plan-list{list-style:none;margin:8px 0 2px;padding:0;display:flex;flex-direction:column;gap:4px}
+.plan-list li{display:flex;gap:8px;align-items:flex-start}
+.plan-list li.done{color:var(--muted);text-decoration:line-through}
+.task-progress{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:13.5px;color:var(--muted);margin:6px 0}
+.task-progress .pill{background:var(--track);color:var(--ink);border-radius:999px;padding:2px 9px;font-size:12.5px;font-variant-numeric:tabular-nums}
+.qcard .danger-note{border:1px solid var(--bad);background:var(--bad-soft);color:var(--bad);border-radius:8px;padding:6px 10px;margin:6px 0;font-size:13px;font-weight:600}
+.chip img.thumb{width:24px;height:24px;border-radius:5px;object-fit:cover;flex:none}
+.chip.review{background:var(--soft);color:var(--accent);font-weight:600}
+#jump-bottom{position:fixed;right:24px;bottom:136px;z-index:15;width:36px;height:36px;border-radius:50%;border:1px solid var(--line);background:var(--card);color:var(--ink);box-shadow:var(--shadow);font-size:16px;font-weight:700;cursor:pointer}
+#jump-bottom:hover{background:var(--track)}
+.ring-wrap{display:inline-flex;align-items:center;gap:5px}
+#usage .utxt{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;margin-left:2px}
+@media (max-width:700px){#usage .utxt{display:none}}
+.search-snip{display:block;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.task-filters{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.task-filters .btn.active{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.msg.flash{outline:2px solid var(--accent);border-radius:12px}
+#top .btn.small{margin-right:4px}

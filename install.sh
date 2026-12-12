@@ -97,16 +97,33 @@ probe() {
 }
 if ! probe; then
   nohup "$BIN_DIR/potluck" --data "$DATA_DIR" --no-browser >> "$DATA_DIR/logs/potluck.log" 2>&1 < /dev/null &
+  POTLUCK_PID=$!
   i=0
-  while [ "$i" -lt 10 ]; do
+  while [ "$i" -lt 15 ]; do
     probe && break
+    if ! kill -0 "$POTLUCK_PID" 2>/dev/null; then
+      break
+    fi
     sleep 1
     i=$((i + 1))
   done
+  if ! probe; then
+    ERR_TAIL="$(tail -n 12 "$DATA_DIR/logs/potluck.log" 2>/dev/null || echo 'See potluck.log for details.')"
+    MSG="Potluck failed to start on $URL. Recent log output:\n\n$ERR_TAIL"
+    printf '%b\n' "$MSG" >&2
+    if command -v zenity >/dev/null 2>&1; then
+      zenity --error --title="Potluck failed to start" --text="$MSG" 2>/dev/null || true
+    elif command -v kdialog >/dev/null 2>&1; then
+      kdialog --error "$MSG" --title "Potluck failed to start" 2>/dev/null || true
+    elif command -v notify-send >/dev/null 2>&1; then
+      notify-send -u critical "Potluck failed to start" "$ERR_TAIL" 2>/dev/null || true
+    fi
+    exit 1
+  fi
 fi
 if command -v python3 >/dev/null 2>&1 && python3 -c "import gi; gi.require_version('Gtk', '3.0'); (gi.require_version('WebKit2', '4.1') if '4.1' in gi.Repository.get_default().enumerate_versions('WebKit2') else gi.require_version('WebKit2', '4.0')); from gi.repository import Gtk, WebKit2" 2>/dev/null; then
   exec python3 - "$URL" <<'PY'
-import sys, webbrowser, gi
+import os, sys, webbrowser, gi
 gi.require_version('Gtk', '3.0')
 vers = gi.Repository.get_default().enumerate_versions('WebKit2')
 gi.require_version('WebKit2', '4.1' if '4.1' in vers else '4.0')
@@ -114,6 +131,7 @@ from gi.repository import Gtk, WebKit2
 def open_win(uri):
     w = Gtk.Window(title="Potluck")
     w.set_default_size(1180, 820)
+    w.set_wmclass("potluck", "Potluck")
     v = WebKit2.WebView()
     def on_create(view, nav):
         req = nav.get_request()
@@ -123,7 +141,28 @@ def open_win(uri):
         elif target.startswith("http://") or target.startswith("https://"):
             webbrowser.open(target)
         return None
+    def on_perm(view, req):
+        cur = view.get_uri() or ""
+        if isinstance(req, WebKit2.UserMediaPermissionRequest) and (cur.startswith("http://127.0.0.1:") or cur.startswith("http://localhost:")):
+            req.allow()
+            return True
+        return False
+    def on_download(ctx, dl):
+        def decide(d, suggested):
+            dlg = Gtk.FileChooserDialog(title="Save file", parent=w, action=Gtk.FileChooserAction.SAVE)
+            dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
+            dlg.set_current_name(suggested or "download")
+            if dlg.run() == Gtk.ResponseType.OK:
+                d.set_destination("file://" + dlg.get_filename())
+                dlg.destroy()
+                return True
+            dlg.destroy()
+            d.cancel()
+            return True
+        dl.connect("decide-destination", decide)
     v.connect("create", on_create)
+    v.connect("permission-request", on_perm)
+    v.get_context().connect("download-started", on_download)
     v.load_uri(uri)
     w.add(v)
     w.connect("destroy", lambda *_: Gtk.main_quit() if len(Gtk.Window.list_toplevels()) <= 1 else None)
@@ -145,8 +184,12 @@ LAUNCH
 chmod 755 "$BIN_DIR/potluck-desktop"
 
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ -d "$APPS" ]; then
-  mkdir -p "$APPS"
+  mkdir -p "$APPS" "$ICONS"
+  cat > "$ICONS/potluck.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="30" fill="#c2410c"/><circle cx="20" cy="28" r="6.8" fill="#fff"/><circle cx="44" cy="28" r="6.8" fill="#fff"/><circle cx="32" cy="44" r="6.8" fill="#fff"/></svg>
+SVG
   EXEC_PATH=$(printf '%s' "$BIN_DIR/potluck-desktop" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
   cat > "$APPS/potluck.desktop" <<EOF
 [Desktop Entry]
@@ -154,6 +197,8 @@ Type=Application
 Name=Potluck
 Comment=Private AI on the computers you already own
 Exec="$EXEC_PATH"
+Icon=potluck
+StartupWMClass=potluck
 Terminal=false
 Categories=Utility;Network;
 EOF
@@ -169,8 +214,8 @@ esac
 if [ "${POTLUCK_NO_START:-}" != 1 ]; then
   mkdir -p "$DATA_DIR/logs"
   if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-    nohup "$BIN_DIR/potluck" --data "$DATA_DIR" >> "$DATA_DIR/logs/potluck.log" 2>&1 < /dev/null &
-    say "Potluck is starting. Its control panel opens in your browser: http://127.0.0.1:7716"
+    nohup "$BIN_DIR/potluck-desktop" >> "$DATA_DIR/logs/potluck.log" 2>&1 < /dev/null &
+    say "Potluck is starting. Its desktop window opens shortly (http://127.0.0.1:7716)."
   else
     nohup "$BIN_DIR/potluck" --data "$DATA_DIR" --no-browser >> "$DATA_DIR/logs/potluck.log" 2>&1 < /dev/null &
     say "Potluck is running. No desktop here, so open http://127.0.0.1:7716 on this computer"

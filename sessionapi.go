@@ -70,10 +70,11 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 			Project *ProjectRef `json:"project"`
 			Policy  Policy      `json:"policy"`
 			Text    string      `json:"text"`
+			Images  []string    `json:"images,omitempty"`
 			Kind    string      `json:"kind"` // "helper": the Potluck helper
 			Mode    string      `json:"mode"` // "review": a code review (review.go)
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&in); err != nil {
 			fail(w, err)
 			return
 		}
@@ -108,8 +109,8 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 		if in.Mode == "review" || in.Kind == "helper" {
 			st.save(s)
 		}
-		if strings.TrimSpace(in.Text) != "" {
-			if err := st.send(s, in.Text); err != nil {
+		if strings.TrimSpace(in.Text) != "" || len(in.Images) > 0 {
+			if err := st.sendWithImages(s, in.Text, in.Images); err != nil {
 				fail(w, err)
 				return
 			}
@@ -132,11 +133,12 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 		action = parts[1]
 	}
 	var in struct {
-		Text     string `json:"text"`
-		Question string `json:"question"`
-		Answer   string `json:"answer"`
-		Policy   Policy `json:"policy"`
-		Path     string `json:"path"` // revert: one file ("" = all)
+		Text     string   `json:"text"`
+		Images   []string `json:"images,omitempty"`
+		Question string   `json:"question"`
+		Answer   string   `json:"answer"`
+		Policy   Policy   `json:"policy"`
+		Path     string   `json:"path"` // revert: one file ("" = all)
 	}
 	// Only reading the task and following it may be a GET: every action changes something,
 	// so it must come as a POST, which carries the chat page's header check above.
@@ -146,7 +148,7 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 		return
 	}
 	if r.Method == http.MethodPost {
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in); err != nil && (action == "message" || action == "answer" || action == "policy") {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&in); err != nil && (action == "message" || action == "answer" || action == "policy") {
 			fail(w, errors.New("could not read the request: "+err.Error()))
 			return
 		}
@@ -190,7 +192,7 @@ func (st *sessionStore) handle(w http.ResponseWriter, r *http.Request, mutate bo
 		writeJSON(w, map[string]any{"ok": true, "files": n})
 		return
 	case action == "message":
-		err = st.send(s, in.Text)
+		err = st.sendWithImages(s, in.Text, in.Images)
 	case action == "answer":
 		err = st.answer(s, in.Question, in.Answer)
 	case action == "stop":

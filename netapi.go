@@ -128,6 +128,20 @@ func (h *Host) shareAllowed(r *http.Request) bool {
 
 func (h *Host) shareHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Allow CORS preflight and responses for OpenAI/Anthropic web clients (Open WebUI, etc.) on /v1/*.
+		if strings.HasPrefix(r.URL.Path, "/v1/") {
+			if orig := r.Header.Get("Origin"); orig != "" {
+				w.Header().Set("Access-Control-Allow-Origin", orig)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta")
+				w.Header().Set("Access-Control-Max-Age", "600")
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
 		// A link with the key: remember it in a cookie and continue without it in the address.
 		if k := r.URL.Query().Get("key"); k != "" {
 			if subtle.ConstantTimeCompare([]byte(k), []byte(h.cfg.Get().ShareKey)) == 1 {
@@ -152,17 +166,15 @@ func (h *Host) shareHandler() http.Handler {
 			}
 		}
 		if !h.shareAllowed(r) {
-			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("WWW-Authenticate", `Bearer realm="Potluck"`)
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":{"message":"Potluck needs its key. Find it in Potluck under Running, Use Potluck from other devices and apps."}}`))
+			writeOpenAIError(w, http.StatusUnauthorized, "Potluck needs its key. Find it in Potluck under Running, Use Potluck from other devices and apps.", "authentication_error", "invalid_api_key")
 			return
 		}
 		h.mu.Lock()
 		chat := h.chatAPI
 		h.mu.Unlock()
 		if chat == nil {
-			http.Error(w, "Potluck is starting", http.StatusServiceUnavailable)
+			writeOpenAIError(w, http.StatusServiceUnavailable, "Potluck is starting", "server_error", "starting")
 			return
 		}
 		// The chat handler still applies its own this-computer-only rules (running commands,

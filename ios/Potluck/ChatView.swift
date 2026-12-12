@@ -83,7 +83,7 @@ struct ChatView: View {
         .sheet(isPresented: $showChats) { ChatsSheet() }
         .sheet(isPresented: $showModels) { ModelsSheet() }
         .sheet(isPresented: $showTasks) { TasksSheet() }
-        .onChange(of: model.openTaskID) { _, id in
+        .onChange(of: model.openTaskID, initial: true) { _, id in
             if id != nil && !model.isDemo { showTasks = true }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, .text, .sourceCode, .json, .commaSeparatedText, .xml, .html, .pdf, .data],
@@ -136,7 +136,13 @@ struct StatusBar: View {
 
     var body: some View {
         let (dot, line, sub) = describe()
-        Button { showModels = true } label: {
+        Button {
+            if case .offline = model.link {
+                model.refreshNow()
+            } else {
+                showModels = true
+            }
+        } label: {
             HStack(spacing: 10) {
                 Circle().fill(dot).frame(width: 9, height: 9)
                 VStack(alignment: .leading, spacing: 1) {
@@ -171,7 +177,8 @@ struct StatusBar: View {
         switch s.phase {
         case "running":
             let whereText = s.helpers > 0 ? "Running on \(s.helpers + 1) computers" : "Running on \(s.head ?? name)"
-            return (.green, title, whereText)
+            let speedTag = (s.tps ?? 0) > 0 ? String(format: " · %.1f tok/s", s.tps ?? 0) : ""
+            return (.green, title, whereText + speedTag)
         case "resting": return (.green.opacity(0.35), title, "Resting to free memory · wakes with your message")
         case "starting":
             let step = s.steps?.last { $0.state == "doing" }?.text ?? s.steps?.last?.text ?? "Loading"
@@ -237,9 +244,26 @@ struct MessageRow: View {
                         }
                     }
                 }
-                if let s = message.stats, !live {
-                    Text("\(s.tokensOut) tokens" + (s.perSecond > 0 ? String(format: " · %.1f/s", s.perSecond) : ""))
-                        .font(.caption2).foregroundStyle(.tertiary)
+                if !live && !message.content.isEmpty {
+                    HStack(spacing: 12) {
+                        if let s = message.stats {
+                            Text("\(s.tokensOut) tokens" + (s.perSecond > 0 ? String(format: " · %.1f/s", s.perSecond) : ""))
+                                .font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        Spacer()
+                        Button { UIPasteboard.general.string = message.content } label: {
+                            Image(systemName: "doc.on.doc").font(.caption2)
+                        }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .accessibilityLabel("Copy reply")
+                        if model.streaming == nil && model.current?.messages.last?.id == message.id {
+                            Button { model.retry() } label: {
+                                Image(systemName: "arrow.clockwise").font(.caption2)
+                            }
+                            .buttonStyle(.plain).foregroundStyle(.secondary)
+                            .accessibilityLabel("Regenerate reply")
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

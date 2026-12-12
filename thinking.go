@@ -41,7 +41,7 @@ func setThinkBackstop(tokens int) {
 	thinkBackstopOn.Store(int64(tokens))
 }
 
-// thinkLevel reads the request's thinking field: "" when absent.
+// thinkLevel reads the request's thinking or reasoning_effort field: "" when absent.
 func thinkLevel(v any) string {
 	switch t := v.(type) {
 	case bool:
@@ -50,32 +50,56 @@ func thinkLevel(v any) string {
 		}
 		return "off"
 	case string:
-		switch strings.ToLower(t) {
-		case "off", "none", "no", "false":
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "off", "none", "no", "false", "disabled":
 			return "off"
 		case "minimal", "low", "medium", "high", "xhigh", "max":
-			return strings.ToLower(t)
-		case "on", "yes", "true":
+			return strings.ToLower(strings.TrimSpace(t))
+		case "on", "yes", "true", "enabled":
 			return "high"
+		}
+	case map[string]any:
+		// Anthropic object form: {"type": "enabled", "budget_tokens": 4096} or {"type": "disabled"}
+		if typ, _ := t["type"].(string); typ != "" {
+			return thinkLevel(typ)
 		}
 	}
 	return ""
 }
 
-// applyThinking turns the thinking field into the model's own controls. Settings the client
-// gave itself win. It reports whether the body changed.
+// applyThinking turns Potluck's thinking field, OpenAI's reasoning_effort, or Anthropic's
+// thinking object into the model's own controls. Settings the client gave itself win.
 func applyThinking(body map[string]any) bool {
-	v, ok := body["thinking"]
-	if !ok {
+	var rawVal any
+	var hasThinking, hasEffort bool
+	if v, ok := body["thinking"]; ok {
+		rawVal, hasThinking = v, true
+		delete(body, "thinking")
+	} else if v, ok := body["reasoning_effort"]; ok {
+		rawVal, hasEffort = v, true
+	}
+	if !hasThinking && !hasEffort {
 		return false
 	}
-	delete(body, "thinking")
-	lvl := thinkLevel(v)
+	lvl := thinkLevel(rawVal)
 	if lvl == "" {
-		return true
+		return hasThinking
 	}
 	if m, _ := body["model"].(string); strings.HasPrefix(m, "ext:") {
-		return true // another AI service: its own controls, unknown to Potluck
+		if hasThinking {
+			// Restore Anthropic object form for external Anthropic-compatible servers.
+			if obj, ok := rawVal.(map[string]any); ok {
+				body["thinking"] = obj
+				return false
+			}
+		}
+		return hasThinking
+	}
+	var objBudget int
+	if obj, ok := rawVal.(map[string]any); ok {
+		if b, ok := obj["budget_tokens"].(float64); ok && b > 0 {
+			objBudget = int(b)
+		}
 	}
 	kw, _ := body["chat_template_kwargs"].(map[string]any)
 	if kw == nil {
@@ -92,17 +116,17 @@ func applyThinking(body map[string]any) bool {
 		kw["reasoning_effort"] = effort
 	}
 	if _, set := kw["preserve_thinking"]; !set {
-		// Qwen3.5/3.6 templates show a turn's thinking block only after the latest message
-		// from the person, so each new message (a crew report, a reminder) changed how every
-		// earlier turn was written and the engine re-read the whole conversation. Potluck
-		// sends no earlier thinking back, so keeping the block shows the same empty block
-		// every time. Templates without the setting ignore it.
 		kw["preserve_thinking"] = true
 	}
 	body["chat_template_kwargs"] = kw
 	if _, set := body["reasoning_budget_tokens"]; !set {
 		if lvl == "off" {
 			body["reasoning_budget_tokens"] = thinkBackstopOff
+			if _, set := body["reasoning_budget_message"]; !set {
+				body["reasoning_budget_message"] = thinkStopMessage
+			}
+		} else if objBudget > 0 {
+			body["reasoning_budget_tokens"] = objBudget
 			if _, set := body["reasoning_budget_message"]; !set {
 				body["reasoning_budget_message"] = thinkStopMessage
 			}
@@ -116,9 +140,9 @@ func applyThinking(body map[string]any) bool {
 	return true
 }
 
-// thinkingRequest rewrites a chat request that carries the thinking field.
+// thinkingRequest rewrites a chat request that carries thinking or reasoning_effort.
 func thinkingRequest(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || (r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/chat/completions") {
+	if r.Method != http.MethodPost || (r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/chat/completions" && r.URL.Path != "/v1/messages") {
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
@@ -128,7 +152,7 @@ func thinkingRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
-	if !bytes.Contains(raw, []byte(`"thinking"`)) {
+	if !bytes.Contains(raw, []byte(`"thinking"`)) && !bytes.Contains(raw, []byte(`"reasoning_effort"`)) {
 		return
 	}
 	var body map[string]any

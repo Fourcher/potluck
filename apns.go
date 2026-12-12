@@ -112,9 +112,9 @@ func (h *Host) pushQuestion(q *Question, s *Session) {
 		return
 	}
 	s.mu.Lock()
-	task := s.Title
+	task, kind := s.Title, s.Kind
 	s.mu.Unlock()
-	h.pushAlert(q, task)
+	h.pushAlert(q, task, kind == "helper")
 }
 
 // testSession marks the alert sent by "Send a test alert"; its answer is kept for the panel.
@@ -141,7 +141,7 @@ func (h *Host) PushTest() error {
 	q := &Question{ID: fmt.Sprintf("test-%d", time.Now().UnixNano()), Session: testSession,
 		Title: "Test alert: did this reach your phone?", Detail: "Answer with Yes, No or Reply. Your answer shows up in Potluck on your computer.", Kind: "ask"}
 	// This test's own result, not whatever another alert running at the same time reported.
-	sent, err := h.pushAlert(q, "Potluck test")
+	sent, err := h.pushAlert(q, "Potluck test", false)
 	if err != nil {
 		return err
 	}
@@ -153,7 +153,7 @@ func (h *Host) PushTest() error {
 
 // pushAlert sends one question to every phone that allowed alerts. It returns how many
 // Apple accepted and the first problem (each problem is also shown through pushProblem).
-func (h *Host) pushAlert(q *Question, task string) (sent int, first error) {
+func (h *Host) pushAlert(q *Question, task string, ownerOnly bool) (sent int, first error) {
 	c := h.cfg.Get()
 	if c.Push == nil || c.Push.KeyPath == "" {
 		return 0, nil
@@ -170,9 +170,9 @@ func (h *Host) pushAlert(q *Question, task string) (sent int, first error) {
 			"interruption-level": "time-sensitive",
 			"thread-id":          q.Session,
 		},
-		"session": q.Session, "question": q.ID,
+		"session": q.Session, "question": q.ID, "kind": q.Kind,
 	})
-	return h.pushSend(payload, q.ID, h.pushProblem)
+	return h.pushSend(payload, q.ID, ownerOnly, h.pushProblem)
 }
 
 // pushTaskEnd tells the paired phones that a task finished or stopped with an error, with the
@@ -208,11 +208,11 @@ func (h *Host) pushTaskEnd(s *Session) {
 		},
 		"session": id,
 	})
-	_, _ = h.pushSend(payload, "done-"+id, h.pushProblem)
+	_, _ = h.pushSend(payload, "done-"+id, false, h.pushProblem)
 }
 
 // pushSend sends one alert to every paired phone that takes alerts.
-func (h *Host) pushSend(payload []byte, collapse string, problem func(error)) (sent int, first error) {
+func (h *Host) pushSend(payload []byte, collapse string, ownerOnly bool, problem func(error)) (sent int, first error) {
 	c := h.cfg.Get()
 	if c.Push == nil || c.Push.KeyPath == "" {
 		return 0, nil
@@ -233,7 +233,7 @@ func (h *Host) pushSend(payload []byte, collapse string, problem func(error)) (s
 		return 0, first
 	}
 	for id, p := range c.Phones {
-		if p.PushToken == "" {
+		if p.PushToken == "" || (ownerOnly && !p.FullOwner) {
 			continue
 		}
 		env := p.PushEnv

@@ -87,7 +87,16 @@ async function api(path, body) {
   return j;
 }
 const running = () => !!S.settings.extModel || (S.server && (S.server.phase === "running" || S.server.phase === "resting")); // resting: loads again with the next message
-const ctxSize = () => (S.props && S.props.default_generation_settings && S.props.default_generation_settings.n_ctx) || (S.server && S.server.ctx) || 4096;
+const isCrewModel = f => typeof f === "string" && f.startsWith("crew:");
+const crewCtx = () => {
+  if (!isCrewModel(S.settings.extModel)) return 0;
+  const name = S.settings.extModel.slice(5);
+  const c = (S.server && S.server.crew || []).find(x => x.name === name);
+  if (c && c.ctx) return c.ctx;
+  const m = (S.models && S.models.models || []).find(x => x.file === S.settings.extModel);
+  return (m && m.ctx) || 0;
+};
+const ctxSize = () => crewCtx() || (S.props && S.props.default_generation_settings && S.props.default_generation_settings.n_ctx) || (S.server && S.server.ctx) || 4096;
 const modelTitle = () => S.settings.extModel ? (S.settings.extTitle || S.settings.extModel) : (S.server && S.server.model && (S.server.model.title || S.server.model.file)) || "";
 // A model from one of the person's other AI setups (LM Studio, Ollama, a router…), when chosen.
 const extModel = () => S.settings.extModel ? { model: S.settings.extModel } : {};
@@ -129,7 +138,8 @@ function drawStatus() {
   const s = S.server || {}, chipEl = $("#cluster-chip"), b = $("#banner");
   const helpers = (s.nodes || []).filter(n => n.role === "worker").length;
   let dot = "", line = "", sub = "";
-  if (S.settings.extModel) { dot = "ok"; line = modelTitle(); sub = "Connected via your other AI setup"; }
+  if (isCrewModel(S.settings.extModel)) { dot = "ok"; line = modelTitle(); sub = "Running on a crew helper model"; }
+  else if (S.settings.extModel) { dot = "ok"; line = modelTitle(); sub = "Connected via your other AI setup"; }
   else if (s.phase === "running") { dot = "ok"; line = modelTitle(); sub = helpers ? `Running on ${helpers + 1} computers` : "Running on one computer"; }
   else if (s.phase === "resting") { dot = "ok"; line = modelTitle(); sub = "Resting to free memory · wakes with your message"; }
   else if (s.phase === "starting") { dot = "busy"; line = modelTitle() || "Starting"; sub = "Getting ready…"; }
@@ -304,19 +314,57 @@ async function taskApi(path, body) {
   if (!r.ok) throw new Error(j.error || "Potluck could not do that.");
   return j;
 }
+function fromSMsgStats(st) {
+  if (!st) return null;
+  const inTok = (st.read || 0) + (st.cached || 0), outTok = st.wrote || 0;
+  const tps = st.writeMs > 0 && outTok ? outTok / (st.writeMs / 1000) : 0;
+  const ptps = st.readMs > 0 && st.read ? st.read / (st.readMs / 1000) : 0;
+  return { in: inTok, out: outTok, tps, ptps, ms: (st.readMs || 0) + (st.writeMs || 0), fresh: st.read || 0 };
+}
+const isInjectedContext = m => m.role === "user" && (m.gitContext || /^Summary of the earlier part of this task/i.test(m.content || "") || /^Your crew explored/i.test(m.content || "") || /^Context from earlier/i.test(m.content || ""));
 const fromSMsg = m => m.role === "tool" ? { id: uid(), role: "tool", callId: m.callId, name: m.name || "", content: m.content, state: m.state } :
-  { id: uid(), role: m.role, content: m.content || "", reasoning: m.reasoning || "", calls: (m.calls || []).map(c => ({ id: c.id, name: c.name, args: c.args })), t: Date.parse(m.at) || Date.now() };
+  { id: uid(), role: m.role, content: m.content || "", reasoning: m.reasoning || "", gitContext: !!m.gitContext, injected: isInjectedContext(m), stats: fromSMsgStats(m.stats), calls: (m.calls || []).map(c => ({ id: c.id, name: c.name, args: c.args })), t: Date.parse(m.at) || Date.now() };
+function syncTaskUsage(msgs) {
+  if (!S.cur) return;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const st = msgs[i].stats;
+    if (st && (st.in || st.out)) { S.cur.used = (st.in || 0) + (st.out || 0); return; }
+  }
+}
+function fmtElapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60), rem = s % 60;
+  if (m < 60) return `${m}m ${rem}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+let taskTickTimer = 0;
+function syncTaskTicker() {
+  clearInterval(taskTickTimer);
+  if (isTask() && S.task && S.task.status === "working") {
+    taskTickTimer = setInterval(() => {
+      const el = $("#task-elapsed");
+      if (el && S.task && S.task.startedAt) el.textContent = fmtElapsed(Date.now() - S.task.startedAt);
+    }, 1000);
+  }
+}
 async function taskLoad() {
   closeTask();
   if (!isTask() || !S.cur.session) return;
   try {
     const ss = await taskApi("sessions/" + S.cur.session);
-    S.cur.messages = (ss.messages || []).map(fromSMsg); S.task = { status: ss.status, error: ss.error, q: ss.question, live: null, report: ss.report || "" };
-    drawThread(); scrollDown(true);
+    S.cur.messages = (ss.messages || []).map(fromSMsg);
+    syncTaskUsage(S.cur.messages);
+    S.task = {
+      status: ss.status, error: ss.error, q: ss.question, qAt: ss.question ? Date.now() : 0,
+      live: null, report: ss.report || "", steps: ss.steps || 0, plan: ss.plan || [],
+      grants: ss.grants || {}, startedAt: ss.startedAt ? Date.parse(ss.startedAt) : 0, tool: "", toolTarget: ""
+    };
+    drawHeader(); drawTools(); drawThread(); scrollDown(true); syncTaskTicker();
   } catch (e) { S.task = { status: "error", error: "This task is gone from Potluck: " + e.message }; }
   taskFollow();
 }
-function closeTask() { if (S.es) { S.es.close(); S.es = null; } S.task = S.task && isTask() ? S.task : null; }
+function closeTask() { clearInterval(taskTickTimer); if (S.es) { S.es.close(); S.es = null; } S.task = S.task && isTask() ? S.task : null; }
 function taskFollow() {
   if (!S.cur.session || S.es) return;
   const id = S.cur.session, chat = S.cur, es = new EventSource("/potluck/sessions/" + id + "/events");
@@ -340,47 +388,76 @@ function taskFollow() {
           taskRaf = false;
           if (S.cur !== chat || !t.live) return;
           const i = chat.messages.indexOf(t.live), el = $(`.msg[data-i="${i}"] .body`);
-          if (el) el.innerHTML = assistantHTML(t.live, true);
+          if (el) {
+            const th = $(".think", el), wasOpen = th ? th.open : false, hadContent = !!t.live._hadContent;
+            t.live._hadContent = !!t.live.content;
+            el.innerHTML = assistantHTML(t.live, true);
+            const thNew = $(".think", el);
+            if (thNew && th) thNew.open = (!hadContent && t.live.content) ? false : wasOpen;
+          }
           scrollDown();
         });
       }
+    } else if (ev.type === "tool") {
+      if (ev.steps) t.steps = ev.steps;
+      t.tool = ev.tool || ""; t.toolTarget = ev.toolTarget || "";
+      drawThread();
+    } else if (ev.type === "plan") {
+      t.plan = ev.plan || [];
+      drawThread();
+    } else if (ev.type === "sync") {
+      taskLoad();
     } else if (ev.type === "message") {
       const m = fromSMsg(ev.msg);
       if (ev.msg.role === "assistant" && t.live) chat.messages[chat.messages.indexOf(t.live)] = m;
       else if (ev.msg.role === "user") {
-        const last = chat.messages[chat.messages.length - 1];
-        if (!last || last.role !== "user" || last.content !== m.content) chat.messages.push(m);
+        // Dedupe against any recent optimistic user message (even if an assistant step finished in between).
+        const recentDup = chat.messages.slice(-4).some(x => x.role === "user" && x.content === m.content);
+        if (!recentDup) chat.messages.push(m);
       } else chat.messages.push(m);
-      t.live = null; drawThread(); scrollDown(); saveChat(chat);
+      t.live = null; t.tool = ""; t.toolTarget = "";
+      syncTaskUsage(chat.messages);
+      drawTools(); drawThread(); scrollDown(); saveChat(chat);
     } else if (ev.type === "question") {
-      t.q = ev.question && !ev.question.answer ? ev.question : null; drawThread(); drawTools(); scrollDown(true);
-      if (t.q) { $("#input").focus(); notifyQuestion(t.q); }
+      t.q = ev.question && !ev.question.answer ? ev.question : null;
+      t.qAt = t.q ? Date.now() : 0;
+      drawThread(); drawTools(); scrollDown(true);
+      if (t.q) { notifyQuestion(t.q); }
     } else if (ev.type === "status") {
       const was = t.status;
-      t.status = ev.status; t.error = ev.error; drawTools(); drawThread();
-      // A run ended: read the task again for its report.
+      t.status = ev.status; t.error = ev.error || "";
+      if (ev.startedAt) t.startedAt = Date.parse(ev.startedAt) || Date.now();
+      if (ev.report) t.report = ev.report;
+      if (ev.status !== "working") { t.tool = ""; t.toolTarget = ""; t.startedAt = 0; }
+      syncTaskTicker(); drawHeader(); drawTools(); drawThread();
       if ((was === "working" || was === "waiting") && ev.status !== "working" && ev.status !== "waiting") notifyDone(ev.status === "error" ? "A task stopped with an error" : ev.status === "stopped" ? "A task was stopped" : "A task finished", chat.title || "Task");
-      if (ev.status !== "working" && ev.status !== "waiting") taskApi("sessions/" + id).then(ss => { if (S.cur === chat && S.task) { S.task.report = ss.report || ""; drawThread(); } }).catch(() => { });
+      if (ev.status !== "working" && ev.status !== "waiting" && !ev.report) taskApi("sessions/" + id).then(ss => { if (S.cur === chat && S.task) { S.task.report = ss.report || ""; S.task.grants = ss.grants || {}; drawThread(); } }).catch(() => { });
     }
   };
 }
 async function taskSend(text, files = []) {
   const c = S.cur;
   if (S.task && S.task.q) return taskAnswer(text);
+  const imgs = files.filter(f => !f.skipped && f.image).map(f => f.image);
+  const skippedImgs = files.filter(f => f.skipped && /^image\//i.test(f.type || "")).length;
+  if (skippedImgs) toast("Attached image skipped because the active model does not support vision.");
   const attached = files.filter(f => !f.skipped && !f.image).map(f => `<file name="${f.name}">\n${f.text}\n</file>`).join("\n\n");
   const fullText = attached ? (text ? attached + "\n\n" + text : attached) : text;
-  if (!fullText.trim()) return;
-  const userMsg = { id: uid(), role: "user", content: fullText, t: Date.now() };
+  if (!fullText.trim() && !imgs.length) return;
+  const userMsg = { id: uid(), role: "user", content: fullText || "(Attached image)", files: imgs.length ? files.filter(f => !f.skipped && f.image) : undefined, t: Date.now() };
   c.messages.push(userMsg);
   if (!c.title || (c.project && c.title === c.project.name)) c.title = (c.project && c.project.name ? c.project.name + ": " : "") + titleFrom(text || (files[0] && files[0].name) || "Task");
   $("#input").value = ""; autosize(); drawHeader(); drawThread(); scrollDown(true);
   try {
-    if (!c.session && c.mode === "review" && !/review|bug|audit|check/i.test(text)) { c.mode = ""; toast("This runs as an ordinary task, not a review: it may change files as your settings allow."); }
-    if (!c.session) { const ss = await taskApi("sessions", { project: c.project && c.project.root ? c.project : null, policy: taskPolicy(), text: fullText, mode: c.mode === "review" && c.project && c.project.root ? "review" : "" }); c.session = ss.id; }
-    else await taskApi("sessions/" + c.session + "/message", { text: fullText });
-    // Sent while it works: the answer being written stays where it is (S.task.live).
-    if (!(S.task && S.task.status === "working")) S.task = { status: "working" };
-    await saveChat(c); taskFollow(); drawTools(); drawThread();
+    if (!c.session) {
+      const ss = await taskApi("sessions", { project: c.project && c.project.root ? c.project : null, policy: taskPolicy(), text: fullText, images: imgs.length ? imgs : undefined, mode: c.mode === "review" && c.project && c.project.root ? "review" : "" });
+      c.session = ss.id;
+    } else {
+      await taskApi("sessions/" + c.session + "/message", { text: fullText, images: imgs.length ? imgs : undefined });
+    }
+    if (!(S.task && S.task.status === "working")) S.task = { status: "working", startedAt: Date.now(), steps: (S.task && S.task.steps) || 0, plan: (S.task && S.task.plan) || [], grants: (S.task && S.task.grants) || {} };
+    syncTaskTicker();
+    await saveChat(c); taskFollow(); drawHeader(); drawTools(); drawThread();
   } catch (e) {
     const idx = c.messages.indexOf(userMsg);
     if (idx >= 0) c.messages.splice(idx, 1);
@@ -395,12 +472,50 @@ async function taskAnswer(answer) {
 }
 async function taskStop() { if (S.cur.session) { try { await taskApi("sessions/" + S.cur.session + "/stop", {}); } catch (e) { toast(e.message); } } }
 async function taskPolicySync() { if (isTask() && S.cur.session) { try { await taskApi("sessions/" + S.cur.session + "/policy", { policy: taskPolicy() }); } catch { } } }
+function renderDiffHTML(diff) {
+  return String(diff || "").split("\n").map(line => {
+    const cls = line.startsWith("+++") || line.startsWith("---") ? "dl"
+      : line.startsWith("+") ? "dl add"
+      : line.startsWith("-") ? "dl del"
+      : line.startsWith("@@") ? "dl hunk" : "dl";
+    return `<span class="${cls}">${esc(line)}</span>`;
+  }).join("");
+}
+function diffStats(diff) {
+  let add = 0, del = 0;
+  for (const l of String(diff || "").split("\n")) {
+    if (l.startsWith("+") && !l.startsWith("+++")) add++;
+    else if (l.startsWith("-") && !l.startsWith("---")) del++;
+  }
+  return { add, del };
+}
+function formatEditPreview(detail) {
+  const m = /^Replace:\n([\s\S]*?)\nWith:\n([\s\S]*)$/.exec(String(detail || ""));
+  if (!m) return `<pre class="cmd">${esc(detail)}</pre>`;
+  const lines = [
+    ...m[1].split("\n").map(l => "-" + l),
+    ...m[2].split("\n").map(l => "+" + l),
+  ].join("\n");
+  return `<pre class="diff">${renderDiffHTML(lines)}</pre>`;
+}
 function questionCard(q) {
-  const kinds = { run: "term", write: "edit", read: "file", connector: "tool", ask: "bulb", plan: "shield" };
+  const kinds = { run: "term", write: "edit", read: "file", connector: "tool", ask: "bulb", plan: "shield", browser: "search", screen: "eye", memory: "file" };
+  const alwaysLabel = {
+    run: "Allow commands in this task",
+    write: "Allow file edits in this task",
+    read: "Allow reading files in this task",
+    connector: "Allow this connector in this task",
+    browser: "Allow browser actions in this task",
+    screen: "Allow screen actions in this task",
+    memory: "Allow memory updates in this task",
+  }[q.kind] || "Yes, and don't ask again in this task";
+  const destructive = q.kind === "run" && /\b(rm\s+-[^\s]*r[^\s]*f|sudo\s|git\s+reset\s+--hard|git\s+push\s+--force|mkfs\.|dd\s+if=|chmod\s+-R\s+777)\b/i.test(q.detail || "");
+  const detailHTML = q.detail ? (q.kind === "write" && /^Replace:\n/.test(q.detail) ? formatEditPreview(q.detail) : `<pre class="cmd">${esc(q.detail)}</pre>`) : "";
   return `<div class="wrap"><div class="qcard" role="alertdialog" aria-label="${esc(q.title)}"><div class="qhead">${ic(kinds[q.kind] || "bulb")}<b>${esc(q.title)}</b></div>` +
-    (q.detail ? `<pre class="cmd">${esc(q.detail)}</pre>` : "") +
+    (destructive ? `<div class="danger-note">Warning: this command looks destructive. Check it carefully before approving.</div>` : "") +
+    detailHTML +
     `<div class="qrow"><button class="btn" data-a="q-yes">Yes <kbd>Enter</kbd></button><button class="btn no" data-a="q-no">No <kbd>⌫</kbd></button>` +
-    (q.kind !== "ask" && q.kind !== "plan" ? `<button class="btn ghost small" data-a="q-always">Yes, and don't ask again in this task</button>` : "") +
+    (q.kind !== "ask" && q.kind !== "plan" ? `<button class="btn ghost small" data-a="q-always">${esc(alwaysLabel)}</button>` : "") +
     `</div><div class="small muted">Or type your own answer in the message box and press Enter.${(S.settings.away ?? 30) > 0 ? ` If nobody answers within ${S.settings.away ?? 30} minutes, the task carries on without it.` : ""}</div></div></div>`;
 }
 // A question while the page is in the background: a desktop notification (phones get theirs from Potluck).
@@ -487,12 +602,62 @@ function drawProjects() {
   const el = $("#project-list"); if (!el) return;
   const ps = ((S.ctx && S.ctx.projects) || []).filter(p => p.path);
   if (!S.server || !S.server.owner) { el.innerHTML = ""; return; }
-  const ts = shownTasks();
+  const ts = shownTasks(), allCount = (S.tasks || []).length;
   const dot = st => st === "waiting" ? `<span class="tdot wait" title="Waiting for you"></span>` : st === "working" ? `<span class="tdot work" title="Working"></span>` : `<span class="tdot" title="${esc(st)}"></span>`;
   const tasksHTML = `<h4>Tasks <button class="icon small" data-a="new-task" title="New task" aria-label="New task">${ic("plus")}</button><button class="btn small ghost" data-a="schedules" title="Tasks that run by themselves at set times">Scheduled</button></h4>` +
-    (ts.length ? ts.map(t => `<div class="chat-item ${S.cur && S.cur.session === t.id ? "on" : ""}" data-task="${esc(t.id)}" tabindex="0" role="button" title="${esc(t.question ? "Waiting: " + t.question.title : t.status)}">${dot(t.status)}<span class="t">${esc(t.title || "Task")}</span></div>`).join("") : `<div class="empty-list small">Tasks keep going in Potluck when you close this page.</div>`);
+    (ts.length ? ts.map(t => `<div class="chat-item ${S.cur && S.cur.session === t.id ? "on" : ""}" data-task="${esc(t.id)}" tabindex="0" role="button" title="${esc(t.question ? "Waiting: " + t.question.title : t.status)}">${dot(t.status)}<span class="t">${esc(t.title || "Task")}</span><button class="icon" data-a="task-more" data-tid="${esc(t.id)}" title="Task actions" aria-label="Task actions">${ic("more")}</button></div>`).join("") : `<div class="empty-list small">Tasks keep going in Potluck when you close this page.</div>`) +
+    (allCount > 6 ? `<div class="chat-item" data-a="all-tasks" tabindex="0" role="button"><span class="t muted">All ${allCount} tasks…</span></div>` : "");
   el.innerHTML = tasksHTML + `<h4>Projects</h4>` + ps.slice(0, 6).map(p => `<div class="chat-item proj ${S.cur && S.cur.project && S.cur.project.root === p.path ? "on" : ""}" data-proj="${esc(p.path)}" data-name="${esc(p.name)}" tabindex="0" role="button" title="${esc(p.path)}"><span class="ic">${icon("folder")}</span><span class="t">${esc(p.name)}</span></div>`).join("") +
     `<div class="chat-item proj" data-a="all-projects" tabindex="0" role="button"><span class="t muted">${ps.length > 6 ? `All ${ps.length} projects…` : "Open a project…"}</span></div>`;
+}
+function tasksSheet() {
+  let filter = "all";
+  const all = (S.tasks || []).slice().sort((a, b) => (b.status === "waiting") - (a.status === "waiting") || Date.parse(b.updated) - Date.parse(a.updated));
+  sheet(`<h3>All tasks (${all.length})</h3>
+    <div class="task-filters">
+      <button class="btn small ghost active" data-tf="all">All</button>
+      <button class="btn small ghost" data-tf="active">Active</button>
+      <button class="btn small ghost" data-tf="waiting">Waiting</button>
+      <button class="btn small ghost" data-tf="error">Errors</button>
+    </div>
+    <input id="task-q" type="search" placeholder="Filter tasks" style="width:100%;margin:4px 0 8px">
+    <div id="task-all" style="max-height:52vh;overflow:auto"></div>
+    <div class="foot"><button class="btn" data-a="close">Done</button></div>`);
+  const draw = () => {
+    const q = ($("#task-q").value || "").trim().toLowerCase();
+    const list = all.filter(t => {
+      if (filter === "active" && t.status !== "working" && t.status !== "waiting") return false;
+      if (filter === "waiting" && t.status !== "waiting") return false;
+      if (filter === "error" && t.status !== "error") return false;
+      return !q || (t.title || "").toLowerCase().includes(q) || ((t.project && t.project.name) || "").toLowerCase().includes(q);
+    });
+    $("#task-all").innerHTML = list.map(t => `<div class="chat-item" data-pick-task="${esc(t.id)}" role="button" tabindex="0"><span class="t"><b>${esc(t.title || "Task")}</b> <span class="muted small">${esc(t.status)}${t.steps ? ` · ${t.steps} steps` : ""}${t.project && t.project.name ? ` · ${esc(t.project.name)}` : ""}</span></span></div>`).join("") || `<p class="muted small">No tasks match.</p>`;
+  };
+  $$(".task-filters [data-tf]").forEach(b => b.onclick = () => { filter = b.dataset.tf; $$(".task-filters [data-tf]").forEach(x => x.classList.toggle("active", x === b)); draw(); });
+  $("#task-q").oninput = draw;
+  $("#task-all").onclick = e => { const it = e.target.closest("[data-pick-task]"); if (it) { closeSheet(); openTask(it.dataset.pickTask); } };
+  draw();
+}
+function taskItemMenu(a, tid) {
+  const t = (S.tasks || []).find(x => x.id === tid); if (!t) return;
+  showPop(a,
+    (t.status === "working" ? mi("stop", "Stop task", { icon: "stop" }) : "") +
+    (t.project ? mi("changes", "See what it changed", { icon: "file" }) : "") +
+    mi("delete", "Delete task", { icon: "trash", danger: 1 }),
+    async v => {
+      if (v === "stop") { try { await taskApi("sessions/" + tid + "/stop", {}); loadTasks(); toast("Task stopped."); } catch (e) { toast(e.message); } }
+      else if (v === "changes") { await openTask(tid); changesSheet(); }
+      else if (v === "delete") sheet(`<h3>Delete this task?</h3><p>"${esc(t.title || "Task")}" will be stopped if running and removed from Potluck.</p><div class="foot"><button class="btn ghost" data-a="close">Cancel</button><button class="btn danger" data-a="yes">Delete</button></div>`, {
+        yes: async () => {
+          closeSheet();
+          await taskApi("sessions/" + tid + "/delete", {}).catch(e => toast(e.message));
+          S.tasks = (S.tasks || []).filter(x => x.id !== tid);
+          const local = S.chats.find(c => c.session === tid);
+          if (local) await deleteChat(local.id, true);
+          if (S.cur && S.cur.session === tid) { closeTask(); S.task = null; S.cur = newChat(); drawAll(); } else drawProjects();
+        }
+      });
+    });
 }
 function projectsSheet() {
   const ps = ((S.ctx && S.ctx.projects) || []).filter(p => p.path);
@@ -538,10 +703,10 @@ async function restoreDraft() {
 }
 function dropDraft(id) { clearTimeout(draftTimer); if (id) Store.del("draft:" + id).catch(() => { }); }
 function titleFrom(text) { const t = text.replace(/\s+/g, " ").trim(); return t.length > 48 ? t.slice(0, 46).replace(/\s+\S*$/, "") + "…" : t || "New chat"; }
-async function deleteChat(id) {
+async function deleteChat(id, skipTaskConfirm) {
   deletedChats.add(id);
   const full = await Store.getChat(id).catch(() => null);
-  if (full && full.session && confirm("This chat is a task in Potluck. Delete the task too (it stops if it is running)?")) {
+  if (full && full.session && !skipTaskConfirm) {
     await taskApi("sessions/" + full.session + "/delete", {}).catch(e => toast(e.message));
     S.tasks = (S.tasks || []).filter(t => t.id !== full.session); drawProjects();
   }
@@ -554,6 +719,13 @@ function shownTasks() {
   if (!S.server || !S.server.owner) return [];
   return (S.tasks || []).slice().sort((a, b) => (b.status === "waiting") - (a.status === "waiting") || Date.parse(b.updated) - Date.parse(a.updated)).slice(0, 6);
 }
+function matchSnippet(text, q) {
+  if (!text || !q) return "";
+  const i = text.toLowerCase().indexOf(q);
+  if (i < 0) return "";
+  const start = Math.max(0, i - 24), end = Math.min(text.length, i + q.length + 44);
+  return (start > 0 ? "…" : "") + text.slice(start, end).replace(/\s+/g, " ").trim() + (end < text.length ? "…" : "");
+}
 function drawList() {
   const f = S.filter.trim().toLowerCase();
   // A task's chat is listed under Tasks; here only when it is not among the tasks shown there.
@@ -565,7 +737,10 @@ function drawList() {
   for (const [name, test] of groups) {
     const items = list.filter(c => !used.has(c.id) && test(c)); items.forEach(c => used.add(c.id));
     if (!items.length) continue;
-    h += `<h4>${name}</h4>` + items.map(c => `<div class="chat-item ${S.cur && c.id === S.cur.id ? "on" : ""}" data-id="${esc(c.id)}" tabindex="0" role="button">${c.starred ? `<span class="ic star">${icon("star")}</span>` : ""}<span class="t">${esc(c.title || "New chat")}</span><button class="icon" data-a="chat-more" data-id="${esc(c.id)}" title="More" aria-label="More">${ic("more")}</button></div>`).join("");
+    h += `<h4>${name}</h4>` + items.map(c => {
+      const snip = f && !(c.title || "").toLowerCase().includes(f) ? matchSnippet(c.text, f) : "";
+      return `<div class="chat-item ${S.cur && c.id === S.cur.id ? "on" : ""}" data-id="${esc(c.id)}" tabindex="0" role="button">${c.starred ? `<span class="ic star">${icon("star")}</span>` : ""}<span class="t">${esc(c.title || "New chat")}${snip ? `<span class="search-snip">${esc(snip)}</span>` : ""}</span><button class="icon" data-a="chat-more" data-id="${esc(c.id)}" title="More" aria-label="More">${ic("more")}</button></div>`;
+    }).join("");
   }
   $("#chat-list").innerHTML = h || `<div class="empty-list">${f ? "No chats match." : "Your chats will appear here. They are kept in this browser only."}</div>`;
 }
@@ -582,7 +757,7 @@ function statLine(st) {
 }
 function toolLabel(c, res) {
   let a = {}; try { a = JSON.parse(c.args || "{}"); } catch { }
-  const p = `<span class="path">${esc(a.path || "a file")}</span>`, q = `<span class="path">${esc(a.query || "")}</span>`, where = a.path ? "in " + p : "in your folder";
+  const p = `<span class="path">${esc(a.path || a.file || "a file")}</span>`, q = `<span class="path">${esc(a.query || a.pattern || a.symbol || "")}</span>`, where = a.path ? "in " + p : "in your folder";
   const forms = { // while it happens, once done, when not allowed
     list_files: [`Looking at the files ${where}`, `Looked at the files ${where}`, `Asked to look at the files ${where}`],
     read_file: [`Reading ${p}`, `Read ${p}`, `Asked to read ${p}`],
@@ -592,6 +767,24 @@ function toolLabel(c, res) {
     run_command: [`Running <span class="path">${esc(shortCmd(a.command))}</span>`, `Ran <span class="path">${esc(shortCmd(a.command))}</span>`, `Asked to run <span class="path">${esc(shortCmd(a.command))}</span>`],
     use_skill: [`Loading the skill <span class="path">${esc(a.name || "")}</span>`, `Loaded the skill <span class="path">${esc(a.name || "")}</span>`, `Asked to load the skill <span class="path">${esc(a.name || "")}</span>`],
     run_applescript: [`Driving an app: <span class="path">${esc(shortCmd(a.script))}</span>`, `Drove an app: <span class="path">${esc(shortCmd(a.script))}</span>`, `Asked to drive an app: <span class="path">${esc(shortCmd(a.script))}</span>`],
+    code_map: [`Mapping project structure`, `Mapped project structure`, `Asked to map project structure`],
+    outline_file: [`Outlining ${p}`, `Outlined ${p}`, `Asked to outline ${p}`],
+    find_definition: [`Finding definition of ${q}`, `Found definition of ${q}`, `Asked to find definition of ${q}`],
+    find_references: [`Finding references to ${q}`, `Found references to ${q}`, `Asked to find references to ${q}`],
+    update_plan: [`Updating task plan`, `Updated task plan`, `Asked to update task plan`],
+    remember: [`Saving project memory`, `Saved project memory`, `Asked to save project memory`],
+    delegate: [`Delegating to crew: <span class="path">${esc(shortCmd(a.task || a.prompt))}</span>`, `Delegated to crew: <span class="path">${esc(shortCmd(a.task || a.prompt))}</span>`, `Asked to delegate to crew`],
+    report_finding: [`Recording review finding`, `Recorded review finding`, `Asked to record review finding`],
+    request_permissions: [`Requesting permissions`, `Requested permissions`, `Asked for permissions`],
+    ask_user: [`Asking you a question`, `Asked you a question`, `Asked you a question`],
+    browser_open: [`Opening <span class="path">${esc(shortCmd(a.url))}</span>`, `Opened <span class="path">${esc(shortCmd(a.url))}</span>`, `Asked to open <span class="path">${esc(shortCmd(a.url))}</span>`],
+    browser_click: [`Clicking on page`, `Clicked on page`, `Asked to click on page`],
+    browser_type: [`Typing in browser`, `Typed in browser`, `Asked to type in browser`],
+    browser_read: [`Reading web page`, `Read web page`, `Asked to read web page`],
+    browser_screenshot: [`Taking browser screenshot`, `Took browser screenshot`, `Asked to take browser screenshot`],
+    screen_capture: [`Capturing screen`, `Captured screen`, `Asked to capture screen`],
+    screen_click: [`Clicking on screen`, `Clicked on screen`, `Asked to click on screen`],
+    screen_type: [`Typing on screen`, `Typed on screen`, `Asked to type on screen`],
   }[c.name] || (c.name.startsWith("mcp__") ? (n => [`Using ${n}`, `Used ${n}`, `Asked to use ${n}`])(esc(c.name.slice(5).replace("__", ": "))) : [`Using ${esc(c.name)}`, `Used ${esc(c.name)}`, `Asked to use ${esc(c.name)}`]);
   return forms[!res ? 0 : res.state === "ok" ? 1 : 2];
 }
@@ -605,6 +798,25 @@ function assistantHTML(m, live) {
   if (m.reasoning) h += `<details class="think"${live && !m.content ? " open" : ""}><summary>${ic("bulb")}<span>${live && !m.content ? "Thinking…" : "Thought about it"}</span></summary><div class="t">${esc(m.reasoning)}</div></details>`;
   if (m.content) h += MD.render(m.content);
   return h;
+}
+function renderUserContent(content) {
+  const blocks = [];
+  const rest = String(content || "").replace(/<file name="([^"]+)">\n?([\s\S]*?)\n?<\/file>\s*/g, (_, name, body) => {
+    blocks.push({ name, body });
+    return "";
+  }).trim();
+  let out = "";
+  if (blocks.length) {
+    out += `<div class="files">` + blocks.map(b => `<details class="tool"><summary>${ic("file")}<span>Attached <span class="path">${esc(b.name)}</span></span><span class="state">${bytes(b.body.length)}</span></summary><div class="out">${esc(b.body.slice(0, 8000))}${b.body.length > 8000 ? "\n[truncated]" : ""}</div></details>`).join("") + `</div>`;
+  }
+  if (rest) out += `<div class="bubble">${esc(rest)}</div>`;
+  return out;
+}
+function planCardHTML(plan) {
+  if (!plan || !plan.length) return "";
+  const done = plan.filter(p => p.done).length;
+  return `<div class="wrap"><details class="plan-card"${done < plan.length ? " open" : ""}><summary>${ic("shield")}<span>Plan (${done}/${plan.length} done)</span></summary><ul class="plan-list">` +
+    plan.map(p => `<li class="${p.done ? "done" : ""}"><span>${p.done ? "✓" : "○"}</span><span>${esc(p.step)}</span></li>`).join("") + `</ul></details></div>`;
 }
 function drawThread() {
   const c = S.cur, el = $("#thread");
@@ -620,10 +832,17 @@ function drawThread() {
   const results = {}; c.messages.forEach(m => { if (m.role === "tool") results[m.callId] = m; });
   let h = c.summary ? `<div class="wrap"><details class="think"><summary>${ic("file")}<span>Continued from an earlier chat. Its summary is included.</span></summary><div class="t">${esc(c.summary)}</div></details></div>` : "";
   const lastUser = c.messages.map(m => m.role).lastIndexOf("user");
+  const lastMsg = c.messages[c.messages.length - 1];
   c.messages.forEach((m, i) => {
     if (m.role === "user") {
-      const files = (m.files || []).map(f => `<span class="chip ${f.skipped ? "bad" : ""}" title="${esc(f.skipped || "")}">${ic("file")}<span class="n">${esc(f.name)}</span><small>${f.skipped ? "not included" : bytes(f.size)}</small></span>`).join("");
-      h += `<div class="msg user ${i === lastUser ? "last" : ""}" data-i="${i}">${files ? `<div class="files">${files}</div>` : ""}${m.content ? `<div class="bubble">${esc(m.content)}</div>` : ""}<div class="acts">${m.branches && m.branches.length > 1 ? `<span class="versions"><button class="icon" data-a="branch" data-d="-1" title="Earlier version" aria-label="Earlier version" ${m.bi === 0 ? "disabled" : ""}>‹</button><span>${m.bi + 1} / ${m.branches.length}</span><button class="icon" data-a="branch" data-d="1" title="Later version" aria-label="Later version" ${m.bi === m.branches.length - 1 ? "disabled" : ""}>›</button></span>` : ""}${isTask() ? "" : `<button class="icon" data-a="edit-msg" title="Edit and resend" aria-label="Edit and resend">${ic("edit")}</button>`}<button class="icon" data-a="copy-msg" title="Copy" aria-label="Copy">${ic("copy")}</button></div></div>`;
+      if (m.injected || m.gitContext) {
+        const label = m.gitContext ? "Project git context (auto-included)" : /^Your crew explored/i.test(m.content || "") ? "Crew exploration notes" : "Earlier task summary";
+        h += `<div class="wrap"><details class="think"><summary>${ic("file")}<span>${esc(label)}</span></summary><div class="t">${esc(m.content || "")}</div></details></div>`;
+        return;
+      }
+      const files = (m.files || []).map(f => `<span class="chip ${f.skipped ? "bad" : ""}" title="${esc(f.skipped || "")}">${f.image ? `<img class="thumb" src="${esc(f.image)}" alt="">` : ic("file")}<span class="n">${esc(f.name)}</span><small>${f.skipped ? "not included" : f.image ? "image" : bytes(f.size)}</small></span>`).join("");
+      const trailingNoReply = !isTask() && !S.gen && i === c.messages.length - 1;
+      h += `<div class="msg user ${i === lastUser ? "last" : ""}" data-i="${i}">${files ? `<div class="files">${files}</div>` : ""}${m.content ? renderUserContent(m.content) : ""}<div class="acts">${m.branches && m.branches.length > 1 ? `<span class="versions"><button class="icon" data-a="branch" data-d="-1" title="Earlier version" aria-label="Earlier version" ${m.bi === 0 ? "disabled" : ""}>‹</button><span>${m.bi + 1} / ${m.branches.length}</span><button class="icon" data-a="branch" data-d="1" title="Later version" aria-label="Later version" ${m.bi === m.branches.length - 1 ? "disabled" : ""}>›</button></span>` : ""}${trailingNoReply ? `<button class="icon" data-a="retry" title="Send again" aria-label="Send again">${ic("retry")}</button>` : ""}${isTask() ? "" : `<button class="icon" data-a="edit-msg" title="Edit and resend" aria-label="Edit and resend">${ic("edit")}</button>`}<button class="icon" data-a="copy-msg" title="Copy" aria-label="Copy">${ic("copy")}</button></div></div>`;
     } else if (m.role === "assistant") {
       const next = c.messages[i + 1], endOfTurn = !next || next.role === "user";
       const live = S.gen && S.gen.msg === m;
@@ -635,15 +854,29 @@ function drawThread() {
     }
   });
   if (isTask() && S.task) {
+    if (S.task.plan && S.task.plan.length) h += planCardHTML(S.task.plan);
     if (S.task.q) h += questionCard(S.task.q);
-    else if (S.task.status === "working" && !S.task.live) h += `<div class="wrap"><div class="waiting"><span class="spin"></span><span>${esc(S.task.error || "Working on it. You can close this page; the task keeps going in Potluck.")}</span></div></div>`;
-    else if (S.task.status === "error" || S.task.status === "stopped") h += `<div class="wrap"><div class="err">${esc(S.task.error || (S.task.status === "stopped" ? "Stopped." : "Something went wrong."))}</div></div>`;
+    else if (S.task.status === "working" && !S.task.live) {
+      const pills = [];
+      if (S.task.steps) pills.push(`<span class="pill">Step ${S.task.steps}</span>`);
+      if (S.task.startedAt) pills.push(`<span class="pill" id="task-elapsed">${fmtElapsed(Date.now() - S.task.startedAt)}</span>`);
+      if (S.task.tool) pills.push(`<span class="pill">${esc(S.task.tool)}${S.task.toolTarget ? ": " + esc(S.task.toolTarget) : ""}</span>`);
+      h += `<div class="wrap">${pills.length ? `<div class="task-progress">${pills.join("")}</div>` : ""}<div class="waiting"><span class="spin"></span><span>${esc(S.task.error || "Working on it. You can close this page; the task keeps going in Potluck.")}</span></div></div>`;
+    } else if (S.task.status === "error" || S.task.status === "stopped") {
+      h += `<div class="wrap"><div class="err">${esc(S.task.error || (S.task.status === "stopped" ? "Stopped." : "Something went wrong."))} <button class="btn small" data-a="task-resume" style="margin-left:8px">Resume</button></div></div>`;
+    }
     // What the last run did, from Potluck's own record of it (not the model's word).
     if (S.task.report && S.task.status !== "working" && !S.task.q) h += `<div class="wrap"><div class="report"><b>Report</b><pre>${esc(S.task.report)}</pre>${S.cur.project ? `<button class="btn small ghost" data-a="task-changes">See what it changed</button>` : ""}</div></div>`;
   }
   el.innerHTML = h;
+  updateJumpBtn();
 }
-function scrollDown(force) { const el = $("#thread"); if (force || el.scrollHeight - el.scrollTop - el.clientHeight < 160) el.scrollTop = el.scrollHeight; }
+function updateJumpBtn() {
+  const el = $("#thread"), btn = $("#jump-bottom");
+  if (!el || !btn) return;
+  btn.hidden = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 240;
+}
+function scrollDown(force) { const el = $("#thread"); if (force || el.scrollHeight - el.scrollTop - el.clientHeight < 160) el.scrollTop = el.scrollHeight; updateJumpBtn(); }
 let rafPending = false;
 function drawLive() { // redraw only the message being written
   if (rafPending) return; rafPending = true;
@@ -681,8 +914,9 @@ window.addEventListener("beforeunload", e => { if (S.gen) { e.preventDefault(); 
 function drawChips() {
   let h = "";
   if (S.cur && S.cur.project && S.cur.project.root) h += `<span class="chip folder" title="${esc(S.cur.project.root)}">${ic("folder")}<span class="n">${esc(S.cur.project.name)}</span><small>${S.proj && S.proj.error ? esc(S.proj.error) : "project" + (S.proj && S.proj.instrFile ? " · follows " + esc(S.proj.instrFile) : "")}</small></span>`;
+  if (S.cur && S.cur.mode === "review" && !S.cur.session) h += `<span class="chip review" title="Read-only code review: every finding is checked against the code before it is reported">${ic("shield")}<span class="n">Review (read-only)</span><button type="button" data-a="exit-review" title="Switch back to normal task" aria-label="Switch back to normal task">×</button></span>`;
   if (S.folder) h += `<span class="chip folder" title="${S.folder.kind === "handle" ? "The model can work in this folder, within the permission level you chose." : "A read-only copy of this folder."}">${ic("folder")}<span class="n">${esc(S.folder.name)}</span><small>${S.folder.needsAccess ? "click to reconnect" : S.folder.kind === "snapshot" ? S.folder.files.size + " files, read-only" : "working folder"}</small><button type="button" data-a="detach" title="Remove folder" aria-label="Remove folder">×</button></span>`;
-  h += S.pending.map((f, i) => `<span class="chip ${f.skipped ? "bad" : ""}" title="${esc(f.skipped || (f.pasted ? "Click to put this text back in the message box" : f.name))}"${f.pasted ? ` data-pasted="${i}" style="cursor:pointer"` : ""}>${ic("file")}<span class="n">${esc(f.name)}</span><small>${f.skipped ? "cannot be read" : f.image ? "picture" : "about " + num(estTokens(f.text.length)) + " tokens"}</small><button type="button" data-a="unattach" data-i="${i}" title="Remove" aria-label="Remove">×</button></span>`).join("");
+  h += S.pending.map((f, i) => `<span class="chip ${f.skipped ? "bad" : ""}" title="${esc(f.skipped || (f.pasted ? "Click to put this text back in the message box" : f.name))}"${f.pasted ? ` data-pasted="${i}" style="cursor:pointer"` : ""}${f.skipped ? ` data-skip="${i}" style="cursor:pointer"` : ""}>${f.image ? `<img class="thumb" src="${esc(f.image)}" alt="">` : ic("file")}<span class="n">${esc(f.name)}</span><small>${f.skipped ? "skipped (click why)" : f.image ? "image" : "about " + num(estTokens(f.text.length)) + " tokens"}</small><button type="button" data-a="unattach" data-i="${i}" title="Remove" aria-label="Remove">×</button></span>`).join("");
   $("#chips").innerHTML = h;
   drawFine();
 }
@@ -711,15 +945,19 @@ function drawTools() {
   send.disabled = !g && !tw && !$("#input").value.trim() && !S.pending.some(f => !f.skipped);
   $("#input").placeholder = isTask() && S.task && S.task.q ? "Enter = Yes · Backspace = No · or type your own answer" : isTask() ? "Give the task to Potluck; it keeps going if you close this page" : "Message Potluck";
   if (isTask() && S.cur.approveAll) { ag.innerHTML = `${ic("term")}<span>Approving everything</span>`; ag.classList.add("warn"); }
-  const used = S.cur ? S.cur.used : 0, frac = Math.min(1, used / ctxSize()), C = 2 * Math.PI * 9;
+  const used = S.cur ? S.cur.used : 0, ctx = ctxSize(), frac = Math.min(1, used / ctx), C = 2 * Math.PI * 9;
+  const fmtK = n => n >= 1000 ? (n >= 10000 ? Math.round(n / 1000) : (n / 1000).toFixed(1)) + "k" : String(n);
   const ring = $("#usage"); ring.className = "ring" + (frac > 0.92 ? " full" : frac > 0.75 ? " warn" : "");
-  ring.innerHTML = `<svg viewBox="0 0 24 24"><circle class="bg" cx="12" cy="12" r="9"/><circle class="fg" cx="12" cy="12" r="9" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - frac)}"/></svg>`;
-  ring.title = `Conversation memory ${Math.round(frac * 100)}% used`;
+  ring.innerHTML = `<svg viewBox="0 0 24 24"><circle class="bg" cx="12" cy="12" r="9"/><circle class="fg" cx="12" cy="12" r="9" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - frac)}"/></svg>` + (used > 0 ? `<span class="utxt">${fmtK(used)}/${fmtK(ctx)}</span>` : "");
+  ring.title = `Conversation memory ${Math.round(frac * 100)}% used (${num(used)} / ${num(ctx)} tokens)`;
 }
 function drawHeader() {
   const c = S.cur;
   $("#chat-title").textContent = c.title || "New chat";
   $("#chat-star").innerHTML = ic("star"); $("#chat-star").classList.toggle("on", c.starred);
+  const chBtn = $("#chat-changes"), revBtn = $("#chat-review");
+  if (chBtn) chBtn.hidden = !(isTask() && c.project && c.session);
+  if (revBtn) revBtn.hidden = !(c.project && c.project.root && !c.session && c.mode !== "review");
   document.title = (c.title ? c.title + " · " : "") + "Potluck chat";
 }
 function drawAll() { drawHeader(); drawList(); drawProjects(); drawThread(); drawChips(); drawTools(); scrollDown(true); }
@@ -752,9 +990,10 @@ async function readAttachment(file) {
   return a;
 }
 async function addFiles(files) {
-  for (const f of files) S.pending.push(await readAttachment(f));
-  const bad = S.pending.filter(f => f.skipped).length;
-  if (bad) toast(bad === 1 ? "One file cannot be read; hover over it to see why." : bad + " files cannot be read; hover to see why.");
+  for (const f of files) { const a = await readAttachment(f); a.type = f.type || ""; S.pending.push(a); }
+  const bad = S.pending.filter(f => f.skipped);
+  if (bad.length === 1) toast(bad[0].name + ": " + bad[0].skipped);
+  else if (bad.length > 1) toast(bad.length + " files could not be read; click a red chip to see why.");
   drawChips(); drawTools();
 }
 
@@ -1154,8 +1393,17 @@ async function streamOnce(msg, signal) {
       if (ch.finish_reason) finish = ch.finish_reason;
     }
     if (j.usage || j.timings) {
-      const u = j.usage || {}, t = j.timings || {};
-      msg.stats = { in: u.prompt_tokens || t.prompt_n || 0, out: u.completion_tokens || t.predicted_n || 0, tps: t.predicted_per_second || 0, ptps: t.prompt_per_second || 0, ms: (t.prompt_ms || 0) + (t.predicted_ms || 0), fresh: t.prompt_n || 0 };
+      const u = j.usage || {}, t = j.timings || {}, prev = msg.stats || {};
+      const inTok = u.prompt_tokens || ((t.prompt_n || 0) + (t.cache_n || 0)) || prev.in || 0;
+      const outTok = u.completion_tokens || t.predicted_n || prev.out || 0;
+      msg.stats = {
+        in: inTok,
+        out: outTok,
+        tps: t.predicted_per_second || prev.tps || 0,
+        ptps: t.prompt_per_second || prev.ptps || 0,
+        ms: ((t.prompt_ms || 0) + (t.predicted_ms || 0)) || prev.ms || 0,
+        fresh: t.prompt_n || prev.fresh || 0,
+      };
     }
     drawLive();
   };
@@ -1256,7 +1504,10 @@ async function generate() {
     if (S.settings.speak && last && last.role === "assistant" && last.content) speakText(last.content);
   }
 }
-function stop() { if (!S.gen) return; S.gen.cancelAsk && S.gen.cancelAsk(); S.gen.abort.abort(); }
+function stop() {
+  if (S.gen) { S.gen.cancelAsk && S.gen.cancelAsk(); S.gen.abort.abort(); return; }
+  if (isTask() && S.task && S.task.status === "working") taskStop();
+}
 async function send(text) {
   if (S.gen || S.compacting || S.sending) return;
   const t = (text ?? $("#input").value).trim(), files = S.pending;
@@ -1266,7 +1517,11 @@ async function send(text) {
   try {
     stopDictation();
     dropDraft(S.cur && S.cur.id);
-    if (isTask()) { S.pending = []; drawChips(); return await taskSend(t, files); }
+    if (isTask()) {
+      if (S.task && S.task.q) return await taskAnswer(t);
+      S.pending = []; drawChips();
+      return await taskSend(t, files);
+    }
     const c = S.cur;
     c.messages.push({ id: uid(), role: "user", content: t, files: files.length ? files : undefined, t: Date.now() });
     if (!c.title) c.title = titleFrom(t || files[0].name);
@@ -1306,17 +1561,29 @@ async function switchBranch(i, step) {
   b.tail = null;
   await saveChat(c); drawThread(); drawTools();
 }
-async function retry() {
+async function retry(atIndex) {
   if (S.gen || S.sending) return;
-  if (isTask()) return toast("A task runs in Potluck: send a message to have it try again."); const c = S.cur, i = c.messages.map(m => m.role).lastIndexOf("user"); if (i < 0) return;
+  if (isTask()) return toast("A task runs in Potluck: send a message to have it try again.");
+  const c = S.cur;
+  let i = -1;
+  if (typeof atIndex === "number" && atIndex >= 0 && atIndex < c.messages.length) {
+    for (let j = atIndex; j >= 0; j--) { if (c.messages[j].role === "user") { i = j; break; } }
+  } else {
+    i = c.messages.map(m => m.role).lastIndexOf("user");
+  }
+  if (i < 0) return;
   const hasReply = c.messages.slice(i + 1).some(m => m.role === "assistant" && (m.content || (m.calls && m.calls.length)));
   if (hasReply) branchFrom(i, c.messages[i].content); else c.messages.length = i + 1;
   drawThread(); await generate();
 }
 function editMessage(i) {
   if (S.gen || isTask()) return; const el = $(`.msg[data-i="${i}"]`), m = S.cur.messages[i]; if (!el || !m) return;
-  el.innerHTML = `<div class="edit-box"><textarea>${esc(m.content)}</textarea><div class="row"><button class="btn small ghost" data-a="edit-cancel">Cancel</button><button class="btn small" data-a="edit-save" data-i="${i}">Send again</button></div></div>`;
+  el.innerHTML = `<div class="edit-box"><textarea>${esc(m.content)}</textarea><div class="row"><span class="muted small" style="margin-right:auto">${MOD}Enter to send · Esc to cancel</span><button class="btn small ghost" data-a="edit-cancel">Cancel</button><button class="btn small" data-a="edit-save" data-i="${i}">Send again</button></div></div>`;
   const ta = $("textarea", el); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  ta.onkeydown = e => {
+    if (e.key === "Escape") { e.preventDefault(); drawThread(); }
+    else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); const saveBtn = $('[data-a="edit-save"]', el); saveBtn && saveBtn.click(); }
+  };
 }
 // compact summarizes the chat into a fresh one; with resend, the last message (the one that no
 // longer fitted) is asked again there.
@@ -1410,20 +1677,46 @@ function attachMenu(a) {
     (S.folder ? mi("detach", "Remove the folder", { icon: "x" }) : ""),
     v => v === "files" ? $("#file-input").click() : v === "folder" ? pickFolder() : setFolder(null));
 }
+function activeGrantSummary() {
+  const g = S.task && S.task.grants;
+  if (!g) return [];
+  const items = [];
+  if (g.commands) items.push("commands");
+  if (g.writes) items.push("file edits");
+  if (g.reads) items.push("file reads");
+  if (g.browser) items.push("browser");
+  if (g.screen) items.push("screen");
+  if (g.memory) items.push("memory");
+  if (g.connectors) Object.keys(g.connectors).forEach(k => g.connectors[k] && items.push("connector: " + k));
+  return items;
+}
 function permMenu(a) {
-  showPop(a, `<h5>What the model may do with ${esc(S.folder ? S.folder.name : "your folder")}</h5>` + Object.entries(PERMS).map(([k, p]) => mi(k, p.name, { on: S.settings.perm === k, check: 1, d: p.d, disabled: k === "edit" && S.folder && S.folder.kind !== "handle" })).join("") +
-    (S.folder && S.folder.kind !== "handle" ? `<div class="note">This folder is a read-only copy, so the model cannot change it.</div>` : ""),
+  const folderName = (S.cur && S.cur.project && S.cur.project.name) || (S.folder && S.folder.name) || "your folder";
+  const grants = activeGrantSummary();
+  showPop(a, `<h5>What the model may do with ${esc(folderName)}</h5>` + Object.entries(PERMS).map(([k, p]) => mi(k, p.name, { on: S.settings.perm === k, check: 1, d: p.d, disabled: k === "edit" && S.folder && S.folder.kind !== "handle" })).join("") +
+    (S.folder && S.folder.kind !== "handle" ? `<div class="note">This folder is a read-only copy, so the model cannot change it.</div>` : "") +
+    (grants.length && S.cur && S.cur.session ? `<hr><div class="note">Active approvals: ${esc(grants.join(", "))}</div>` + mi("forget-grants", "Reset saved approvals", { icon: "x", danger: 1, d: "Clears remembered approvals for this task and project" }) : ""),
     async v => {
+      if (v === "forget-grants") {
+        try { await taskApi("sessions/" + S.cur.session + "/forget-grants", {}); if (S.task) S.task.grants = {}; toast("Saved approvals cleared."); } catch (e) { toast(e.message); }
+        return;
+      }
       S.settings.perm = v; saveSettings(); taskPolicySync();
       if (v === "edit" && S.folder && S.folder.kind === "handle") { try { await S.folder.handle.requestPermission({ mode: "readwrite" }); } catch { } }
       drawTools(); drawFine(); toast(PERMS[v].name + ": " + PERMS[v].d);
     });
 }
 function agentMenu(a) {
+  const grants = activeGrantSummary();
   showPop(a, `<h5>Agent mode: may the model run things on this computer?</h5>` + Object.entries(AGENT).map(([k, p]) => mi(k, p.name, { on: S.settings.agent === k, check: 1, d: p.d })).join("") +
     (isTask() ? `<hr>` + mi("all", S.cur.approveAll ? "Stop approving everything" : "Approve everything in this task…", { icon: "shield", d: "Nothing asks: commands, file changes, connectors, apps. Experimental; for tasks you leave running unattended.", danger: !S.cur.approveAll }) : "") +
+    (grants.length && S.cur && S.cur.session ? mi("forget-grants", "Reset saved approvals (" + grants.length + ")", { icon: "x", danger: 1, d: "Active: " + grants.join(", ") }) : "") +
     `<div class="note">Commands start in ${esc((S.server && S.server.agentDir) || "your home folder")}. Change that in Potluck's control panel, under Models, "On this computer". Only works on the computer running Potluck.</div>`,
-    v => {
+    async v => {
+      if (v === "forget-grants") {
+        try { await taskApi("sessions/" + S.cur.session + "/forget-grants", {}); if (S.task) S.task.grants = {}; toast("Saved approvals cleared."); } catch (e) { toast(e.message); }
+        return;
+      }
       if (v === "all") return S.cur.approveAll ? (S.cur.approveAll = false, saveChat(S.cur), taskPolicySync(), drawTools(), toast("Approve everything is off.")) : approveAllSheet();
       S.settings.agent = v; saveSettings(); taskPolicySync(); drawTools(); toast(AGENT[v].name + ": " + AGENT[v].d);
     });
@@ -1432,17 +1725,20 @@ async function modelMenu(a) {
   try { S.models = await api("/potluck/models"); } catch (e) { S.models = { models: [], canSwitch: false, error: e.message }; }
   const m = S.models, cur = S.server && S.server.model && S.server.model.file;
   const ext = S.settings.extModel, idx = x => m.models.indexOf(x);
-  const local = m.models.filter(x => !(x.node || "").startsWith("ext:")), others = m.models.filter(x => (x.node || "").startsWith("ext:"));
+  const crew = m.models.filter(x => isCrewModel(x.file));
+  const others = m.models.filter(x => (x.node || "").startsWith("ext:") && !isCrewModel(x.file));
+  const local = m.models.filter(x => !(x.node || "").startsWith("ext:") && !isCrewModel(x.file));
   let h = `<h5>Models on your computers</h5>` + (local.length ? local.map(x => mi("m" + idx(x), esc(x.title || x.file), { on: x.running && !ext, check: 1, d: `${gb(x.size)} · on ${esc(x.nodeName)}${x.running ? " · running now" : ""}`, disabled: !m.canSwitch && !x.running })).join("") : `<div class="note">No models are downloaded yet.</div>`);
+  if (crew.length) h += `<h5>Crew (helper models)</h5>` + crew.map(x => mi("m" + idx(x), esc(x.title), { on: ext === x.file, check: 1, d: `${esc(x.nodeName)}${x.ctx ? " · " + num(x.ctx) + " ctx" : ""}` })).join("");
   if (others.length) h += `<h5>Your other AI setups</h5>` + others.map(x => mi("m" + idx(x), esc(x.title), { on: ext === x.file, check: 1, d: "from " + esc(x.nodeName) })).join("");
-  h += `<hr>` + (running() ? mi("ctx", "Conversation memory", { icon: "chip", d: `${num(ctxSize())} tokens. Change it by reloading the model.`, disabled: !m.canSwitch }) : "");
+  h += `<hr>` + (running() ? mi("ctx", "Conversation memory", { icon: "chip", d: `${num(ctxSize())} tokens. Change it by reloading the model.`, disabled: !m.canSwitch || isCrewModel(ext) }) : "");
   h += m.canSwitch ? mi("panel", "Find and download more models", { icon: "plus", d: "Opens the control panel" }) : `<div class="note">Only the computer running Potluck can switch models.</div>`;
   showPop(a, h, v => {
     if (v === "panel") return window.open(S.server.panel + "/#models", "_blank", "noopener");
     if (v === "ctx") return switchSheet(m.models.find(x => x.running) || { file: cur, title: modelTitle(), running: true });
     const x = m.models[+v.slice(1)]; if (!x) return;
-    if ((x.node || "").startsWith("ext:")) { S.settings.extModel = x.file; S.settings.extTitle = x.nodeName + ": " + x.title; saveSettings(); drawStatus && drawStatus(); return toast("Chatting with " + x.title + " from " + x.nodeName + "."); }
-    if (S.settings.extModel) { S.settings.extModel = ""; S.settings.extTitle = ""; saveSettings(); drawStatus && drawStatus(); if (x.running) return toast("Back to " + (x.title || x.file) + "."); }
+    if (isCrewModel(x.file) || (x.node || "").startsWith("ext:")) { S.settings.extModel = x.file; S.settings.extTitle = isCrewModel(x.file) ? x.title : x.nodeName + ": " + x.title; saveSettings(); drawStatus && drawStatus(); drawTools(); return toast("Chatting with " + x.title + "."); }
+    if (S.settings.extModel) { S.settings.extModel = ""; S.settings.extTitle = ""; saveSettings(); drawStatus && drawStatus(); drawTools(); if (x.running) return toast("Back to " + (x.title || x.file) + "."); }
     if (!x.running) switchSheet(x);
   });
 }
@@ -1460,6 +1756,7 @@ function usageSheet() {
   const c = S.cur, s = S.server || {}, ctx = ctxSize(), frac = Math.min(1, c.used / ctx), d = S.usage.days[today()] || { in: 0, out: 0, ms: 0, replies: 0 }, t = S.usage.total;
   const speed = x => x.ms > 0 && x.out ? (x.out / (x.ms / 1000)).toFixed(1) + " tokens/s overall" : "";
   const nodes = (s.nodes || []).filter(n => n.role).map(n => `<span>${esc(n.name)} ${n.role === "head" ? "(runs the model)" : ""}</span><span>${n.held ? gb(n.held) + " of the model" : ""}${n.linkMs ? " · " + Math.round(n.linkMs) + " ms away" : ""}</span>`).join("");
+  const crew = (s.crew || []).map(cm => `<span>${esc(cm.name)} (${esc(cm.nodeName)})</span><span>${esc(cm.phase)}${cm.ctx ? " · " + num(cm.ctx) + " ctx" : ""}</span>`).join("");
   sheet(`<h3>Usage</h3><p class="muted">Everything runs on your own computers. There are no limits and nothing is billed; these numbers are for your information.</p>
     <h4>This chat's memory</h4><div class="meter"><i style="width:${(frac * 100).toFixed(1)}%"></i></div>
     <div class="kv"><span>Used</span><span>${num(c.used)} of ${num(ctx)} tokens (${Math.round(frac * 100)}%)</span></div>
@@ -1468,6 +1765,7 @@ function usageSheet() {
     <h4>Today</h4><div class="kv"><span>Replies</span><span>${num(d.replies)}</span><span>Tokens read / written</span><span>${num(d.in)} / ${num(d.out)}</span><span>Time working</span><span>${dur(d.ms)}</span></div>
     <h4>All time, in this browser</h4><div class="kv"><span>Replies</span><span>${num(t.replies)}</span><span>Tokens read / written</span><span>${num(t.in)} / ${num(t.out)}</span><span>Time working</span><span>${dur(t.ms)}</span></div>
     ${nodes ? `<h4>Computers working right now</h4><div class="kv">${nodes}</div>` : ""}
+    ${crew ? `<h4>Crew (helper models)</h4><div class="kv">${crew}</div>` : ""}
     <div class="foot"><button class="btn" data-a="close">Done</button></div>`);
 }
 function chatMenu(a, id) {
@@ -1532,19 +1830,43 @@ async function schedulesSheet() {
 }
 // What the task changed in its project, file by file, with undo (taskchanges.go).
 async function changesSheet() {
+  if (!S.cur || !S.cur.session) return toast("No task is open.");
   let j;
   try { j = await taskApi("sessions/" + S.cur.session + "/changes"); } catch (e) { return toast(e.message); }
   const ch = (j.changes || []).filter(c => c.kind !== "same");
   const kind = { changed: "changed", created: "new file", deleted: "deleted since" };
-  sheet(`<h3>What this task changed</h3><p class="small muted">${esc(j.note || "")}</p>` +
-    (ch.length ? ch.map(c => `<details class="change"><summary><b>${esc(c.path)}</b> <span class="muted">${esc(kind[c.kind] || c.kind)}</span> <button class="btn small ghost" data-a="undo-file" data-p="${esc(c.path)}">Undo</button></summary><pre class="diff">${esc(c.diff || "")}</pre></details>`).join("") : `<p>No file changes are kept for this task.</p>`) +
-    `<div class="foot"><button class="btn ghost" data-a="close">Close</button>${ch.length ? `<button class="btn danger" data-a="undo-all">Undo all</button>` : ""}</div>`,
+  let confirmAll = false;
+  const rowsHTML = ch.map((c, idx) => {
+    const st = diffStats(c.diff);
+    return `<details class="change" data-ch-i="${idx}"${ch.length <= 3 ? " open" : ""}><summary><b>${esc(c.path)}</b> <span class="muted">${esc(kind[c.kind] || c.kind)}</span> <span class="diff-stats"><span class="add">+${st.add}</span> <span class="del">-${st.del}</span></span> <button class="btn small ghost" data-a="copy-diff" data-i="${idx}">Copy</button><button class="btn small ghost" data-a="undo-file" data-p="${esc(c.path)}" data-i="${idx}">Undo</button></summary><pre class="diff">${renderDiffHTML(c.diff || "")}</pre></details>`;
+  }).join("");
+  sheet(`<h3>What this task changed (${ch.length})</h3><p class="small muted">${esc(j.note || "")}</p><div id="ch-err"></div>` +
+    (ch.length ? `<div class="diff-head"><button class="btn small ghost" data-a="diff-expand">Expand all</button><button class="btn small ghost" data-a="diff-collapse">Collapse all</button></div>` + rowsHTML : `<p>No file changes are kept for this task.</p>`) +
+    `<div class="foot"><button class="btn ghost" data-a="close">Close</button>${ch.length ? `<button class="btn danger" data-a="undo-all" id="undo-all-btn">Undo all</button>` : ""}</div>`,
     {
-      "undo-file": async (b, e) => { e && e.preventDefault(); try { await taskApi("sessions/" + S.cur.session + "/revert", { path: b.dataset.p }); toast(b.dataset.p + " is back as it was."); changesSheet(); } catch (err) { toast(err.message); } },
-      "undo-all": async () => { try { const r = await taskApi("sessions/" + S.cur.session + "/revert", { path: "" }); toast(r.files + " files are back as they were."); changesSheet(); } catch (e) { toast(e.message); } },
+      "diff-expand": () => $$("#modal details.change").forEach(d => d.open = true),
+      "diff-collapse": () => $$("#modal details.change").forEach(d => d.open = false),
+      "copy-diff": (b, e) => { e && e.preventDefault(); const c = ch[+b.dataset.i]; if (c) copyText(c.diff || ""); },
+      "undo-file": async (b, e) => {
+        e && e.preventDefault();
+        try {
+          await taskApi("sessions/" + S.cur.session + "/revert", { path: b.dataset.p });
+          const row = b.closest("details.change");
+          if (row) row.remove();
+          toast(b.dataset.p + " is back as it was.");
+        } catch (err) {
+          const box = $("#ch-err"); if (box) box.innerHTML = `<div class="inline-warn">${esc(err.message)}</div>`;
+        }
+      },
+      "undo-all": async b => {
+        if (!confirmAll) { confirmAll = true; b.textContent = "Click again to confirm Undo all"; return; }
+        try { const r = await taskApi("sessions/" + S.cur.session + "/revert", { path: "" }); toast(r.files + " files are back as they were."); closeSheet(); }
+        catch (err) { confirmAll = false; b.textContent = "Undo all"; const box = $("#ch-err"); if (box) box.innerHTML = `<div class="inline-warn">${esc(err.message)}</div>`; }
+      },
     });
+  $("#modal .sheet").classList.add("wide");
 }
-function closeSheet() { $("#modal").hidden = true; $("#input").focus(); }
+function closeSheet() { $("#modal").hidden = true; $("#modal .sheet").classList.remove("wide"); $("#input").focus(); }
 function settingsSheet() {
   const s = S.settings;
   sheet(`<h3>Settings</h3>
@@ -1590,7 +1912,8 @@ const COMMANDS = [
   ["attach", "Attach files", () => $("#file-input").click()],
   ["folder", "Attach a folder for the model to work in", () => pickFolder()],
   ["agent", "Let the model run commands and drive apps on this computer", () => agentMenu($("#agent"))],
-  ["permissions", "Choose what the model may do with your folder", () => S.folder ? permMenu($("#perm")) : toast("Attach a folder first; permissions apply to it.")],
+  ["permissions", "Choose what the model may do with your folder", () => (S.folder || (S.cur && S.cur.project && S.cur.project.root)) ? permMenu($("#perm")) : toast("Attach a folder or open a project first; permissions apply to it.")],
+  ["changes", "See what this task changed in the project", () => changesSheet()],
   ["think", "Turn thinking before answering on or off", () => { S.settings.thinking = !S.settings.thinking; saveSettings(); taskPolicySync(); drawTools(); toast(S.settings.thinking ? "The model will think first. Slower, sometimes better." : "Thinking is off."); }],
   ["usage", "See memory and usage", () => usageSheet()],
   ["retry", "Have the model answer again", () => retry()],
@@ -1641,8 +1964,13 @@ function palette() {
   let sel = 0, items = [];
   const draw = () => {
     const q = $("#pal-q").value.trim().toLowerCase();
-    items = [...COMMANDS.filter(c => !q || c[0].includes(q) || c[1].toLowerCase().includes(q)).map(c => ({ label: c[1], k: "/" + c[0], run: c[2] })),
-    ...S.chats.filter(c => !q || (c.title || "").toLowerCase().includes(q) || (c.text || "").includes(q)).sort((a, b) => b.updated - a.updated).slice(0, q ? 30 : 8).map(c => ({ label: c.title || "New chat", k: "chat", run: () => openChat(c.id) }))];
+    const taskItems = (S.tasks || []).filter(t => !q || (t.title || "").toLowerCase().includes(q) || ((t.project && t.project.name) || "").toLowerCase().includes(q)).slice(0, q ? 20 : 5).map(t => ({ label: t.title || "Task", k: "task · " + t.status, run: () => openTask(t.id) }));
+    const projItems = ((S.ctx && S.ctx.projects) || []).filter(p => p.path && (!q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q))).slice(0, q ? 15 : 4).map(p => ({ label: p.name, k: "project", run: () => openProject(p.path, p.name) }));
+    const chatItems = S.chats.filter(c => !q || (c.title || "").toLowerCase().includes(q) || (c.text || "").includes(q)).sort((a, b) => b.updated - a.updated).slice(0, q ? 30 : 8).map(c => ({ label: c.title || "New chat", k: "chat", run: () => openChat(c.id) }));
+    items = [
+      ...COMMANDS.filter(c => !q || c[0].includes(q) || c[1].toLowerCase().includes(q)).map(c => ({ label: c[1], k: "/" + c[0], run: c[2] })),
+      ...taskItems, ...projItems, ...chatItems,
+    ];
     sel = Math.min(sel, Math.max(0, items.length - 1));
     $("#pal-list").innerHTML = items.map((it, i) => `<button class="mi ${i === sel ? "sel" : ""}" data-i="${i}"><span>${esc(it.label)}</span><span class="k">${esc(it.k)}</span></button>`).join("") || `<div class="note">Nothing matches.</div>`;
     const s = $("#pal-list .sel"); s && s.scrollIntoView({ block: "nearest" });
@@ -1687,7 +2015,15 @@ function wire() {
   const scrim = $("#side-scrim"); if (scrim) scrim.onclick = () => { if (!document.body.classList.contains("side-closed")) toggleSide(); };
   $("#new-chat").onclick = () => openChat();
   $("#chat-search").oninput = e => { S.filter = e.target.value; drawList(); };
-  $("#project-list").onclick = e => { if (e.target.closest("[data-a=new-task]")) return newTaskChat(); if (e.target.closest("[data-a=schedules]")) return schedulesSheet(); const tk = e.target.closest("[data-task]"); if (tk) return openTask(tk.dataset.task); if (e.target.closest("[data-a=all-projects]")) return projectsSheet(); const it = e.target.closest("[data-proj]"); if (it) openProject(it.dataset.proj, it.dataset.name); };
+  $("#project-list").onclick = e => {
+    const tm = e.target.closest("[data-a=task-more]"); if (tm) { e.stopPropagation(); return taskItemMenu(tm, tm.dataset.tid); }
+    if (e.target.closest("[data-a=new-task]")) return newTaskChat();
+    if (e.target.closest("[data-a=schedules]")) return schedulesSheet();
+    if (e.target.closest("[data-a=all-tasks]")) return tasksSheet();
+    const tk = e.target.closest("[data-task]"); if (tk) return openTask(tk.dataset.task);
+    if (e.target.closest("[data-a=all-projects]")) return projectsSheet();
+    const it = e.target.closest("[data-proj]"); if (it) openProject(it.dataset.proj, it.dataset.name);
+  };
   $("#project-list").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { const it = e.target.closest("[role=button]"); if (it) { e.preventDefault(); it.click(); } } };
   $("#chat-list").onclick = e => { const more = e.target.closest("[data-a=chat-more]"); if (more) { e.stopPropagation(); return chatMenu(more, more.dataset.id); } const it = e.target.closest(".chat-item"); if (it) openChat(it.dataset.id); };
   $("#chat-list").onkeydown = e => { if ((e.key === "Enter" || e.key === " ") && e.target.classList.contains("chat-item")) { e.preventDefault(); openChat(e.target.dataset.id); } };
@@ -1695,6 +2031,10 @@ function wire() {
   $("#open-settings").onclick = () => settingsSheet();
   $("#chat-title").onclick = () => { if ($("#chat-title").contentEditable !== "true") startRename(); };
   $("#chat-star").onclick = async () => { S.cur.starred = !S.cur.starred; await saveChat(); drawHeader(); };
+  if ($("#chat-changes")) $("#chat-changes").onclick = () => changesSheet();
+  if ($("#chat-review")) $("#chat-review").onclick = () => startReview();
+  if ($("#jump-bottom")) $("#jump-bottom").onclick = () => scrollDown(true);
+  $("#thread").addEventListener("scroll", updateJumpBtn, { passive: true });
   $("#chat-menu").onclick = e => chatMenu(e.currentTarget);
   $("#attach").onclick = e => attachMenu(e.currentTarget);
   $("#perm").onclick = e => permMenu(e.currentTarget);
@@ -1724,8 +2064,8 @@ function wire() {
     if (slashOpen && (e.key === "Tab" || e.key === "Enter")) { const b = $("#slash .sel"); if (b) { e.preventDefault(); input.value = ""; autosize(); hideSlash(); drawTools(); runSlash("/" + b.dataset.cmd); return; } }
     if (e.key === "Escape" && slashOpen) { hideSlash(); return e.preventDefault(); }
     // A task's question is open: Enter on an empty box says yes, Backspace or Delete says no,
-    // anything typed is the answer in your own words.
-    if (isTask() && S.task && S.task.q && !input.value && !e.isComposing) {
+    // guarded by a 400ms arrival delay and ignoring key repeat so typing/clearing never fires it by accident.
+    if (isTask() && S.task && S.task.q && !input.value && !e.isComposing && !e.repeat && (Date.now() - (S.task.qAt || 0) > 400)) {
       if (e.key === "Enter") { e.preventDefault(); return taskAnswer("yes"); }
       if (e.key === "Backspace" || e.key === "Delete") { e.preventDefault(); return taskAnswer("no"); }
     }
@@ -1751,6 +2091,8 @@ function wire() {
   $("#chips").onclick = e => {
     const b = e.target.closest("[data-a]");
     if (b && b.dataset.a === "unattach") { S.pending.splice(+b.dataset.i, 1); drawChips(); drawTools(); }
+    else if (b && b.dataset.a === "exit-review") { S.cur.mode = ""; drawChips(); drawHeader(); toast("Switched back to normal task mode."); }
+    else if (!b && e.target.closest("[data-skip]")) { const f = S.pending[+e.target.closest("[data-skip]").dataset.skip]; if (f && f.skipped) toast(f.name + ": " + f.skipped); }
     else if (!b && e.target.closest("[data-pasted]")) { const i = +e.target.closest("[data-pasted]").dataset.pasted, f = S.pending[i]; S.pending.splice(i, 1); const inp = $("#input"); inp.value = (inp.value ? inp.value + "\n" : "") + f.text; autosize(); drawChips(); drawTools(); }
     else if (b && b.dataset.a === "detach") setFolder(null);
     else if (e.target.closest(".chip.folder") && S.folder && S.folder.needsAccess) reconnectFolder();
@@ -1784,7 +2126,7 @@ function wire() {
   $("#thread").onclick = e => {
     const b = e.target.closest("[data-a]"); if (!b) return;
     const el = b.closest(".msg"), i = el ? +el.dataset.i : -1, m = S.cur.messages[i], a = b.dataset.a;
-    if (a === "copy-code") copyText($("code", b.closest(".code")).textContent);
+    if (a === "copy-code") { copyText($("code", b.closest(".code")).textContent); const orig = b.textContent; b.textContent = "Copied"; setTimeout(() => { b.textContent = orig; }, 1400); }
     else if (a === "preview") showPreview(b.closest(".code").dataset.lang, $("code", b.closest(".code")).textContent);
     else if (a === "suggest") { if (b.textContent.startsWith("Review this project for bugs")) return startReview(); $("#input").value = b.textContent; autosize(); drawTools(); $("#input").focus(); }
     else if (a === "copy-msg") {
@@ -1792,9 +2134,10 @@ function wire() {
       let j = i; while (j > 0 && S.cur.messages[j - 1].role !== "user") j--;
       copyText(S.cur.messages.slice(j, i + 1).filter(x => x.role === "assistant" && x.content).map(x => x.content).join("\n\n"));
     }
-    else if (a === "retry") retry();
+    else if (a === "retry") retry(i);
     else if (a === "compact-retry") compact(true);
     else if (a === "continue") send("Continue exactly where you stopped.");
+    else if (a === "task-resume") taskSend("Continue from where you stopped.");
     else if (a === "task-changes") changesSheet();
     else if (a === "speak") speakText(m.content);
     else if (a === "edit-msg") editMessage(i);
@@ -1813,7 +2156,7 @@ function wire() {
   document.addEventListener("mousedown", e => { if (!$("#pop").hidden && !e.target.closest("#pop") && e.target.closest("button") !== popFor) hidePop(); });
   document.addEventListener("keydown", e => {
     const mod = e.metaKey || e.ctrlKey, k = e.key.toLowerCase();
-    if (e.key === "Escape") { if (!$("#pop").hidden) return hidePop(); if (!$("#modal").hidden) return closeSheet(); if (S.rec) return stopDictation(); if (S.gen) return stop(); }
+    if (e.key === "Escape") { if (!$("#pop").hidden) return hidePop(); if (!$("#modal").hidden) return closeSheet(); if (S.rec) return stopDictation(); if (S.gen || (isTask() && S.task && S.task.status === "working")) return stop(); }
     if (mod && k === "k") { e.preventDefault(); palette(); }
     else if (mod && e.shiftKey && k === "o") { e.preventDefault(); openChat(); }
     else if (mod && e.shiftKey && k === "s") { e.preventDefault(); toggleSide(); }

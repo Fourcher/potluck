@@ -155,14 +155,16 @@ type Agent struct {
 	auxRtDir  string // optional solo/aux engine dir, isolated from pooled cluster rtDir
 	auxGPUDev string
 	rpc, head *proc
-	// headLog: the last head engine's log, kept after a stop so the reason it ended can still be read.
+	// headLog / rpcLog: the last head and worker engine logs, kept after a stop so the reason they ended can still be read.
 	headLog   string
+	rpcLog    string
 	guard     *GuardEvent // the guard's last stop (guard.go)
 	vision    bool        // the model running here was loaded with its image add-on
 	rpcPort   int
 	apiPort   int
 	aux       map[string]*auxEngine // extra engines: the helper and crew members (aux.go)
 	auxEpoch  uint64                // incremented by stopAllAux so stale starts abort
+	procEpoch uint64                // incremented by Stop so concurrent startRPC/startHead/startStream/startMagnitude abort cleanly
 	listeners []net.Listener
 	jobs      map[string]context.CancelFunc // jobs in progress (jobCtx)
 	jobOwner  map[string]string             // whose each job is: "" the main model, "aux:<slot>" an extra engine
@@ -458,8 +460,9 @@ type (
 		Msg     string `json:"msg"`
 		Done    int64  `json:"done"`
 		Total   int64  `json:"total"`
-		HeadLog string `json:"headLog,omitempty"`
-		FullLog string `json:"fullLog,omitempty"` // the start of the engine's log: its load report
+		HeadLog   string `json:"headLog,omitempty"`
+		WorkerLog string `json:"workerLog,omitempty"`
+		FullLog   string `json:"fullLog,omitempty"` // the start of the engine's log: its load report
 		// Links says how the model running here reaches each helper: "direct" or "relay".
 		Links map[string]string `json:"links,omitempty"`
 		// Guard: the last time the guard stopped an engine here to keep this computer from
@@ -837,6 +840,15 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 	case "stop":
 		a.Stop()
 		return nil, nil
+
+	case "self_update":
+		var in SelfUpdateReq
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+		}
+		return a.selfUpdate(in)
 	}
 	return nil, fmt.Errorf("unknown request %q", method)
 }
@@ -845,6 +857,7 @@ func (a *Agent) startRPC() (any, error) {
 	a.procStart.Lock()
 	defer a.procStart.Unlock()
 	a.mu.Lock()
+	epoch := a.procEpoch
 	rt, old, gpuDev := a.rtDir, a.rpc, a.gpuDev
 	a.mu.Unlock()
 	if rt == "" {
@@ -871,12 +884,23 @@ func (a *Agent) startRPC() (any, error) {
 	case gpuBuild:
 		args = append(args, "-d", "CPU") // a graphics build, but no card worth using
 	}
+	a.mu.Lock()
+	stale := a.procEpoch != epoch
+	a.mu.Unlock()
+	if stale {
+		return nil, errors.New("stopped")
+	}
 	p, err := a.startProc("worker", rt, bin, args, true, info.Limits.Pedal < 100)
 	if err != nil {
 		return nil, err
 	}
 	a.mu.Lock()
-	a.rpc, a.rpcPort = p, port
+	if a.procEpoch != epoch {
+		a.mu.Unlock()
+		p.Stop()
+		return nil, errors.New("stopped")
+	}
+	a.rpc, a.rpcPort, a.rpcLog = p, port, p.logPath
 	a.mu.Unlock()
 	// Wait until it answers on its port. If it never does (it crashed, or something else took
 	// the port in the moment between choosing it and the engine opening it), say so with the
@@ -972,6 +996,7 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 	a.procStart.Lock()
 	defer a.procStart.Unlock()
 	a.mu.Lock()
+	epoch := a.procEpoch
 	rt, old, gpuDev := a.rtDir, a.head, a.gpuDev
 	oldL := a.listeners
 	a.listeners = nil
@@ -1024,6 +1049,13 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 	// What only the server takes (the engine's dry run, measureHead, refuses these).
 	args = append(args, a.headServerArgs(info, model, api, mmproj, in.VisionCPU, len(rpcList))...)
 	a.mu.Lock()
+	if a.procEpoch != epoch {
+		a.mu.Unlock()
+		for _, l := range listeners {
+			l.Close()
+		}
+		return nil, errors.New("stopped")
+	}
 	a.vision = mmproj != ""
 	a.mu.Unlock()
 	p, err := a.startProc("head", rt, findBin(rt, "llama-server"), args, false, info.Limits.Pedal < 100)
@@ -1034,6 +1066,14 @@ func (a *Agent) startHead(in StartHeadReq) (any, error) {
 		return nil, err
 	}
 	a.mu.Lock()
+	if a.procEpoch != epoch {
+		a.mu.Unlock()
+		p.Stop()
+		for _, l := range listeners {
+			l.Close()
+		}
+		return nil, errors.New("stopped")
+	}
 	a.head, a.apiPort, a.listeners, a.headLog = p, api, listeners, p.logPath
 	a.mu.Unlock()
 	a.note("Loading the model", 0, 0)
@@ -1045,6 +1085,7 @@ func (a *Agent) startStream(in StartHeadReq) (any, error) {
 	a.procStart.Lock()
 	defer a.procStart.Unlock()
 	a.mu.Lock()
+	epoch := a.procEpoch
 	dir, old, oldL := a.streamDir, a.head, a.listeners
 	a.listeners = nil
 	a.vision = false
@@ -1085,6 +1126,10 @@ func (a *Agent) startStream(in StartHeadReq) (any, error) {
 	// without the card: processor and memory only.
 	noGPU := gpu == 0 || (in.DenseBytes > 0 && gpu < in.DenseBytes+(512<<20))
 	a.mu.Lock()
+	if a.procEpoch != epoch {
+		a.mu.Unlock()
+		return nil, errors.New("stopped")
+	}
 	a.streamNoGPU = noGPU
 	a.mu.Unlock()
 	a.pruneStreamRuns()
@@ -1093,6 +1138,11 @@ func (a *Agent) startStream(in StartHeadReq) (any, error) {
 		return nil, err
 	}
 	a.mu.Lock()
+	if a.procEpoch != epoch {
+		a.mu.Unlock()
+		p.Stop()
+		return nil, errors.New("stopped")
+	}
 	a.head, a.apiPort, a.links, a.headLog = p, api, nil, p.logPath
 	a.mu.Unlock()
 	a.note("Loading the model (the first start measures this computer's disk, one to three minutes)", 0, 0)
@@ -1109,7 +1159,7 @@ func (a *Agent) Status() AgentStatus {
 			s.Links[k] = v
 		}
 	}
-	api, head, headLog := a.apiPort, a.head, a.headLog
+	api, head, headLog, rpcLog := a.apiPort, a.head, a.headLog, a.rpcLog
 	a.mu.Unlock()
 	if s.Head {
 		c := http.Client{Timeout: 2 * time.Second}
@@ -1124,12 +1174,16 @@ func (a *Agent) Status() AgentStatus {
 			s.FullLog = headFile(headLog, 200000)
 		}
 	}
+	if rpcLog != "" {
+		s.WorkerLog = tailFile(rpcLog, 6000)
+	}
 	return s
 }
 
 // Stop ends every engine process and any download in progress.
 func (a *Agent) Stop() {
 	a.mu.Lock()
+	a.procEpoch++
 	// The main model's jobs only: a crew member's or the helper's download goes on.
 	for k, c := range a.jobs {
 		if !strings.HasPrefix(a.jobOwner[k], "aux:") {
@@ -1183,10 +1237,11 @@ type StorageReport struct {
 
 // ModelFile is one downloaded model, or one found on this computer (Found: where it is).
 type ModelFile struct {
-	File     string `json:"file"`
-	Size     int64  `json:"size"`
-	Complete bool   `json:"complete"`
-	Found    string `json:"found,omitempty"`
+	File      string `json:"file"`
+	Size      int64  `json:"size"`
+	DoneBytes int64  `json:"doneBytes,omitempty"`
+	Complete  bool   `json:"complete"`
+	Found     string `json:"found,omitempty"`
 	// AddOn: not a model but a helper file of one (an image add-on, a draft model): listed
 	// for its disk space, never offered to run.
 	AddOn bool `json:"addOn,omitempty"`
@@ -1221,7 +1276,17 @@ func (a *Agent) Storage() StorageReport {
 		case strings.HasSuffix(name, ".gguf"):
 			r.Models = append(r.Models, ModelFile{File: name, Size: info.Size(), Complete: true, AddOn: notAModel.MatchString(name)})
 		case strings.HasSuffix(name, ".gguf.part"):
-			r.Models = append(r.Models, ModelFile{File: strings.TrimSuffix(name, ".part"), Size: info.Size()})
+			base := strings.TrimSuffix(name, ".part")
+			var doneBytes int64
+			const chunk = int64(32 << 20)
+			if pb, err := os.ReadFile(filepath.Join(a.dir, "models", base+".progress")); err == nil && len(pb) > 0 {
+				for i, ch := range pb {
+					if ch == '1' {
+						doneBytes += chunkLen(i, chunk, info.Size())
+					}
+				}
+			}
+			r.Models = append(r.Models, ModelFile{File: base, Size: info.Size(), DoneBytes: doneBytes})
 		}
 	}
 	// Models other apps keep: listed, not counted as Potluck's own disk use.

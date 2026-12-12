@@ -741,7 +741,7 @@ func resolveModel(ctx context.Context, m *ModelRef) error {
 		hfURL := func(path string) string {
 			return "https://huggingface.co/" + m.Repo + "/resolve/main/" + (&url.URL{Path: path}).EscapedPath()
 		}
-		tree, err := hfTree(m.Repo)
+		tree, err := hfTreeCtx(ctx, m.Repo)
 		m.Unchecked = ""
 		if err != nil {
 			m.Unchecked = err.Error()

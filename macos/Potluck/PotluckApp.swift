@@ -54,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationDidFinishLaunching(_ n: Notification) {
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
             guard self != nil, let closing = note.object as? NSWindow else { return }
-            DispatchQueue.main.async {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 let visible = NSApp.windows.contains { w in
                     w !== closing && w.isVisible && w.canBecomeMain && !(w is NSPanel)
                 }
@@ -236,6 +236,9 @@ struct MenuContent: View {
             Button { open("panel") } label: { Label("Control panel", systemImage: "slider.horizontal.3") }
             if engine.running {
                 if engine.role != "helper" {
+                    if engine.phase == "running" {
+                        Button { Task { await engine.sleepModel() } } label: { Label("Sleep model (free memory)", systemImage: "moon.zzz") }
+                    }
                     if engine.phase == "running" || engine.phase == "starting" {
                         Button { Task { await engine.stopModel() } } label: { Label("Stop the model", systemImage: "stop.circle") }
                     } else if !engine.modelTitle.isEmpty {
@@ -249,10 +252,16 @@ struct MenuContent: View {
             if let u = updater.available {
                 Button { Task { await updater.install() } } label: { Label(updater.busy ? "Updating…" : "Update to \(u)", systemImage: "arrow.down.circle") }
                     .disabled(updater.busy)
+            } else {
+                Button { Task { await updater.check(force: true) } } label: { Label(updater.busy ? "Checking for updates…" : "Check for updates", systemImage: "arrow.triangle.2.circlepath") }
+                    .disabled(updater.busy)
+            }
+            if !updater.note.isEmpty {
+                Text(updater.note).font(.caption).foregroundStyle(.secondary).lineLimit(3)
             }
             Divider()
             HStack {
-                Button("Settings…") { NSApp.activate(); openSettings() }
+                Button("Settings…") { NSApp.setActivationPolicy(.regular); NSApp.activate(); openSettings() }
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }
             }
@@ -271,6 +280,13 @@ struct MenuContent: View {
 
     private var dotColor: Color {
         if !engine.running { return .gray }
+        if engine.role == "helper" {
+            switch engine.linkPhase {
+            case "connected": return .green
+            case "pairing": return .orange
+            default: return .gray
+            }
+        }
         switch engine.phase {
         case "running": return .green
         case "starting", "stopping": return .orange
@@ -282,6 +298,13 @@ struct MenuContent: View {
 
     private var headline: String {
         if !engine.running { return "Potluck is not running" }
+        if engine.role == "helper" {
+            switch engine.linkPhase {
+            case "connected": return engine.mainName.isEmpty ? "Lending to main computer" : "Lending to \(engine.mainName)"
+            case "pairing": return engine.pairCode.isEmpty ? "Waiting for approval" : "Pair code: \(engine.pairCode)"
+            default: return "Looking for main computer…"
+            }
+        }
         switch engine.phase {
         case "running", "resting", "starting": return engine.modelTitle.isEmpty ? "Potluck" : engine.modelTitle
         case "error": return "The model stopped"
@@ -291,13 +314,19 @@ struct MenuContent: View {
 
     private var subline: String {
         if !engine.running { return "Start it to use your models here and from your phone." }
+        if engine.role == "helper" {
+            if !engine.linkNote.isEmpty { return engine.linkNote }
+            return engine.linkPhase == "connected" ? "Connected and ready to help." : "Open Potluck on your main computer."
+        }
+        let onlineHelpers = engine.computers.filter { $0.online }.count
+        let helperTag = engine.computers.count > 1 ? " · \(onlineHelpers)/\(engine.computers.count) online" : ""
         switch engine.phase {
-        case "running": return engine.tps > 0 ? String(format: "Running · %.1f words a second", engine.tps * 0.75) : "Running"
-        case "resting": return "Resting to free memory · wakes with your next message"
-        case "starting": return engine.stepText.isEmpty ? "Loading…" : engine.stepText + "…"
+        case "running": return (engine.tps > 0 ? String(format: "Running · %.1f tok/s", engine.tps) : "Running") + helperTag
+        case "resting": return "Resting to free memory · wakes on next message" + helperTag
+        case "starting": return (engine.stepText.isEmpty ? "Loading…" : engine.stepText + "…")
         case "stopping": return "Stopping…"
         case "error": return engine.errorText
-        default: return "Choose one in the control panel."
+        default: return "Choose one in the control panel." + helperTag
         }
     }
 }
@@ -308,8 +337,10 @@ struct SettingsView: View {
     @Environment(PotluckEngine.self) private var engine
     @Environment(Updater.self) private var updater
     @State private var atLogin = SMAppService.mainApp.status == .enabled
+    @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginErr = ""
     @State private var dataDir = ""
+    @State private var dataDirChanged = false
 
     private var loginBinding: Binding<Bool> {
         Binding(
@@ -317,10 +348,12 @@ struct SettingsView: View {
             set: { on in
                 do {
                     if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-                    atLogin = SMAppService.mainApp.status == .enabled
+                    loginStatus = SMAppService.mainApp.status
+                    atLogin = loginStatus == .enabled
                     loginErr = ""
                 } catch {
-                    atLogin = SMAppService.mainApp.status == .enabled
+                    loginStatus = SMAppService.mainApp.status
+                    atLogin = loginStatus == .enabled
                     loginErr = error.localizedDescription
                 }
             }
@@ -330,6 +363,13 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Toggle("Open Potluck when I log in", isOn: loginBinding)
+            if loginStatus == .requiresApproval {
+                HStack {
+                    Text("macOS requires approval in Login Items before Potluck can start at login.")
+                        .font(.caption).foregroundStyle(.orange)
+                    Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+                }
+            }
             if !loginErr.isEmpty { Text(loginErr).font(.caption).foregroundStyle(.red) }
             LabeledContent("Data folder") {
                 HStack {
@@ -339,7 +379,20 @@ struct SettingsView: View {
                         p.canChooseDirectories = true
                         p.canChooseFiles = false
                         p.canCreateDirectories = true
-                        if p.runModal() == .OK, let u = p.url { engine.dataDir = u.path; dataDir = u.path }
+                        if p.runModal() == .OK, let u = p.url {
+                            engine.dataDir = u.path
+                            dataDir = u.path
+                            dataDirChanged = true
+                        }
+                    }
+                    if dataDirChanged {
+                        Button("Restart Potluck") {
+                            dataDirChanged = false
+                            Task {
+                                await engine.shutDown()
+                                await engine.ensureRunning()
+                            }
+                        }
                     }
                 }
             }
@@ -356,7 +409,8 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 480)
         .onAppear {
-            atLogin = SMAppService.mainApp.status == .enabled
+            loginStatus = SMAppService.mainApp.status
+            atLogin = loginStatus == .enabled
             dataDir = engine.dataDir
         }
     }
@@ -371,13 +425,16 @@ struct WebView: NSViewRepresentable {
         let conf = WKWebViewConfiguration()
         conf.preferences.setValue(true, forKey: "developerExtrasEnabled")
         let v = WKWebView(frame: .zero, configuration: conf)
+        v.setValue(false, forKey: "drawsBackground")
         v.navigationDelegate = context.coordinator
         v.uiDelegate = context.coordinator
         context.coordinator.wasRunning = running
+        context.coordinator.targetURL = url
         v.load(URLRequest(url: url))
         return v
     }
     func updateNSView(_ v: WKWebView, context: Context) {
+        context.coordinator.targetURL = url
         if running && !context.coordinator.wasRunning {
             v.load(URLRequest(url: url))
         }
@@ -387,8 +444,18 @@ struct WebView: NSViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         var wasRunning = false
+        var targetURL: URL?
         private var pendingDownloads: [ObjectIdentifier: (tmp: URL, dest: URL)] = [:]
         private static let potluckPorts: Set<Int> = [7716, 7720]
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            let ns = error as NSError
+            if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+            let retryURL = targetURL ?? webView.url
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                if let u = retryURL { webView.load(URLRequest(url: u)) }
+            }
+        }
 
         private func isPotluckOrigin(_ u: URL) -> Bool {
             guard let host = u.host?.lowercased(), host == "127.0.0.1" || host == "localhost" else { return false }

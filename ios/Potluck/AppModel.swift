@@ -41,6 +41,7 @@ final class AppModel {
     // Pairing
     private(set) var computer: Computer?
     private(set) var client: PotluckClient?
+    var fullOwner = false
     var link: Link = .connecting
     var notPaired = false
 
@@ -131,11 +132,18 @@ final class AppModel {
         stop()
         pollTask?.cancel()
         pollTask = nil
+        let oldClient = client
+        if let oldClient {
+            Task {
+                await oldClient.unpairSelf()
+                oldClient.close()
+            }
+        }
         if let c = computer { Keychain.delete(account: c.id) }
         UserDefaults.standard.removeObject(forKey: "computer")
-        client?.close()
         client = nil
         computer = nil
+        fullOwner = false
         state = nil
         questions = []
         models = []
@@ -158,7 +166,8 @@ final class AppModel {
                 do {
                     if !connected {
                         if case .offline = self.link {} else { self.link = .connecting }
-                        _ = try await client.connect()
+                        let hello = try await client.connect()
+                        self.fullOwner = hello.fullOwner ?? false
                         connected = true
                         self.saveLastAddr()
                         if let tok = self.pendingPushToken, tok != self.registeredPushToken {

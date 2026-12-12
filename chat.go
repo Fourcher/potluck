@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -65,6 +66,32 @@ type chatModel struct {
 	Node     string `json:"node"`
 	NodeName string `json:"nodeName"`
 	Running  bool   `json:"running"`
+	Ctx      int    `json:"ctx,omitempty"`
+}
+
+func writeOpenAIError(w http.ResponseWriter, status int, msg, errType, code string) {
+	if errType == "" {
+		errType = "invalid_request_error"
+	}
+	errObj := map[string]any{"message": msg, "type": errType}
+	if code != "" {
+		errObj["code"] = code
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": errObj})
+}
+
+func isLoopbackOrigin(orig string) bool {
+	if orig == "" {
+		return true
+	}
+	u, err := url.Parse(orig)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
 }
 
 // chatHandler wraps the model's API with the chat page and its endpoints.
@@ -179,22 +206,34 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 		case strings.HasPrefix(r.URL.Path, "/potluck/"):
 			http.NotFound(w, r)
 		default:
+			// Allow CORS preflight and responses on /v1/* from loopback web apps (e.g. Open WebUI on localhost:3000).
+			if !isShared(r) && strings.HasPrefix(r.URL.Path, "/v1/") {
+				if orig := r.Header.Get("Origin"); orig != "" && isLoopbackOrigin(orig) {
+					w.Header().Set("Access-Control-Allow-Origin", orig)
+					w.Header().Set("Vary", "Origin")
+					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+					w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta")
+					w.Header().Set("Access-Control-Max-Age", "600")
+					if r.Method == http.MethodOptions {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+				}
+			}
 			// The model API answers this computer's own programs (a loopback Host) and the share
 			// and phone listeners, which mark their requests. Anything else reached 127.0.0.1 by a
 			// renamed address (a web page whose DNS now points here): it gets nothing, not the
 			// models and not the person's paid connections.
 			if !isShared(r) && !chatOwner(r) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: use http://127.0.0.1:" + strconv.Itoa(portChat) + " or http://localhost:" + strconv.Itoa(portChat)}})
+				writeOpenAIError(w, http.StatusForbidden, "Potluck: use http://127.0.0.1:"+strconv.Itoa(portChat)+" or http://localhost:"+strconv.Itoa(portChat), "invalid_request_error", "forbidden_host")
 				return
 			}
 			// Block cross-origin simple browser requests (CSRF from external sites or sandboxed
-			// preview iframes) while allowing native/CLI/OpenAI clients that omit Origin.
-			if !isShared(r) && !sameOrigin(r) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: cross-origin browser requests are not allowed"}})
+			// preview iframes) while allowing native/CLI/OpenAI clients that omit Origin and
+			// loopback web apps talking to /v1/*.
+			v1Loopback := strings.HasPrefix(r.URL.Path, "/v1/") && isLoopbackOrigin(r.Header.Get("Origin"))
+			if !isShared(r) && !sameOrigin(r) && !v1Loopback {
+				writeOpenAIError(w, http.StatusForbidden, "Potluck: cross-origin browser requests are not allowed", "invalid_request_error", "forbidden_origin")
 				return
 			}
 			// Shared devices may never save/restore/erase server SSD KV slots directly.
@@ -207,9 +246,7 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 			if r.Body != nil && r.Method == http.MethodPost {
 				raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxChatBody))
 				if err != nil {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusRequestEntityTooLarge)
-					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: the request is bigger than 64 MB"}})
+					writeOpenAIError(w, http.StatusRequestEntityTooLarge, "Potluck: the request is bigger than 64 MB", "invalid_request_error", "request_too_large")
 					return
 				}
 				r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(raw)), int64(len(raw))
@@ -235,16 +272,12 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 				h.touch()
 				// The model was let go after a while unused: load it again, then answer.
 				if err := h.wakeCtx(r.Context(), 15*time.Minute); err != nil {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusServiceUnavailable)
-					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: " + err.Error()}})
+					writeOpenAIError(w, http.StatusServiceUnavailable, "Potluck: "+err.Error(), "server_error", "wake_failed")
 					return
 				}
 				release, waited, err := h.modelQueue().Acquire(r.Context(), reqSource(r))
 				if err != nil {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusRequestTimeout)
-					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "Potluck: request cancelled while waiting in queue"}})
+					writeOpenAIError(w, http.StatusRequestTimeout, "Potluck: request cancelled while waiting in queue", "server_error", "queue_cancelled")
 					return
 				}
 				defer release()
@@ -259,15 +292,16 @@ func (h *Host) chatHandler(api http.Handler) http.Handler {
 
 func (h *Host) chatState(owner bool) map[string]any {
 	q := h.modelQueue().Snapshot()
+	crew := h.CrewList()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	c := h.cluster
 	if len(c.Steps) > 0 {
 		c.Steps = append([]Step(nil), c.Steps...)
 	}
-	out := map[string]any{"version": version, "phase": c.Phase, "error": c.Error, "steps": c.Steps, "owner": owner, "ctx": h.lastCtx, "pauseWhy": h.pauseWhy, "vision": h.vision,
+	out := map[string]any{"version": version, "phase": c.Phase, "error": c.Error, "steps": c.Steps, "owner": owner, "ctx": h.lastCtx, "tps": c.TPS, "pauseWhy": h.pauseWhy, "vision": h.vision,
 		"busy":  h.inflight.Load(), // requests the model is working on now (it answers one at a time)
-		"queue": q}
+		"queue": q, "crew": crew}
 	if c.Phase == "idle" && h.asleep != nil {
 		// Let go after a while unused; the next message loads it again.
 		out["phase"], c.Model = "resting", h.asleep
