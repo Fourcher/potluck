@@ -292,6 +292,10 @@ func (h *Host) judge(files []StoreFile) {
 
 // storeSearch looks for models on Hugging Face or PirateFace.
 func (h *Host) storeSearch(source, q string) ([]StoreModel, error) {
+	return h.storeSearchCtx(context.Background(), source, q)
+}
+
+func (h *Host) storeSearchCtx(ctx context.Context, source, q string) ([]StoreModel, error) {
 	q = strings.TrimSpace(q)
 	if source == "pirateface" {
 		models, err := pirateSearch(q)
@@ -315,7 +319,7 @@ func (h *Host) storeSearch(source, q string) ([]StoreModel, error) {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
-				if files, err := hfFiles(out[i].Repo); err == nil {
+				if files, err := hfFilesCtx(ctx, out[i].Repo); err == nil {
 					h.judge(files)
 					out[i].Files = files
 				}
@@ -338,12 +342,47 @@ func (h *Host) storeSearch(source, q string) ([]StoreModel, error) {
 		Likes     int64  `json:"likes"`
 	}
 	u := "https://huggingface.co/api/models?filter=gguf&sort=downloads&direction=-1&limit=24&search=" + url.QueryEscape(q)
-	if err := httpGetJSON(u, &res); err != nil {
+	if err := httpGetJSONCtx(ctx, u, &res); err != nil {
 		return nil, fmt.Errorf("could not reach Hugging Face: %w", err)
 	}
 	out := make([]StoreModel, 0, len(res))
 	for _, r := range res {
 		out = append(out, StoreModel{Source: "hf", Repo: r.ID, Downloads: r.Downloads, Likes: r.Likes, Recommended: r.ID == h.recommended()})
+	}
+	// Concurrently inspect top search results (bounded 8s deadline, max 6 in flight) so search
+	// results immediately display fit badges and "Set up best fit" buttons.
+	inspectN := len(out)
+	if inspectN > 10 {
+		inspectN = 10
+	}
+	if inspectN > 0 {
+		fetchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		sem := make(chan struct{}, 6)
+		filesByIdx := make([][]StoreFile, inspectN)
+		var wg sync.WaitGroup
+		for i := 0; i < inspectN; i++ {
+			wg.Add(1)
+			go func(idx int, repo string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-fetchCtx.Done():
+					return
+				}
+				if fs, err := hfFilesCtx(fetchCtx, repo); err == nil {
+					filesByIdx[idx] = fs
+				}
+			}(i, out[i].Repo)
+		}
+		wg.Wait()
+		for i := 0; i < inspectN; i++ {
+			if len(filesByIdx[i]) > 0 {
+				h.judge(filesByIdx[i])
+				out[i].Files = filesByIdx[i]
+			}
+		}
 	}
 	return out, nil
 }
@@ -552,6 +591,10 @@ func pirateSearch(q string) ([]StoreModel, error) {
 // using an embedded HTTP web-seed (ws=) if present or an installed BitTorrent CLI (aria2c,
 // transmission-cli, webtorrent), and verifies expectedSHA256 when provided.
 func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSHA256 string) (*PirateDownloadResult, error) {
+	return h.startPirateDownloadProg(ctx, magnet, repo, expectedSHA256, nil)
+}
+
+func (h *Host) startPirateDownloadProg(ctx context.Context, magnet, repo, expectedSHA256 string, prog Progress) (*PirateDownloadResult, error) {
 	mi, err := parseMagnet(magnet)
 	if err != nil {
 		return nil, err
@@ -587,6 +630,24 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 		dest := filepath.Join(modelsDir, name)
 		part := dest + ".part"
 		for _, ws := range mi.WebSeeds {
+			// Prefer multi-stream resumable downloadFile when the web-seed reports Content-Length;
+			// fall back to simpleDownloadHash if range probes fail.
+			if sz, rerr := remoteSize(ctx, ws); rerr == nil && sz > 0 {
+				if err := downloadFile(ctx, ws, dest, sz, expectedSHA256, 16, prog); err == nil {
+					sum := expectedSHA256
+					if sum == "" {
+						sum, _ = sha256File(dest)
+					}
+					return &PirateDownloadResult{
+						File: name, Path: dest, Size: sz, SHA256: sum,
+						Verified: expectedSHA256 != "" && strings.EqualFold(sum, expectedSHA256),
+						Method:   "webseed", InfoHash: mi.InfoHash,
+					}, nil
+				} else if strings.Contains(err.Error(), "download is damaged") || strings.Contains(err.Error(), "checksum mismatch") || ctx.Err() != nil {
+					webSeedErr = err
+					break
+				}
+			}
 			_ = os.Remove(part)
 			if sum, err := simpleDownloadHash(ctx, ws, part, expectedSHA256); err == nil {
 				if err := os.Rename(part, dest); err != nil {
@@ -607,12 +668,13 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 				webSeedErr = err
 			}
 		}
-		if webSeedErr != nil && strings.Contains(webSeedErr.Error(), "checksum mismatch") {
+		if webSeedErr != nil && (strings.Contains(webSeedErr.Error(), "checksum mismatch") || strings.Contains(webSeedErr.Error(), "download is damaged") || ctx.Err() != nil) {
 			return nil, fmt.Errorf("web-seed download failed: %w", webSeedErr)
 		}
 	}
 
-	// 2. Otherwise use an installed BitTorrent CLI into a staging subdir and move the .gguf into models/.
+	// 2. Otherwise use an installed BitTorrent CLI into a deterministic staging subdir so
+	// interrupted torrent downloads can resume instead of starting over.
 	btTool := ""
 	for _, cand := range []string{"aria2c", "transmission-cli", "webtorrent"} {
 		if findTool(cand) != "" {
@@ -626,18 +688,23 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 		}
 		return nil, fmt.Errorf("no BitTorrent client (aria2c, transmission-cli, or webtorrent) is installed on this computer to fetch magnet %s", mi.InfoHash)
 	}
-	stageDir, err := os.MkdirTemp(modelsDir, ".pirate-*")
-	if err != nil {
+	stageDir := filepath.Join(modelsDir, ".pirate-"+mi.InfoHash[:min(12, len(mi.InfoHash))])
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(stageDir)
+	removeStage := false
+	defer func() {
+		if removeStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
 
 	var method string
 	var cmd *exec.Cmd
 	switch btTool {
 	case "aria2c":
 		method = "aria2c"
-		cmd = exec.CommandContext(ctx, "aria2c", "--seed-time=0", "--dir", stageDir, "--bt-stop-timeout=300", mi.Raw)
+		cmd = exec.CommandContext(ctx, "aria2c", "--continue=true", "--seed-time=0", "--dir", stageDir, "--bt-stop-timeout=300", mi.Raw)
 	case "transmission-cli":
 		method = "transmission-cli"
 		cmd = exec.CommandContext(ctx, "transmission-cli", "-w", stageDir, mi.Raw)
@@ -648,6 +715,7 @@ func (h *Host) StartPirateDownload(ctx context.Context, magnet, repo, expectedSH
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("%s failed: %v (%s)", method, err, trimTo(strings.TrimSpace(string(out)), 300))
 	}
+	removeStage = true
 
 	// Locate the downloaded .gguf files (preserving all shards of multi-part GGUFs) or largest file.
 	var picked string

@@ -11,8 +11,8 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: complete
-    MARKETING_VERSION: "1.15.0"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "1.16.0"
+    CURRENT_PROJECT_VERSION: "4"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
 targets:
@@ -33,6 +33,8 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         INFOPLIST_KEY_NSCameraUsageDescription: Potluck uses the camera to scan the pairing code shown on your computer.
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Potluck connects to your own computer on your home network to chat with the AI model running there.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Potluck uses the microphone only when you tap dictate, with on-device speech recognition.
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Potluck uses on-device speech recognition to turn your voice into text privately on this iPhone.
     entitlements:
       path: Potluck/Potluck.entitlements
       properties:

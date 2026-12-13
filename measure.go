@@ -70,6 +70,13 @@ func parseMemReport(log string) (MeasureRes, bool) {
 
 // measureHead runs the engine's dry run for a start on this computer alone.
 func (a *Agent) measureHead(in StartHeadReq) (any, error) {
+	return a.measureHeadCtx(context.Background(), in)
+}
+
+func (a *Agent) measureHeadCtx(parent context.Context, in StartHeadReq) (any, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
 	if in.Stream || in.Magnitude {
 		return nil, errors.New("a model read from disk as it runs cannot be measured")
 	}
@@ -87,6 +94,9 @@ func (a *Agent) measureHead(in StartHeadReq) (any, error) {
 	if _, err := os.Stat(model); err != nil {
 		return nil, errors.New("the model file is not on this computer")
 	}
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
 	// With helpers, the dry run asks their engines (already started) through the same
 	// tunnels the real start uses; nothing is loaded on them.
 	rpcList, listeners, err := a.rpcTunnels(in.Workers)
@@ -100,14 +110,27 @@ func (a *Agent) measureHead(in StartHeadReq) (any, error) {
 	}()
 	in.MTP = false // the measuring tool does not take --spec-type; fitStart keeps room for it (mtpCardMiB)
 	args := a.headArgs(in, model, rt, gpuDev, rpcList, threadsFor(a.Info(), in.AllThreads))
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	// Link to both caller cancellation and a.Stop() via a.jobCtx("measure") so cancelling or
+	// stopping kills llama-fit-params immediately instead of hanging up to 3 minutes.
+	jobCtx := a.jobCtx("measure")
+	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
+	go func() {
+		select {
+		case <-jobCtx.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	cmd := a.engineCmdContext(ctx, bin, args...)
 	cmd.Stdout = nil
 	out := &capBuf{max: 4 << 20}
 	cmd.Stderr = out
 	_ = cmd.Run() // the tool can end with an error after reporting (it cannot fit what was asked)
-	if ctx.Err() != nil {
+	if parent.Err() != nil || jobCtx.Err() != nil {
+		return nil, errors.New("stopped")
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return nil, errors.New("the engine's dry run timed out")
 	}
 	res, ok := parseMemReport(out.String())

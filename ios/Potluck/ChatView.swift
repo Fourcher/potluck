@@ -1,17 +1,23 @@
+import AVFoundation
 import PDFKit
+import PhotosUI
+import Speech
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ChatView: View {
     @Environment(AppModel.self) private var model
     @State private var draft = ""
     @State private var attachments: [Attachment] = []
+    @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var importing = false
     @State private var showChats = false
     @State private var showModels = false
     @State private var showTasks = false
     @State private var note: String?
     @State private var nearBottom = true
+    @State private var dictator = SpeechDictation()
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -59,8 +65,27 @@ struct ChatView: View {
                     nearBottom = true
                     proxy.scrollTo("end", anchor: .bottom)
                 }
+                .overlay(alignment: .bottomTrailing) {
+                    if !nearBottom && !(chat?.messages.isEmpty ?? true) {
+                        Button {
+                            nearBottom = true
+                            withAnimation { proxy.scrollTo("end", anchor: .bottom) }
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 14, weight: .bold))
+                                .frame(width: 36, height: 36)
+                                .background(.regularMaterial, in: Circle())
+                                .overlay(Circle().stroke(Color(.separator).opacity(0.6)))
+                                .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 12)
+                        .accessibilityLabel("Scroll to latest message")
+                    }
+                }
             }
-            Composer(draft: $draft, attachments: $attachments, importing: $importing, focused: $focused, note: note)
+            Composer(draft: $draft, attachments: $attachments, pickedPhotos: $pickedPhotos, importing: $importing, focused: $focused, note: $note, dictator: dictator)
         }
         .navigationTitle(chat?.displayTitle ?? "Potluck")
         .navigationBarTitleDisplayMode(.inline)
@@ -75,7 +100,14 @@ struct ChatView: View {
                     .disabled(model.isDemo)
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button { model.newChat(); draft = ""; attachments = []; focused = true } label: { Image(systemName: "square.and.pencil") }
+                Button {
+                    dictator.stop()
+                    model.newChat()
+                    draft = ""
+                    attachments = []
+                    note = nil
+                    focused = true
+                } label: { Image(systemName: "square.and.pencil") }
                     .accessibilityLabel("New chat")
                     .disabled(model.current?.messages.isEmpty ?? true)
             }
@@ -86,11 +118,66 @@ struct ChatView: View {
         .onChange(of: model.openTaskID, initial: true) { _, id in
             if id != nil && !model.isDemo { showTasks = true }
         }
+        .onChange(of: pickedPhotos) { _, items in
+            guard !items.isEmpty else { return }
+            let chosen = items
+            pickedPhotos = []
+            addPhotos(chosen)
+        }
+        .onDisappear { dictator.stop() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, .text, .sourceCode, .json, .commaSeparatedText, .xml, .html, .pdf, .data],
                       allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { add(urls) }
         }
         .dropDestination(for: URL.self) { urls, _ in add(urls); return true }
+    }
+
+    private func addPhotos(_ items: [PhotosPickerItem]) {
+        let supportsVision = model.state?.vision == true
+        Task {
+            var loaded: [Data] = []
+            for item in items {
+                if let data = try? await item.loadTransferable(type: Data.self) {
+                    loaded.append(data)
+                }
+            }
+            let added = await Task.detached(priority: .userInitiated) { () -> [Attachment] in
+                var out: [Attachment] = []
+                for (idx, raw) in loaded.enumerated() {
+                    guard let url = Self.downscaledJPEGDataURL(raw, maxDimension: 1600, quality: 0.82) else { continue }
+                    out.append(Attachment(name: "Photo \(idx + 1).jpg", text: "", imageDataURL: url))
+                }
+                return out
+            }.value
+            attachments.append(contentsOf: added)
+            if added.isEmpty {
+                note = "Could not load the selected photo."
+            } else if !supportsVision {
+                note = "Photo attached. Note: the currently running model may not support images unless loaded with vision."
+            } else {
+                note = nil
+            }
+        }
+    }
+
+    nonisolated private static func downscaledJPEGDataURL(_ data: Data, maxDimension: CGFloat, quality: CGFloat) -> String? {
+        guard let img = UIImage(data: data) else { return nil }
+        let size = img.size
+        let longest = max(size.width, size.height)
+        let target: UIImage
+        if longest > maxDimension && longest > 0 {
+            let scale = maxDimension / longest
+            let newSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1
+            target = UIGraphicsImageRenderer(size: newSize, format: fmt).image { _ in
+                img.draw(in: CGRect(origin: .zero, size: newSize))
+            }
+        } else {
+            target = img
+        }
+        guard let jpeg = target.jpegData(compressionQuality: quality) else { return nil }
+        return "data:image/jpeg;base64," + jpeg.base64EncodedString()
     }
 
     /// Reads files as text (PDFs through PDFKit) off the main thread with size checks.
@@ -202,9 +289,17 @@ struct MessageRow: View {
         if message.role == "user" {
             VStack(alignment: .trailing, spacing: 6) {
                 ForEach(message.attachments) { a in
-                    Label(a.name, systemImage: "doc.text").font(.caption)
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(Color(.secondarySystemBackground), in: Capsule())
+                    if let img = decodeDataURLImage(a.imageDataURL) {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(maxWidth: 220, maxHeight: 220)
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                    } else {
+                        Label(a.name, systemImage: "doc.text").font(.caption)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Color(.secondarySystemBackground), in: Capsule())
+                    }
                 }
                 if !message.content.isEmpty {
                     Text(message.content)
@@ -309,28 +404,158 @@ struct Welcome: View {
 
 // MARK: - composer
 
+private func decodeDataURLImage(_ dataURL: String?) -> UIImage? {
+    guard let s = dataURL, let comma = s.firstIndex(of: ",") else { return nil }
+    let b64 = String(s[s.index(after: comma)...])
+    guard let data = Data(base64Encoded: b64) else { return nil }
+    return UIImage(data: data)
+}
+
+@MainActor
+@Observable
+final class SpeechDictation {
+    var recording = false
+    var error: String?
+
+    private let engine = AVAudioEngine()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+
+    func toggle(prefix: String, onText: @escaping @MainActor (String) -> Void) {
+        if recording {
+            stop()
+            return
+        }
+        error = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let speechOK = await withCheckedContinuation { cont in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    cont.resume(returning: status == .authorized)
+                }
+            }
+            guard speechOK else {
+                error = "Enable Speech Recognition in Settings to dictate."
+                return
+            }
+            let micOK = await AVAudioApplication.requestRecordPermission()
+            guard micOK else {
+                error = "Enable Microphone access in Settings to dictate."
+                return
+            }
+            guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else {
+                error = "Speech recognition is not available right now."
+                return
+            }
+            guard recognizer.supportsOnDeviceRecognition else {
+                error = "On-device dictation is not available for this language. Potluck keeps voice private and never sends audio to cloud servers."
+                return
+            }
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+                try session.setActive(true, options: .notifyOthersOnDeactivation)
+
+                let req = SFSpeechAudioBufferRecognitionRequest()
+                req.shouldReportPartialResults = true
+                req.requiresOnDeviceRecognition = true
+                self.request = req
+
+                let input = engine.inputNode
+                let format = input.outputFormat(forBus: 0)
+                input.removeTap(onBus: 0)
+                // Audio tap runs on the realtime audio thread: only touch the local request.
+                input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                    req.append(buffer)
+                }
+                engine.prepare()
+                try engine.start()
+                recording = true
+
+                let base = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.task = recognizer.recognitionTask(with: req) { [weak self] result, err in
+                    let transcript = result?.bestTranscription.formattedString
+                    let isFinal = result?.isFinal ?? false
+                    let errMsg = err?.localizedDescription
+                    Task { @MainActor [weak self] in
+                        guard let self, self.recording else { return }
+                        if let transcript, !transcript.isEmpty {
+                            onText(base.isEmpty ? transcript : base + " " + transcript)
+                        }
+                        if isFinal || errMsg != nil {
+                            self.stop()
+                        }
+                    }
+                }
+            } catch {
+                self.error = "Could not start dictation: \(error.localizedDescription)"
+                stop()
+            }
+        }
+    }
+
+    func stop() {
+        if engine.isRunning {
+            engine.stop()
+        }
+        engine.inputNode.removeTap(onBus: 0)
+        request?.endAudio()
+        request = nil
+        task?.cancel()
+        task = nil
+        if recording {
+            recording = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+}
+
 struct Composer: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @Binding var draft: String
     @Binding var attachments: [Attachment]
+    @Binding var pickedPhotos: [PhotosPickerItem]
     @Binding var importing: Bool
     var focused: FocusState<Bool>.Binding
-    var note: String?
+    @Binding var note: String?
+    var dictator: SpeechDictation
 
     var body: some View {
         @Bindable var model = model
         let busy = model.streaming != nil
         VStack(alignment: .leading, spacing: 8) {
-            if let note { Text(note).font(.caption).foregroundStyle(.orange) }
+            if let msg = dictator.error ?? note {
+                HStack(spacing: 6) {
+                    Text(msg).font(.caption).foregroundStyle(.orange)
+                    Spacer(minLength: 4)
+                    Button {
+                        note = nil
+                        dictator.error = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss notice")
+                }
+            }
             if !attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack {
                         ForEach(attachments) { a in
-                            HStack(spacing: 4) {
-                                Image(systemName: "doc.text")
-                                Text(a.name).lineLimit(1)
-                                Text("· about \(max(1, a.text.count / 4)) tokens").foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                if let img = decodeDataURLImage(a.imageDataURL) {
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 22, height: 22)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                                    Text(a.name).lineLimit(1)
+                                } else {
+                                    Image(systemName: "doc.text")
+                                    Text(a.name).lineLimit(1)
+                                    Text("· about \(max(1, a.text.count / 4)) tokens").foregroundStyle(.secondary)
+                                }
                                 Button { attachments.removeAll { $0.id == a.id } } label: { Image(systemName: "xmark.circle.fill") }
                                     .buttonStyle(.plain).foregroundStyle(.secondary)
                                     .accessibilityLabel("Remove \(a.name)")
@@ -349,6 +574,19 @@ struct Composer: View {
             HStack(spacing: 12) {
                 Button { importing = true } label: { Image(systemName: "paperclip") }
                     .accessibilityLabel("Attach files")
+                PhotosPicker(selection: $pickedPhotos, maxSelectionCount: 4, matching: .images) {
+                    Image(systemName: "photo")
+                }
+                .accessibilityLabel("Attach photos")
+                Button {
+                    dictator.toggle(prefix: draft) { updated in
+                        draft = updated
+                    }
+                } label: {
+                    Image(systemName: dictator.recording ? "mic.fill" : "mic")
+                        .foregroundStyle(dictator.recording ? Color.red : .primary)
+                }
+                .accessibilityLabel(dictator.recording ? "Stop dictation" : "Dictate privately on device")
                 Button { model.think.toggle() } label: {
                     Label("Think", systemImage: "lightbulb")
                         .font(.footnote.weight(.medium))
@@ -361,6 +599,9 @@ struct Composer: View {
                 Spacer()
                 Button {
                     if busy { model.stop() } else {
+                        dictator.stop()
+                        note = nil
+                        dictator.error = nil
                         model.send(draft, attachments: attachments)
                         draft = ""
                         attachments = []

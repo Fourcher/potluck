@@ -117,21 +117,49 @@ func fetchHeader(ctx context.Context, u string) (*ModelInfo, error) {
 }
 
 // fetchModelHeaders reads a model's header, or all of them when it comes as several files.
+// Part 0 is fetched first for its block_count layersHint; remaining shards fetch in parallel.
 func fetchModelHeaders(ctx context.Context, m *ModelRef) (*ModelInfo, error) {
 	if len(m.Parts) < 2 {
 		return fetchHeader(ctx, m.URL)
 	}
 	infos := make([]*ModelInfo, len(m.Parts))
-	for i, p := range m.Parts {
-		hint := 0
-		if i > 0 {
-			hint = infos[0].Layers
-		}
-		info, err := fetchHeaderPart(ctx, p.URL, hint)
-		if err != nil {
-			return nil, fmt.Errorf("file %d of %d: %w", i+1, len(m.Parts), err)
-		}
-		infos[i] = info
+	first, err := fetchHeaderPart(ctx, m.Parts[0].URL, 0)
+	if err != nil {
+		return nil, fmt.Errorf("file 1 of %d: %w", len(m.Parts), err)
+	}
+	infos[0] = first
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	for i := 1; i < len(m.Parts); i++ {
+		wg.Add(1)
+		go func(idx int, u string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-pctx.Done():
+				return
+			}
+			info, err := fetchHeaderPart(pctx, u, first.Layers)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("file %d of %d: %w", idx+1, len(m.Parts), err)
+					cancel()
+				}
+				mu.Unlock()
+				return
+			}
+			infos[idx] = info
+		}(i, m.Parts[i].URL)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return mergeParts(infos), nil
 }

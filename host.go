@@ -188,6 +188,8 @@ type Host struct {
 	// infoCache: each model's blueprint as first read, by address and checksum, so a restart
 	// does not need the internet.
 	infoCache map[string]ModelInfo
+	dlMu      sync.Mutex
+	downloads map[string]*DownloadJob
 	stale     bool // limits changed on a computer that is part of the running model
 
 	lastUse    time.Time // the last request to the model
@@ -474,6 +476,13 @@ func (h *Host) selfName() string {
 
 // call runs a request on a node: directly for this computer, over the link for helpers.
 func (h *Host) call(id, method string, in, out any, timeout time.Duration) error {
+	return h.callCtx(context.Background(), id, method, in, out, timeout)
+}
+
+func (h *Host) callCtx(ctx context.Context, id, method string, in, out any, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	h.mu.Lock()
 	n := h.nodes[id]
 	var peer *Peer
@@ -491,7 +500,7 @@ func (h *Host) call(id, method string, in, out any, timeout time.Duration) error
 		if in != nil {
 			raw, _ = json.Marshal(in)
 		}
-		res, err := h.a.Handle(method, raw)
+		res, err := h.a.HandleContext(ctx, method, raw)
 		if err != nil {
 			return err
 		}
@@ -504,7 +513,7 @@ func (h *Host) call(id, method string, in, out any, timeout time.Duration) error
 	if peer == nil {
 		return fmt.Errorf("%s is not connected", name)
 	}
-	return peer.Call(method, in, out, timeout)
+	return peer.CallContext(ctx, method, in, out, timeout)
 }
 
 func (h *Host) refreshNode(id string) {
@@ -944,6 +953,23 @@ func (h *Host) Storage() map[string]StorageReport {
 		}(id)
 	}
 	wg.Wait()
+	known := h.cfg.Get().Known
+	if len(known) > 0 {
+		for id, rep := range out {
+			changed := false
+			for i := range rep.Models {
+				if !rep.Models[i].Complete {
+					if m, ok := known[rep.Models[i].File]; ok && (m.URL != "" || m.Repo != "") {
+						rep.Models[i].Resumable = true
+						changed = true
+					}
+				}
+			}
+			if changed {
+				out[id] = rep
+			}
+		}
+	}
 	return out
 }
 
@@ -1590,7 +1616,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 			done = h.step("Installing the AI engine on each computer")
 		}
 		var replan sync.Map
-		if err := parallelDo(parts, func(p part) error {
+		if err := parallelDo(ctx, parts, func(pctx context.Context, p part) error {
 			h.mu.Lock()
 			n := h.nodes[p.id]
 			if n == nil {
@@ -1608,7 +1634,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 				}
 			}
 			if plan.Magnitude {
-				return h.call(p.id, "ensure_magnitude", nil, nil, time.Minute)
+				return h.callCtx(pctx, p.id, "ensure_magnitude", nil, nil, time.Minute)
 			}
 			if plan.Stream {
 				variant, why := streamVariant(ni)
@@ -1619,7 +1645,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 				if err != nil {
 					return err
 				}
-				return h.call(p.id, "ensure_stream", pkg, nil, 2*time.Hour)
+				return h.callCtx(pctx, p.id, "ensure_stream", pkg, nil, 2*time.Hour)
 			}
 			spec, err := h.runtimeSpec(ni, p.isHead)
 			if err != nil {
@@ -1629,7 +1655,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 			var res struct {
 				GPUDevice string `json:"gpuDevice"`
 			}
-			if err := h.call(p.id, "ensure_runtime", spec, &res, 2*time.Hour); err != nil {
+			if err := h.callCtx(pctx, p.id, "ensure_runtime", spec, &res, 2*time.Hour); err != nil {
 				return err
 			}
 			if twoDev(ni) && res.GPUDevice == "" {
@@ -1666,12 +1692,12 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 	}
 	done = h.step(text)
 	split := parseSplit(plan.TensorSplit)
-	if err := parallelDo(parts, func(p part) error {
+	if err := parallelDo(ctx, parts, func(pctx context.Context, p part) error {
 		if p.isHead {
 			if local {
 				return nil // the file is already there
 			}
-			err := h.call(p.id, "fetch_model", FetchModelReq{URL: model.URL, File: model.File, Size: model.Size, SHA256: model.SHA256, Parts: model.Parts, Vision: model.Vision, HFKey: currentHFKey(), Unchecked: model.Unchecked}, nil, 24*time.Hour)
+			err := h.callCtx(pctx, p.id, "fetch_model", FetchModelReq{URL: model.URL, File: model.File, Size: model.Size, SHA256: model.SHA256, Parts: model.Parts, Vision: model.Vision, HFKey: currentHFKey(), Unchecked: model.Unchecked}, nil, 24*time.Hour)
 			if err != nil && strings.Contains(err.Error(), "download is damaged") && model.Repo != "" {
 				forgetTree(model.Repo) // it may have been uploaded again: look its checksum up afresh
 			}
@@ -1680,7 +1706,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		var res struct {
 			Port int `json:"port"`
 		}
-		if err := h.call(p.id, "start_rpc", nil, &res, time.Minute); err != nil {
+		if err := h.callCtx(pctx, p.id, "start_rpc", nil, &res, time.Minute); err != nil {
 			return err
 		}
 		if local {
@@ -1706,7 +1732,10 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 				items = append(items, it)
 			}
 		}
-		if err := h.call(p.id, "seed", SeedReq{URL: model.URL, Items: items, HFKey: currentHFKey()}, nil, 24*time.Hour); err != nil {
+		if err := h.callCtx(pctx, p.id, "seed", SeedReq{URL: model.URL, Items: items, HFKey: currentHFKey()}, nil, 24*time.Hour); err != nil {
+			if pctx.Err() != nil {
+				return pctx.Err()
+			}
 			// Not fatal: the head can still push this share over the local network.
 			h.setProgress(p.id, ProgressNote{Msg: "Will receive its share from the head instead (" + err.Error() + ")"})
 		}
@@ -1814,7 +1843,11 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 				allExperts = append(allExperts, l)
 			}
 		}
-		f := fitStart(h.measureOn, plan.Head, req, auto, visionMiB, allExperts, budget)
+		f := fitStartCtx(ctx, h.measureOnCtx, plan.Head, req, auto, visionMiB, allExperts, budget)
+		if ctx.Err() != nil {
+			done(errors.New("stopped"))
+			return errors.New("stopped")
+		}
 		req.Ctx, req.UBatch, req.VisionCPU, req.ExpertCPU, req.OutputCPU, req.OpOffload, req.KVValQ8 = f.Ctx, f.UBatch, f.VisionCPU, f.ExpertCPU, f.OutputCPU, f.OpOffload, f.KVValQ8
 		if f.Ctx != ctxSize {
 			ctxSize = f.Ctx
@@ -2001,16 +2034,19 @@ func lastLogLine(log string) string {
 	return "no details in the log"
 }
 
-// parallelDo runs fn for every item at once and returns the first error.
-func parallelDo[T any](items []T, fn func(T) error) error {
+// parallelDo runs fn for every item at once, cancelling sibling work immediately on the first error.
+func parallelDo[T any](ctx context.Context, items []T, fn func(context.Context, T) error) error {
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	errs := make(chan error, len(items))
 	for _, it := range items {
-		go func(it T) { errs <- fn(it) }(it)
+		go func(it T) { errs <- fn(pctx, it) }(it)
 	}
 	var first error
 	for range items {
 		if err := <-errs; err != nil && first == nil {
 			first = err
+			cancel()
 		}
 	}
 	return first

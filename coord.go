@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -204,11 +206,26 @@ func panelRequest(method, path string, body any, timeout time.Duration) (*http.R
 
 // statusCommand prints live status of a running local Potluck instance and checks for stray
 // engine PIDs without starting Potluck.
-func statusCommand(dataDir string) int {
+func statusCommand(dataDir string, jsonOut bool) int {
 	hold, holdWhy := localHoldActive(time.Now())
 	livePIDs := trackedEnginePIDs(dataDir)
 	res, err := panelRequest(http.MethodGet, "/api/state", nil, 3*time.Second)
 	if err != nil {
+		if jsonOut {
+			out := map[string]any{
+				"running":      false,
+				"port":         portUI,
+				"hold":         hold,
+				"holdWhy":      holdWhy,
+				"strayEngines": livePIDs,
+			}
+			b, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Println(string(b))
+			if len(livePIDs) > 0 {
+				return 1
+			}
+			return 0
+		}
 		fmt.Printf("Potluck: stopped (port %d not listening)\n", portUI)
 		if hold {
 			fmt.Printf("Hold:    %s\n", holdWhy)
@@ -221,16 +238,33 @@ func statusCommand(dataDir string) int {
 		return 0
 	}
 	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	if err != nil {
+		fmt.Println("Potluck: running (could not read state:", err, ")")
+		return 1
+	}
+	if jsonOut {
+		fmt.Print(string(raw))
+		if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+			fmt.Println()
+		}
+		return 0
+	}
 	var st struct {
 		Version string `json:"version"`
 		Role    string `json:"role"`
 		Main    *struct {
 			Cluster struct {
-				Phase string `json:"phase"`
+				Phase string  `json:"phase"`
+				TPS   float64 `json:"tps"`
 				Model *struct {
 					Title string `json:"title"`
 					File  string `json:"file"`
 				} `json:"model"`
+				Asleep *struct {
+					Title string `json:"title"`
+					File  string `json:"file"`
+				} `json:"asleep"`
 			} `json:"cluster"`
 			Nodes []struct {
 				Online bool   `json:"online"`
@@ -239,6 +273,7 @@ func statusCommand(dataDir string) int {
 					Name string `json:"name"`
 				} `json:"info"`
 			} `json:"nodes"`
+			Downloads []DownloadJob `json:"downloads"`
 		} `json:"main"`
 		Helper *struct {
 			Status struct {
@@ -247,7 +282,7 @@ func statusCommand(dataDir string) int {
 			} `json:"status"`
 		} `json:"helper"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&st); err != nil {
+	if err := json.Unmarshal(raw, &st); err != nil {
 		fmt.Println("Potluck: running (could not parse state:", err, ")")
 		return 1
 	}
@@ -255,12 +290,35 @@ func statusCommand(dataDir string) int {
 	if st.Main != nil {
 		model := "none"
 		if st.Main.Cluster.Model != nil {
-			model = st.Main.Cluster.Model.Title
-			if model == "" {
-				model = st.Main.Cluster.Model.File
+			model = firstNonEmpty(st.Main.Cluster.Model.Title, st.Main.Cluster.Model.File)
+		} else if st.Main.Cluster.Asleep != nil {
+			model = firstNonEmpty(st.Main.Cluster.Asleep.Title, st.Main.Cluster.Asleep.File) + " (resting)"
+		}
+		online := 0
+		for _, n := range st.Main.Nodes {
+			if n.Online {
+				online++
 			}
 		}
-		fmt.Printf("Cluster: phase=%s model=%s nodes=%d\n", st.Main.Cluster.Phase, model, len(st.Main.Nodes))
+		tpsStr := ""
+		if st.Main.Cluster.TPS > 0 {
+			tpsStr = fmt.Sprintf(" tps=%.1f", st.Main.Cluster.TPS)
+		}
+		fmt.Printf("Cluster: phase=%s model=%s%s nodes=%d/%d online\n", st.Main.Cluster.Phase, model, tpsStr, online, len(st.Main.Nodes))
+		for _, d := range st.Main.Downloads {
+			if d.Status == "done" {
+				continue
+			}
+			pct := ""
+			if d.Total > 0 {
+				pct = fmt.Sprintf(" (%.0f%%)", float64(d.Done)*100/float64(d.Total))
+			}
+			if d.Error != "" {
+				fmt.Printf("Download: %s failed: %s\n", firstNonEmpty(d.File, d.Repo, d.ID), d.Error)
+			} else {
+				fmt.Printf("Download: %s on %s%s - %s\n", firstNonEmpty(d.File, d.Repo, d.ID), firstNonEmpty(d.NodeName, d.Node, "local"), pct, firstNonEmpty(d.Msg, d.Status))
+			}
+		}
 	}
 	if st.Helper != nil {
 		fmt.Printf("Helper:  head=%v rpc=%v\n", st.Helper.Status.Head, st.Helper.Status.RPC)
@@ -272,6 +330,137 @@ func statusCommand(dataDir string) int {
 		fmt.Printf("Engines: %d tracked PID(s): %v\n", len(livePIDs), livePIDs)
 	} else {
 		fmt.Println("Engines: none tracked")
+	}
+	return 0
+}
+
+// sleepCommand puts the active model to rest (freeing memory while remembering it for wake-on-use).
+func sleepCommand(dataDir string) int {
+	res, err := panelRequest(http.MethodPost, "/api/sleep", map[string]any{"sync": true}, 60*time.Second)
+	if err != nil {
+		fmt.Println("Potluck is not running.")
+		return 1
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		var e struct{ Error string }
+		_ = json.NewDecoder(res.Body).Decode(&e)
+		fmt.Printf("Could not put model to rest: %s\n", firstNonEmpty(e.Error, res.Status))
+		return 1
+	}
+	var out struct {
+		Slept bool `json:"slept"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&out)
+	if out.Slept {
+		fmt.Println("Potluck model is now resting (memory freed; wakes on next message).")
+	} else {
+		fmt.Println("No active model to put to rest.")
+	}
+	return 0
+}
+
+// updateCommand checks for or installs the latest GitHub release for this machine or all online helpers.
+func updateCommand(dataDir string, checkOnly, allHelpers, force bool) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if checkOnly {
+		latest, _, _, err := fetchLatestReleaseAsset(ctx, runtime.GOOS, runtime.GOARCH)
+		if err != nil {
+			fmt.Printf("Update check failed: %v\n", err)
+			return 1
+		}
+		if versionAtLeast(version, latest) {
+			fmt.Printf("Potluck %s is up to date (latest: %s).\n", version, latest)
+		} else {
+			fmt.Printf("Update available: %s -> %s (run 'potluck update' to install).\n", version, latest)
+		}
+		return 0
+	}
+	if allHelpers {
+		res, err := panelRequest(http.MethodPost, "/api/update_node", map[string]any{"all": true, "force": force}, 6*time.Minute)
+		if err != nil {
+			fmt.Println("Potluck main daemon is not running; cannot update remote helpers.")
+			return 1
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			var e struct{ Error string }
+			_ = json.NewDecoder(res.Body).Decode(&e)
+			fmt.Printf("Helper update failed: %s\n", firstNonEmpty(e.Error, res.Status))
+			return 1
+		}
+		var out struct {
+			Results map[string]struct {
+				Name   string            `json:"name"`
+				Error  string            `json:"error"`
+				Result *SelfUpdateResult `json:"result"`
+			} `json:"results"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+			fmt.Println("Updated helpers, but could not parse server response:", err)
+			return 1
+		}
+		hadErr := false
+		for id, r := range out.Results {
+			label := firstNonEmpty(r.Name, id)
+			if r.Error != "" {
+				fmt.Printf("  %s: failed (%s)\n", label, r.Error)
+				hadErr = true
+			} else if r.Result != nil && r.Result.Updated {
+				fmt.Printf("  %s: updated %s -> %s (%s)\n", label, r.Result.From, r.Result.To, r.Result.Note)
+			} else if r.Result != nil {
+				fmt.Printf("  %s: %s (%s)\n", label, firstNonEmpty(r.Result.Note, "up to date"), r.Result.From)
+			} else {
+				fmt.Printf("  %s: ok\n", label)
+			}
+		}
+		if hadErr {
+			return 1
+		}
+		return 0
+	}
+	// If the local daemon is running, delegate to /api/update_self so it relaunches with its own daemon args.
+	if probe, err := panelRequest(http.MethodGet, "/api/state", nil, 2*time.Second); err == nil {
+		probe.Body.Close()
+		res, err := panelRequest(http.MethodPost, "/api/update_self", SelfUpdateReq{Force: force}, 6*time.Minute)
+		if err != nil {
+			fmt.Printf("Self-update request failed: %v\n", err)
+			return 1
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			var e struct{ Error string }
+			_ = json.NewDecoder(res.Body).Decode(&e)
+			fmt.Printf("Self-update failed: %s\n", firstNonEmpty(e.Error, res.Status))
+			return 1
+		}
+		var r SelfUpdateResult
+		_ = json.NewDecoder(res.Body).Decode(&r)
+		if r.Updated {
+			fmt.Printf("Updated Potluck %s -> %s (%s).\n", r.From, r.To, r.Note)
+		} else {
+			fmt.Printf("Potluck %s is already up to date.\n", firstNonEmpty(r.From, version))
+		}
+		return 0
+	}
+	// Offline self-update: replace the executable on disk without relaunching "potluck update".
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Printf("Could not locate Potluck binary: %v\n", err)
+		return 1
+	}
+	r, err := replaceExecutableFromRelease(ctx, exe, SelfUpdateReq{Force: force}, func(msg string) {
+		fmt.Println(msg + "...")
+	}, nil)
+	if err != nil {
+		fmt.Printf("Update failed: %v\n", err)
+		return 1
+	}
+	if r.Updated {
+		fmt.Printf("Updated Potluck %s -> %s.\n", r.From, r.To)
+	} else {
+		fmt.Printf("Potluck %s is already up to date.\n", firstNonEmpty(r.From, version))
 	}
 	return 0
 }

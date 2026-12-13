@@ -5,6 +5,7 @@ import VisionKit
 struct PairView: View {
     @Environment(AppModel.self) private var model
     @State private var link = ""
+    @State private var phoneName = UserDefaults.standard.string(forKey: "phoneName") ?? UIDevice.current.name
     @State private var scanning = false
     @State private var working = false
     @State private var error: String?
@@ -30,6 +31,15 @@ struct PairView: View {
                         Step(n: 1, text: "Open Potluck on your computer and go to **Computers**.")
                         Step(n: 2, text: "Under **Your iPhone**, choose **Pair a phone**.")
                         Step(n: 3, text: "Scan the code it shows.")
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Name for this phone").font(.subheadline.weight(.semibold))
+                        TextField("e.g. Jordan's iPhone", text: $phoneName)
+                            .textInputAutocapitalization(.words)
+                            .padding(10)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                            .accessibilityLabel("Name for this phone")
                     }
 
                     Button {
@@ -60,7 +70,16 @@ struct PairView: View {
                             }
                             .buttonBorderShape(.roundedRectangle)
                             Spacer()
-                            Button {
+                            VStack(alignment: .leading, spacing: 6) {
+                        Text("Name for this phone").font(.subheadline.weight(.semibold))
+                        TextField("e.g. Jordan's iPhone", text: $phoneName)
+                            .textInputAutocapitalization(.words)
+                            .padding(10)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                            .accessibilityLabel("Name for this phone")
+                    }
+
+                    Button {
                                 submit(link)
                             } label: {
                                 if working { ProgressView() } else { Text("Pair") }
@@ -106,7 +125,7 @@ struct PairView: View {
         error = nil
         Task {
             do {
-                try await model.pair(code)
+                try await model.pair(code, phoneName: phoneName)
             } catch {
                 self.error = error.localizedDescription
             }

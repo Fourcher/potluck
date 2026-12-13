@@ -293,7 +293,7 @@ func (app *App) serveUI() error {
 		if err != nil {
 			return nil, err
 		}
-		return h.storeSearch(r.URL.Query().Get("source"), r.URL.Query().Get("q"))
+		return h.storeSearchCtx(r.Context(), r.URL.Query().Get("source"), r.URL.Query().Get("q"))
 	})
 
 	api("/api/lists", func(r *http.Request) (any, error) {
@@ -827,15 +827,27 @@ func (app *App) serveUI() error {
 		if err != nil {
 			return nil, err
 		}
+		if r.Method == http.MethodGet {
+			return map[string]any{"downloads": h.Downloads()}, nil
+		}
 		var in struct {
+			Action string `json:"action"` // "" (start) | cancel
+			ID     string `json:"id"`
 			Magnet string `json:"magnet"`
 			Repo   string `json:"repo"`
 			SHA256 string `json:"sha256"`
+			Sync   bool   `json:"sync"`
 		}
 		if err := body(r, &in); err != nil {
 			return nil, err
 		}
-		return h.StartPirateDownload(r.Context(), in.Magnet, in.Repo, in.SHA256)
+		if in.Action == "cancel" {
+			return map[string]bool{"cancelled": h.CancelDownload(in.ID)}, nil
+		}
+		if in.Sync {
+			return h.StartPirateDownload(r.Context(), in.Magnet, in.Repo, in.SHA256)
+		}
+		return h.StartPirateDownloadAsync(in.Magnet, in.Repo, in.SHA256)
 	})
 
 	// Sign in with Hugging Face (OAuth 2.0 + PKCE S256, hfkey.go).
@@ -953,6 +965,12 @@ func (app *App) serveUI() error {
 		return map[string]bool{"ok": true}, nil
 	})
 
+	apiPost("/api/update_self", func(r *http.Request) (any, error) {
+		var in SelfUpdateReq
+		_ = body(r, &in)
+		return app.agent.selfUpdate(in)
+	})
+
 	apiPost("/api/update_node", func(r *http.Request) (any, error) {
 		h, err := needMain()
 		if err != nil {
@@ -1064,8 +1082,11 @@ func (app *App) serveUI() error {
 			}
 			var in struct {
 				Node   string `json:"node"`
-				Action string `json:"action"` // delete_model | clear_cache
+				Action string `json:"action"` // delete_model | clear_cache | hash_model | prefetch | resume_model | cancel_download
 				File   string `json:"file"`
+				Repo   string `json:"repo"`
+				URL    string `json:"url"`
+				ID     string `json:"id"`
 			}
 			if err := body(r, &in); err != nil {
 				return nil, err
@@ -1079,6 +1100,20 @@ func (app *App) serveUI() error {
 				var rep StorageReport
 				err := app.host.call(in.Node, in.Action, map[string]string{"file": in.File}, &rep, time.Minute)
 				return rep, err
+			case "prefetch":
+				src := "hf"
+				if in.URL != "" && in.Repo == "" {
+					src = "url"
+				}
+				return app.host.StartPrefetch(r.Context(), in.Node, ModelRef{Source: src, Repo: in.Repo, File: in.File, URL: in.URL})
+			case "resume_model":
+				return app.host.ResumeDownload(r.Context(), in.Node, in.File)
+			case "cancel_download":
+				target := in.ID
+				if target == "" && in.Node != "" && in.File != "" {
+					target = in.Node + "/" + in.File
+				}
+				return map[string]bool{"cancelled": app.host.CancelDownload(target)}, nil
 			}
 			return nil, errors.New("unknown action")
 		}
@@ -1228,7 +1263,7 @@ func (app *App) state() map[string]any {
 			}
 		}
 		out["main"] = map[string]any{
-			"nodes": nodes, "pending": pend, "cluster": cl, "queue": h.modelQueue().Snapshot(), "joinURL": join, "addrs": ips,
+			"nodes": nodes, "pending": pend, "cluster": cl, "queue": h.modelQueue().Snapshot(), "downloads": h.Downloads(), "joinURL": join, "addrs": ips,
 			"headChoice": c.HeadChoice, "chatURL": "http://127.0.0.1:" + strconv.Itoa(portChat),
 			"totalOffer": total, "biggestOffer": biggest, "lastModel": c.LastModel, "firewall": app.firewall(), "profiles": c.Profiles, "measured": c.Measured,
 			"shareChat": c.ShareChat, "sharedURL": shared, "shareURLs": shareURLs, "shareKey": shareKey, "dataDir": app.dir, "pauseWhy": pauseWhy, "stale": stale,

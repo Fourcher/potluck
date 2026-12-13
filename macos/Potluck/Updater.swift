@@ -14,7 +14,7 @@ final class Updater {
 
     private let api = URL(string: "https://api.github.com/repos/Fourcher/potluck/releases/latest")!
     /// Potluck's releases are signed by this Apple developer team.
-    private static let releaseTeam = "JMC2566X2S"
+    nonisolated private static let releaseTeam = "JMC2566X2S"
     /// Run before the new version starts: stops the running Potluck program, so the new app
     /// starts its own instead of finding the old one still answering.
     var beforeRestart: (() async -> Void)?

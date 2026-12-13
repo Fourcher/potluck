@@ -259,7 +259,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -279,7 +279,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 1.15.0;
+				MARKETING_VERSION = 1.16.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -304,6 +304,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Potluck;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Potluck uses the camera to scan the pairing code shown on your computer.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Potluck connects to your own computer on your home network to chat with the AI model running there.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Potluck uses the microphone only when you tap dictate, with on-device speech recognition.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Potluck uses on-device speech recognition to turn your voice into text privately on this iPhone.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -351,7 +353,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_NS_ASSERTIONS = NO;
@@ -365,7 +367,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 1.15.0;
+				MARKETING_VERSION = 1.16.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -406,6 +408,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Potluck;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Potluck uses the camera to scan the pairing code shown on your computer.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Potluck connects to your own computer on your home network to chat with the AI model running there.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Potluck uses the microphone only when you tap dictate, with on-device speech recognition.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Potluck uses on-device speech recognition to turn your voice into text privately on this iPhone.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = (

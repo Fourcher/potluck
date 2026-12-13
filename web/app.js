@@ -553,9 +553,28 @@ function viewModels() {
     ${store.error ? `<div class="err">${esc(store.error)}</div>` : ""}
     ${store.loading ? `<p class="muted">Searching…</p>` : shelf(store.results || []) || `<p class="muted">Nothing found.</p>`}
     ${pf || store.q ? "" : listsView()}
+    ${downloadsView()}
     ${pf ? "" : diskView()}
     ${pf ? "" : localSettings()}
     ${pf ? "" : `<h2>Have a direct link?</h2><div class="tools"><input type="text" id="url" placeholder="https://…/model.gguf" style="flex:1;min-width:260px" aria-label="Direct link to a model file"><button class="btn quiet" data-a="planurl">Check it</button></div>`}`;
+}
+
+function downloadsView() {
+  const list = (S.main && S.main.downloads) || [];
+  if (!list.length) return "";
+  const items = list.map(d => {
+    const active = d.status === "downloading";
+    const badge = active ? `<span class="badge main">Downloading</span>`
+      : d.status === "done" ? `<span class="badge ok">Done</span>`
+      : d.status === "cancelled" ? `<span class="badge warn">Paused</span>`
+      : `<span class="badge bad">Failed</span>`;
+    const prog = active ? progress(d.msg || "Downloading", d.done, d.total, "dl:" + d.id)
+      : d.error ? `<p class="small err" style="margin:6px 0 0">${esc(d.error)}</p>`
+      : d.msg ? `<p class="small muted" style="margin:4px 0 0">${esc(d.msg)}</p>` : "";
+    return `<div class="model dl-card"><div class="row spread"><div><b>${esc((d.file || d.repo || d.id).replace(/\.gguf$/, ""))}</b> <span class="muted small">on ${esc(d.nodeName || "this computer")}</span></div>
+      <div class="row">${badge}${active ? `<button class="btn sm quiet" data-a="canceldl" data-id="${esc(d.id)}">Pause</button>` : ""}</div></div>${prog}</div>`;
+  }).join("");
+  return `<h2>Background downloads</h2><p class="muted small">Downloads run in the background without stopping your current model.</p>${items}`;
 }
 
 function loadDisk() {
@@ -578,6 +597,7 @@ function diskView() {
       return `<div class="file"><span class="q">${esc(f.file.replace(/\.gguf$/, ""))}</span><span>${gb(f.size)}</span>
         <span class="n muted small">${f.complete ? (f.addOn ? "A model's helper file (image add-on or similar)" : later ? "Part of a model that comes in several files" : "On " + esc(n.info.name)) : (f.doneBytes > 0 && f.size > 0 ? `Unfinished download · ${Math.min(99, Math.round(f.doneBytes * 100 / f.size))}% (${gb(f.doneBytes)} of ${gb(f.size)})` : "Unfinished download")}${sum ? `<br>SHA-256: <span style="user-select:all;overflow-wrap:anywhere">${esc(sum)}</span>` : ""}</span>
         <span class="row">${f.complete && !later && !f.addOn ? `<button class="btn sm" data-a="planlocal" data-node="${esc(id)}" data-file="${esc(f.file)}">Set up</button>` : ""}
+        ${!f.complete && f.resumable ? `<button class="btn sm" data-a="resumedl" data-node="${esc(id)}" data-file="${esc(f.file)}">Resume</button>` : ""}
         ${f.complete ? `<button class="btn sm quiet" data-a="checksum" data-node="${esc(id)}" data-file="${esc(f.file)}">${sum === "…" ? "Working…" : "Checksum"}</button>` : ""}
         <button class="btn sm quiet" data-a="delmodel" data-node="${esc(id)}" data-file="${esc(f.file)}" data-name="${esc(n.info.name)}">Delete</button></span></div>`;
     }).join("");
@@ -696,7 +716,7 @@ function viewSheet() {
     const verdict = p.needsPool ? `<div class="banner" style="border-color:var(--ok);background:var(--ok-soft)"><b>Too big for the memory of any one of your computers. Runs across ${p.machines} of them together.</b></div>`
       : `<div class="note">Fits in ${pName}'s memory, so it runs there${p.machines > 1 ? " with help from the others" : ""}.</div>`;
     body = `${verdict}${p.kvKeyQ8 ? `<p class="small muted">To fit, Potluck stores the conversation memory a little more compactly. Answers are practically the same.</p>` : ""}${details(planBar(p))}
-      <div class="row" style="margin-top:16px">${ctx}<button class="btn" data-a="start">${go}</button></div>
+      <div class="row" style="margin-top:16px">${ctx}<button class="btn" data-a="start">${go}</button>${isLocal ? "" : `<button class="btn ghost" data-a="prefetch" data-node="${esc(p.head || "")}" title="Download in the background without stopping the running model">Download only</button>`}</div>
       <p class="muted small">${isLocal ? "The file is already on " + pName + (p.machines > 1 ? ". Helpers receive their share from it over your network, which is slower the first time than a download." : ", so nothing is downloaded.")
         : "Each computer downloads its own share. The first start takes as long as the download; later starts take a few minutes."}</p>`;
     if (p.needsPool && solo && solo.fits) {
@@ -711,7 +731,7 @@ function viewSheet() {
     body = `<div class="note"><b>Does not fit in your computers' pooled memory.</b> ${esc(p.reason)}</div>
       <h2 style="font-size:16px">It can still run on ${sName}${solo.overflow > 0 ? ", with help from its disk" : ""}</h2>
       <p class="muted small">${solo.overflow > 0 ? `About ${gb(solo.overflow)} of it will not fit in memory and is read from disk as needed. Fine with an SSD, slow with a hard disk.` : "It needs nearly all the memory this computer has; close big apps first if it is slow."}</p>${details(planBar(solo))}
-      <div class="row" style="margin-top:16px">${ctx}<button class="btn" data-a="start" data-solo="${esc(solo.head)}">${go} on ${sName}</button></div>`;
+      <div class="row" style="margin-top:16px">${ctx}<button class="btn" data-a="start" data-solo="${esc(solo.head)}">${go} on ${sName}</button>${isLocal ? "" : `<button class="btn ghost" data-a="prefetch" data-node="${esc(solo.head || "")}" title="Download in the background without stopping the running model">Download only</button>`}</div>`;
   } else if ((stream && stream.fits) || (mag && mag.fits)) {
     body = `<div class="note"><b>Too big for your computers' memory, pooled or alone.</b> ${esc(p.reason)}</div>`;
   } else {
@@ -912,6 +932,7 @@ function draw(force) {
     const capKey = `${S.main.totalOffer}|${S.main.biggestOffer}|${(S.main.nodes || []).filter(n => n.active).length}`;
     if (lastCapKey && capKey !== lastCapKey) {
       store.files = {};
+      if (tab === "models") store.results = null;
       quick.choice = undefined;
     }
     lastCapKey = capKey;
@@ -1130,9 +1151,26 @@ const actions = {
     act(() => api("/api/local", { maxSteps, thinkBudget }).then(() => toast("Task limits saved")));
   },
   piratedl(t) {
-    toast("Starting download from PirateFace…");
     api("/api/pirate/download", { magnet: t.dataset.magnet, repo: t.dataset.repo || "" })
-      .then(r => { disk.data = null; toast(`Downloaded ${r.file} (${gb(r.size)}) via ${r.method}.`); draw(true); })
+      .then(() => { toast("PirateFace download started in the background."); refresh(); })
+      .catch(e => toast(e.message));
+  },
+  prefetch(t) {
+    const m = sheet && sheet.model; if (!m) return;
+    const node = t.dataset.node || "";
+    sheet = null; draw(true);
+    api("/api/storage", { action: "prefetch", node, repo: m.repo || "", file: m.file || "", url: m.url || "" })
+      .then(() => { toast("Downloading in the background without stopping your current model."); refresh(); })
+      .catch(e => toast(e.message));
+  },
+  resumedl(t) {
+    api("/api/storage", { action: "resume_model", node: t.dataset.node, file: t.dataset.file })
+      .then(() => { toast("Resuming download in the background."); refresh(); })
+      .catch(e => toast(e.message));
+  },
+  canceldl(t) {
+    api("/api/storage", { action: "cancel_download", id: t.dataset.id })
+      .then(() => { toast("Download paused. You can resume it anytime from the disk list."); refresh(); })
       .catch(e => toast(e.message));
   },
   agentdir() { const v = $("[data-local=agentdir]").value.trim(); act(() => api("/api/local", { agentDir: v }).then(() => toast("Saved"))); },

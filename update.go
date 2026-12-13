@@ -147,25 +147,13 @@ func fetchLatestReleaseAsset(ctx context.Context, goos, goarch string) (ver, ass
 	return ver, assetURL, sha, nil
 }
 
-func (a *Agent) selfUpdate(in SelfUpdateReq) (SelfUpdateResult, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return SelfUpdateResult{}, err
-	}
+func replaceExecutableFromRelease(ctx context.Context, exe string, in SelfUpdateReq, onProgress func(string), beforeReplace func()) (SelfUpdateResult, error) {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
 	if runtime.GOOS == "darwin" && strings.Contains(exe, ".app/Contents/") {
 		return SelfUpdateResult{}, errors.New("macOS app bundle updates must be run from the Potluck app menu")
 	}
-	a.mu.Lock()
-	busy := a.head.Running() || a.rpc.Running()
-	a.mu.Unlock()
-	if busy && !in.Force {
-		return SelfUpdateResult{}, errors.New("a model is currently running on this computer; stop it first or force update")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
 	targetVer, dlURL, wantSHA := strings.TrimPrefix(strings.TrimSpace(in.Version), "v"), strings.TrimSpace(in.URL), strings.ToLower(strings.TrimSpace(in.SHA256))
 	if dlURL == "" || wantSHA == "" || targetVer == "" {
 		v, u, s, err := fetchLatestReleaseAsset(ctx, runtime.GOOS, runtime.GOARCH)
@@ -184,7 +172,9 @@ func (a *Agent) selfUpdate(in SelfUpdateReq) (SelfUpdateResult, error) {
 		return SelfUpdateResult{Updated: false, From: version, To: targetVer, Note: "already up to date"}, nil
 	}
 
-	a.note("Downloading Potluck "+targetVer, 0, 0)
+	if onProgress != nil {
+		onProgress("Downloading Potluck " + targetVer)
+	}
 	client := &http.Client{Timeout: 4 * time.Minute}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
@@ -219,15 +209,45 @@ func (a *Agent) selfUpdate(in SelfUpdateReq) (SelfUpdateResult, error) {
 		_ = os.Remove(staged)
 		return SelfUpdateResult{}, fmt.Errorf("update checksum mismatch (got %s, want %s)", gotSHA[:12], wantSHA[:12])
 	}
-	if busy {
-		a.Stop()
-		a.stopAllAux()
+	if beforeReplace != nil {
+		beforeReplace()
 	}
 	if err := stageReplaceExecutable(exe, staged); err != nil {
 		_ = os.Remove(staged)
 		return SelfUpdateResult{}, err
 	}
-	a.note("Restarting into Potluck "+targetVer, 0, 0)
+	return SelfUpdateResult{Updated: true, From: version, To: targetVer, Note: "updated to " + targetVer}, nil
+}
+
+func (a *Agent) selfUpdate(in SelfUpdateReq) (SelfUpdateResult, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return SelfUpdateResult{}, err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	a.mu.Lock()
+	busy := a.head.Running() || a.rpc.Running()
+	a.mu.Unlock()
+	if busy && !in.Force {
+		return SelfUpdateResult{}, errors.New("a model is currently running on this computer; stop it first or force update")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	res, err := replaceExecutableFromRelease(ctx, exe, in, func(msg string) {
+		a.note(msg, 0, 0)
+	}, func() {
+		if busy {
+			a.Stop()
+			a.stopAllAux()
+		}
+	})
+	if err != nil || !res.Updated {
+		return res, err
+	}
+	a.note("Restarting into Potluck "+res.To, 0, 0)
 	scheduleRelaunch(exe)
-	return SelfUpdateResult{Updated: true, From: version, To: targetVer, Note: "restarting into " + targetVer}, nil
+	res.Note = "restarting into " + res.To
+	return res, nil
 }

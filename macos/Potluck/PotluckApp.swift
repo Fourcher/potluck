@@ -52,11 +52,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var terminating = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
-            guard self != nil, let closing = note.object as? NSWindow else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
+            let closingID = (note.object as? NSWindow).map(ObjectIdentifier.init)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(150))
                 let visible = NSApp.windows.contains { w in
-                    w !== closing && w.isVisible && w.canBecomeMain && !(w is NSPanel)
+                    ObjectIdentifier(w) != closingID && w.isVisible && w.canBecomeMain && !(w is NSPanel)
                 }
                 if !visible {
                     NSApp.setActivationPolicy(.accessory)
@@ -99,11 +100,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return .terminateLater
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions {
         [.banner, .sound, .list]
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive r: UNNotificationResponse) async {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive r: UNNotificationResponse) async {
         let info = r.notification.request.content.userInfo
         guard let s = info["session"] as? String, let q = info["question"] as? String else { return }
         let answer: String? = switch r.actionIdentifier {
@@ -112,13 +113,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         case "REPLY": (r as? UNTextInputNotificationResponse)?.userText
         default: nil
         }
+        await handleNotificationResponse(session: s, question: q, answer: answer)
+    }
+
+    private func handleNotificationResponse(session: String, question: String, answer: String?) async {
         if let a = answer, !a.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await engine.answer(session: s, question: q, text: a)
+            await engine.answer(session: session, question: question, text: a)
         } else {
-            await MainActor.run {
-                openChatRequested?()
-                NSApp.activate()
-            }
+            openChatRequested?()
+            NSApp.activate()
         }
     }
 }
@@ -239,6 +242,26 @@ struct MenuContent: View {
                     if engine.phase == "running" {
                         Button { Task { await engine.sleepModel() } } label: { Label("Sleep model (free memory)", systemImage: "moon.zzz") }
                     }
+                    if !engine.localModels.isEmpty {
+                        Menu {
+                            ForEach(engine.localModels) { m in
+                                Button {
+                                    Task { await engine.switchModel(m) }
+                                } label: {
+                                    let gb = String(format: "%.1f GB", Double(m.size) / 1_000_000_000)
+                                    let label = "\(m.title.isEmpty ? m.file : m.title) (\(gb))"
+                                    if m.running {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                                .disabled(m.running || engine.switchingModel)
+                            }
+                        } label: {
+                            Label(engine.switchingModel ? "Switching model…" : "Switch model", systemImage: "arrow.left.arrow.right")
+                        }
+                    }
                     if engine.phase == "running" || engine.phase == "starting" {
                         Button { Task { await engine.stopModel() } } label: { Label("Stop the model", systemImage: "stop.circle") }
                     } else if !engine.modelTitle.isEmpty {
@@ -270,6 +293,7 @@ struct MenuContent: View {
         .buttonStyle(.borderless)
         .padding(14)
         .frame(width: 320)
+        .task { await engine.loadModels() }
     }
 
     private func open(_ id: String) {
@@ -452,8 +476,9 @@ struct WebView: NSViewRepresentable {
             let ns = error as NSError
             if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
             let retryURL = targetURL ?? webView.url
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                if let u = retryURL { webView.load(URLRequest(url: u)) }
+            Task { @MainActor [weak webView] in
+                try? await Task.sleep(for: .milliseconds(1500))
+                if let u = retryURL, let w = webView { w.load(URLRequest(url: u)) }
             }
         }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"strconv"
@@ -68,10 +69,15 @@ func versionAtLeast(v, want string) bool {
 // measurer asks a computer's engine what a start would need (an interface so tests can
 // stand in for the engine).
 type measurer func(node string, req StartHeadReq) (MeasureRes, error)
+type measurerCtx func(ctx context.Context, node string, req StartHeadReq) (MeasureRes, error)
 
 func (h *Host) measureOn(node string, req StartHeadReq) (MeasureRes, error) {
+	return h.measureOnCtx(context.Background(), node, req)
+}
+
+func (h *Host) measureOnCtx(ctx context.Context, node string, req StartHeadReq) (MeasureRes, error) {
 	var res MeasureRes
-	err := h.call(node, "measure_head", req, &res, 4*time.Minute)
+	err := h.callCtx(ctx, node, "measure_head", req, &res, 4*time.Minute)
 	return res, err
 }
 
@@ -116,6 +122,12 @@ const unifiedMarginMiB = 768
 // budget is, for each helper in the start, the memory (MiB) Potluck may use there: a helper's
 // engine reports its whole memory as free, so its share is checked against what it lends.
 func fitStart(measure measurer, node string, req StartHeadReq, auto bool, visionMiB int64, allExperts []int, budget map[string]int64) fitOutcome {
+	return fitStartCtx(context.Background(), func(_ context.Context, n string, r StartHeadReq) (MeasureRes, error) {
+		return measure(n, r)
+	}, node, req, auto, visionMiB, allExperts, budget)
+}
+
+func fitStartCtx(ctx context.Context, measure measurerCtx, node string, req StartHeadReq, auto bool, visionMiB int64, allExperts []int, budget map[string]int64) fitOutcome {
 	sizes := []int{req.Ctx}
 	if auto {
 		for c := req.Ctx / 2; c >= 8192; c /= 2 {
@@ -156,13 +168,19 @@ sizes:
 		for _, outCPU := range outs {
 			for _, experts := range placements {
 				for _, ub := range []int{0, 256, 128} {
+					if ctx.Err() != nil {
+						return fitOutcome{Note: "Stopped"}
+					}
 					if hostOnly && (outCPU || len(experts) > len(req.ExpertCPU)) {
 						continue
 					}
 					r := req
 					r.Ctx, r.UBatch, r.ExpertCPU, r.OutputCPU = c, ub, experts, outCPU
-					res, err := measure(node, r)
+					res, err := measure(ctx, node, r)
 					if err != nil {
+						if ctx.Err() != nil {
+							return fitOutcome{Note: "Stopped"}
+						}
 						if first {
 							keep.Note = "Could not measure it first (" + err.Error() + "); going by the estimate"
 							return keep
@@ -204,11 +222,17 @@ sizes:
 							tries = tries[2:]
 						}
 						for _, tr := range tries {
+							if ctx.Err() != nil {
+								return fitOutcome{Note: "Stopped"}
+							}
 							oub := tr.ub
 							o := r
 							o.UBatch, o.OpOffload, o.KVValQ8 = oub, true, tr.q8 || r.KVValQ8
-							ores, err := measure(node, o)
+							ores, err := measure(ctx, node, o)
 							if err != nil {
+								if ctx.Err() != nil {
+									return fitOutcome{Note: "Stopped"}
+								}
 								break
 							}
 							ores.Host.Self += hostExtra

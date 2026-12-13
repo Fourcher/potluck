@@ -15,6 +15,8 @@ final class PotluckEngine {
     var tps: Double = 0
     var computers: [(name: String, online: Bool, role: String)] = []
     var waiting: [Question] = []   // questions tasks are waiting on
+    var localModels: [ModelEntry] = []
+    var switchingModel = false
     var version = ""
     var problem = ""               // why Potluck could not be started, if it could not
     var role = ""                  // "" until the person chooses: single | main | helper
@@ -31,6 +33,16 @@ final class PotluckEngine {
         let title: String
         let detail: String?
         let kind: String
+    }
+
+    struct ModelEntry: Decodable, Identifiable, Equatable {
+        let title: String
+        let file: String
+        let size: Int64
+        let node: String
+        let nodeName: String
+        let running: Bool
+        var id: String { node + "/" + file }
     }
 
     static let panelURL = URL(string: "http://127.0.0.1:7716/")!
@@ -149,6 +161,29 @@ final class PotluckEngine {
     func sleepModel() async {
         _ = try? await post(Self.panelURL.appendingPathComponent("api/sleep"), [:])
         await refresh()
+    }
+
+    /// Loads downloaded local cluster models for the menu bar switcher (omits external/crew entries).
+    func loadModels() async {
+        guard running, role != "helper" else { localModels = []; return }
+        var r = URLRequest(url: Self.chatURL.appendingPathComponent("potluck/models"))
+        r.timeoutInterval = 4
+        r.setValue("1", forHTTPHeaderField: "X-Potluck")
+        struct Res: Decodable { let models: [ModelEntry]? }
+        guard let (data, _) = try? await URLSession.shared.data(for: r),
+              let decoded = try? JSONDecoder().decode(Res.self, from: data) else { return }
+        localModels = (decoded.models ?? []).filter {
+            !$0.node.hasPrefix("ext:") && !$0.file.hasPrefix("crew:")
+        }
+    }
+
+    func switchModel(_ m: ModelEntry) async {
+        guard !switchingModel else { return }
+        switchingModel = true
+        defer { switchingModel = false }
+        _ = try? await post(Self.chatURL.appendingPathComponent("potluck/switch"), ["file": m.file, "node": m.node, "ctx": 0], timeout: 30)
+        await refresh()
+        await loadModels()
     }
 
     /// Loads the last model again (also wakes one that is resting).

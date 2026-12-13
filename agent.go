@@ -395,7 +395,8 @@ type (
 		HFKey  string      `json:"hfKey,omitempty"`  // the person's Hugging Face key, for gated models (hfkey.go)
 		// Unchecked: the files could not be looked up (ModelRef.Unchecked). Only files already
 		// here and verified are used; nothing new is downloaded without its checksum.
-		Unchecked string `json:"unchecked,omitempty"`
+		Unchecked  string `json:"unchecked,omitempty"`
+		Background bool   `json:"background,omitempty"` // true for non-destructive prefetch: never overwrite node status
 	}
 	SeedReq struct {
 		URL   string     `json:"url"`
@@ -475,6 +476,11 @@ type (
 
 // Handle runs one request.
 func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
+	return a.HandleContext(context.Background(), method, raw)
+}
+
+// HandleContext runs one request with caller cancellation support.
+func (a *Agent) HandleContext(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	if r, ok, err := a.handleAux(method, raw); ok {
 		return r, err
 	}
@@ -636,18 +642,27 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 			return nil, err
 		}
 		dest := filepath.Join(a.dir, "models", filepath.Base(in.File))
-		if free := diskFree(a.dir); free > 0 && int64(free) < in.Size+(2<<30) {
-			if st, err := os.Stat(dest + ".part"); err != nil || st.Size() != in.Size {
-				if _, err := os.Stat(dest + ".ok"); err != nil {
-					return nil, fmt.Errorf("not enough free disk space: the model needs %s and %s is free", humanBytes(in.Size), humanBytes(int64(free)))
-				}
-			}
-		}
 		// One file, or every file of a model that comes in several pieces (the engine finds
 		// the others by name once it is given the first).
 		parts := in.Parts
 		if len(parts) == 0 {
 			parts = []ModelPart{{File: in.File, URL: in.URL, Size: in.Size, SHA256: in.SHA256}}
+		}
+		var allocated int64
+		for _, part := range parts {
+			pdest := filepath.Join(a.dir, "models", filepath.Base(part.File))
+			if st, err := os.Stat(pdest); err == nil {
+				allocated += st.Size()
+			} else if st, err := os.Stat(pdest + ".part"); err == nil {
+				allocated += st.Size()
+			}
+		}
+		needBytes := in.Size - allocated
+		if needBytes < 0 {
+			needBytes = 0
+		}
+		if free := diskFree(a.dir); free > 0 && needBytes > 0 && int64(free) < needBytes+(2<<30) {
+			return nil, fmt.Errorf("not enough free disk space: the model needs %s more and %s is free", humanBytes(needBytes), humanBytes(int64(free)))
 		}
 		if in.Unchecked != "" {
 			for _, part := range parts {
@@ -656,27 +671,46 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 				}
 			}
 		}
-		ctx := withHFKey(a.jobCtxFor("model:"+filepath.Base(in.File), in.For), in.HFKey)
+		jobCtx := a.jobCtxFor("model:"+filepath.Base(in.File), in.For)
+		dlCtx, dlCancel := context.WithCancel(withHFKey(jobCtx, in.HFKey))
+		defer dlCancel()
+		go func() {
+			select {
+			case <-ctx.Done():
+				dlCancel()
+			case <-dlCtx.Done():
+			}
+		}()
 		var before int64
 		for _, part := range parts {
-			err := downloadFile(ctx, part.URL, filepath.Join(a.dir, "models", filepath.Base(part.File)), part.Size, part.SHA256, 24, func(d, t int64, s string) {
-				a.note("Model file: "+s, before+d, in.Size)
+			err := downloadFile(dlCtx, part.URL, filepath.Join(a.dir, "models", filepath.Base(part.File)), part.Size, part.SHA256, 24, func(d, t int64, s string) {
+				if !in.Background {
+					a.note("Model file: "+s, before+d, in.Size)
+				}
 			})
 			if err != nil {
-				a.note("The model file did not download: "+err.Error(), 0, 0) // not still downloading
+				if !in.Background {
+					a.note("The model file did not download: "+err.Error(), 0, 0) // not still downloading
+				}
 				return nil, err
 			}
 			before += part.Size
 		}
 		if v := in.Vision; v != nil && v.URL != "" {
-			if err := downloadFile(ctx, v.URL, filepath.Join(a.dir, "models", filepath.Base(v.File)), v.Size, v.SHA256, 8, func(d, t int64, s string) {
-				a.note("Image add-on: "+s, d, t)
+			if err := downloadFile(dlCtx, v.URL, filepath.Join(a.dir, "models", filepath.Base(v.File)), v.Size, v.SHA256, 8, func(d, t int64, s string) {
+				if !in.Background {
+					a.note("Image add-on: "+s, d, t)
+				}
 			}); err != nil {
-				a.note("The image add-on did not download: "+err.Error(), 0, 0)
+				if !in.Background {
+					a.note("The image add-on did not download: "+err.Error(), 0, 0)
+				}
 				return nil, fmt.Errorf("the model's image add-on: %w", err)
 			}
 		}
-		a.note("Model file ready", in.Size, in.Size)
+		if !in.Background {
+			a.note("Model file ready", in.Size, in.Size)
+		}
 		return map[string]string{"path": dest}, nil
 
 	case "seed":
@@ -703,7 +737,7 @@ func (a *Agent) Handle(method string, raw json.RawMessage) (any, error) {
 		if err := json.Unmarshal(raw, &in); err != nil {
 			return nil, err
 		}
-		return a.measureHead(in)
+		return a.measureHeadCtx(ctx, in)
 
 	case "start_head":
 		var in StartHeadReq
@@ -1184,9 +1218,10 @@ func (a *Agent) Status() AgentStatus {
 func (a *Agent) Stop() {
 	a.mu.Lock()
 	a.procEpoch++
-	// The main model's jobs only: a crew member's or the helper's download goes on.
+	// The main model's jobs only: crew members', the helper's, and background pre-fetches go on.
 	for k, c := range a.jobs {
-		if !strings.HasPrefix(a.jobOwner[k], "aux:") {
+		owner := a.jobOwner[k]
+		if !strings.HasPrefix(owner, "aux:") && !strings.HasPrefix(owner, "prefetch:") {
 			c()
 			delete(a.jobs, k)
 			delete(a.jobOwner, k)
@@ -1240,6 +1275,7 @@ type ModelFile struct {
 	File      string `json:"file"`
 	Size      int64  `json:"size"`
 	DoneBytes int64  `json:"doneBytes,omitempty"`
+	Resumable bool   `json:"resumable,omitempty"`
 	Complete  bool   `json:"complete"`
 	Found     string `json:"found,omitempty"`
 	// AddOn: not a model but a helper file of one (an image add-on, a draft model): listed

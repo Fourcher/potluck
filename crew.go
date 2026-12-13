@@ -333,7 +333,10 @@ func (h *Host) startCrew(ctx context.Context, c *CrewMember) error {
 				allExperts = append(allExperts, l)
 			}
 		}
-		f := fitStart(h.measureOn, c.Node, fitReq, auto, 0, allExperts, budget)
+		f := fitStartCtx(ctx, h.measureOnCtx, c.Node, fitReq, auto, 0, allExperts, budget)
+		if ctx.Err() != nil {
+			return errCrewStopped
+		}
 		fitReq.Ctx, fitReq.UBatch, fitReq.ExpertCPU, fitReq.OutputCPU, fitReq.OpOffload, fitReq.KVValQ8 = f.Ctx, f.UBatch, f.ExpertCPU, f.OutputCPU, f.OpOffload, f.KVValQ8
 		if f.Ctx != ctxSize {
 			ctxSize = f.Ctx

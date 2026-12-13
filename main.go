@@ -77,6 +77,10 @@ func main() {
 	mainAddr := fs.String("main", "", "address of the main computer, when it is not found automatically")
 	quitAfter := fs.Bool("quit", false, "with yield: also shut down the local Potluck daemon after clearing compute")
 	pauseLending := fs.Bool("pause-lending", false, "with yield: also switch off lending on connected computers")
+	jsonOut := fs.Bool("json", false, "with status: print raw JSON state")
+	checkOnly := fs.Bool("check", false, "with update: check for updates without installing")
+	allHelpers := fs.Bool("all", false, "with update: update all connected online helper computers")
+	forceUpdate := fs.Bool("force", false, "with update: reinstall or update even while a model is running")
 	_ = fs.Parse(args)
 	// Potluck's folder may have been moved (the helper's set_data_folder): follow the pointer.
 	*dataDir = followMoved(*dataDir)
@@ -89,14 +93,18 @@ func main() {
 		benchCommand(*dataDir)
 		return
 	case "status":
-		os.Exit(statusCommand(*dataDir))
+		os.Exit(statusCommand(*dataDir, *jsonOut))
 	case "stop":
 		os.Exit(stopCommand(*dataDir))
+	case "sleep":
+		os.Exit(sleepCommand(*dataDir))
+	case "update":
+		os.Exit(updateCommand(*dataDir, *checkOnly, *allHelpers, *forceUpdate))
 	case "yield":
 		os.Exit(yieldCommand(*dataDir, *quitAfter, *pauseLending))
 	case "", "main", "join", "helper":
 	default:
-		fmt.Println("Usage: potluck [main | join | status | stop | yield | bench | version] [--data DIR] [--name NAME] [--no-browser] [--token CODE] [--main ADDRESS]")
+		fmt.Println("Usage: potluck [main | join | status | stop | sleep | yield | update | bench | version] [--data DIR] [--name NAME] [--no-browser] [--token CODE] [--main ADDRESS]")
 		os.Exit(2)
 	}
 	if role == "join" {

@@ -137,8 +137,16 @@ function eta(key, done, total) {
 function drawStatus() {
   const s = S.server || {}, chipEl = $("#cluster-chip"), b = $("#banner");
   const helpers = (s.nodes || []).filter(n => n.role === "worker").length;
-  let dot = "", line = "", sub = "";
-  if (isCrewModel(S.settings.extModel)) { dot = "ok"; line = modelTitle(); sub = "Running on a crew helper model"; }
+  let dot = "", line = "", sub = "", crewIssue = "";
+  if (isCrewModel(S.settings.extModel)) {
+    const cname = S.settings.extModel.slice(5);
+    const cm = (s.crew || []).find(x => x.name === cname);
+    line = modelTitle();
+    if (!cm) { dot = "bad"; sub = "Crew model is offline"; crewIssue = `Crew model "${cname}" is not running right now.`; }
+    else if (cm.phase === "running") { dot = "ok"; sub = `Crew on ${cm.nodeName || "helper"}${cm.ctx ? " · " + num(cm.ctx) + " ctx" : ""}`; }
+    else if (cm.phase === "error") { dot = "bad"; sub = cm.error || "Crew model stopped"; crewIssue = cm.error || `Crew model "${cname}" stopped with an error.`; }
+    else { dot = "busy"; sub = `${cm.note || "Starting crew model"}…`; }
+  }
   else if (S.settings.extModel) { dot = "ok"; line = modelTitle(); sub = "Connected via your other AI setup"; }
   else if (s.phase === "running") { dot = "ok"; line = modelTitle(); sub = helpers ? `Running on ${helpers + 1} computers` : "Running on one computer"; }
   else if (s.phase === "resting") { dot = "ok"; line = modelTitle(); sub = "Resting to free memory · wakes with your message"; }
@@ -150,6 +158,7 @@ function drawStatus() {
   $("#panel-link").hidden = !s.owner; if (s.owner) $("#panel-link").href = s.panel;
   // banner above the thread when the model is not ready
   if (S.compacting) { b.hidden = false; b.className = ""; b.innerHTML = `<span class="waiting"><span class="spin"></span><span>Summarizing this chat so it can continue in a fresh one. This takes a minute.</span></span>`; }
+  else if (crewIssue) { b.hidden = false; b.className = "bad"; b.innerHTML = `<b>${esc(crewIssue)}</b> <button class="btn small ghost" data-a="models">Switch model</button>`; }
   else if (S.settings.extModel || s.phase === "running" || s.phase === "resting") b.hidden = true;
   else {
     b.hidden = false; b.className = s.phase === "error" || s.phase === "offline" ? "bad" : "";
@@ -676,7 +685,51 @@ function projectsSheet() {
   $("#proj-all").addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { const it = e.target.closest("[data-pick]"); if (it) { e.preventDefault(); closeSheet(); openProject(it.dataset.pick, it.dataset.name); } } });
 }
 
-async function openChat(id) {
+function highlightSearchMatch(query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return false;
+  let firstMark = null, firstMsg = null;
+  for (const el of $$("#thread .msg")) {
+    const scope = $(".body, .bubble", el) || el;
+    if (!scope.textContent.toLowerCase().includes(q)) continue;
+    if (!firstMsg) firstMsg = el;
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const p = node.parentElement;
+        if (!p || /^(SCRIPT|STYLE|MARK)$/i.test(p.tagName)) return NodeFilter.FILTER_REJECT;
+        return node.nodeValue && node.nodeValue.toLowerCase().includes(q) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      }
+    });
+    const nodes = [];
+    for (let n; (n = walker.nextNode()); ) nodes.push(n);
+    for (const node of nodes) {
+      const txt = node.nodeValue, low = txt.toLowerCase();
+      let pos = 0, idx;
+      const frag = document.createDocumentFragment();
+      while ((idx = low.indexOf(q, pos)) >= 0) {
+        if (idx > pos) frag.appendChild(document.createTextNode(txt.slice(pos, idx)));
+        const mk = document.createElement("mark");
+        mk.className = "search-hit";
+        mk.textContent = txt.slice(idx, idx + q.length);
+        if (!firstMark) firstMark = mk;
+        frag.appendChild(mk);
+        pos = idx + q.length;
+      }
+      if (pos < txt.length) frag.appendChild(document.createTextNode(txt.slice(pos)));
+      node.parentNode.replaceChild(frag, node);
+    }
+  }
+  const target = firstMark || firstMsg;
+  if (!target) return false;
+  if (firstMsg) {
+    firstMsg.classList.add("flash");
+    setTimeout(() => firstMsg.classList.remove("flash"), 2200);
+  }
+  requestAnimationFrame(() => target.scrollIntoView({ behavior: "smooth", block: "center" }));
+  return true;
+}
+
+async function openChat(id, query = "") {
   if (S.gen) return toast("Wait for the reply to finish, or stop it first.");
   const c = id ? cleanChat(await Store.getChat(id)) : null;
   S.cur = c || newChat(); S.cur.grants = S.cur.grants || {};
@@ -686,7 +739,8 @@ async function openChat(id) {
   S.task = null; await taskLoad();
   $("#input").value = ""; autosize();
   drawAll(); restoreDraft();
-  $("#input").focus();
+  const matched = query ? highlightSearchMatch(query) : false;
+  $("#input").focus({ preventScroll: matched });
   if (window.innerWidth <= 820) document.body.classList.add("side-closed");
 }
 // What was typed but not sent stays with its chat: switching chats or reloading keeps it.
@@ -849,7 +903,7 @@ function drawThread() {
       h += `<div class="msg assistant ${endOfTurn && i > lastUser ? "last" : ""}" data-i="${i}"><div class="body">${assistantHTML(m, live)}</div>${(m.calls || []).map(cl => toolCard(cl, results[cl.id])).join("")}` +
         (m.error ? `<div class="err">${esc(m.error)}${m.overflow ? ` <button class="btn small" data-a="compact-retry">Summarize and continue</button>` : ""}</div>` : "") +
         (m.cut && !live && endOfTurn ? `<div class="small muted">The answer reached its length limit before it was finished. <button class="btn small ghost" data-a="continue">Continue</button></div>` : "") +
-        (live ? `<div class="waiting" data-wait>${m.content || m.reasoning ? "" : `<span class="spin"></span><span>${esc(S.gen.note || "Reading your message…")}</span>`}</div>` :
+        (live ? `<div class="waiting" data-wait>${m.content || m.reasoning ? liveStatHTML() : `<span class="spin"></span><span>${esc(S.gen.note || "Reading your message…")}</span>`}</div>` :
           endOfTurn ? `<div class="acts"><button class="icon" data-a="copy-msg" title="Copy" aria-label="Copy">${ic("copy")}</button>${isTask() ? "" : `<button class="icon" data-a="retry" title="Try again" aria-label="Try again">${ic("retry")}</button>`}<button class="icon" data-a="speak" title="Read aloud" aria-label="Read aloud">${ic("speak")}</button><span class="stat">${esc(statLine(m.stats))}</span></div>` : "") + `</div>`;
     }
   });
@@ -877,6 +931,19 @@ function updateJumpBtn() {
   btn.hidden = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 240;
 }
 function scrollDown(force) { const el = $("#thread"); if (force || el.scrollHeight - el.scrollTop - el.clientHeight < 160) el.scrollTop = el.scrollHeight; updateJumpBtn(); }
+function noteLiveToken(text) {
+  if (!S.gen || !text) return;
+  if (!S.gen.firstTokAt) S.gen.firstTokAt = performance.now();
+  S.gen.liveChunks = (S.gen.liveChunks || 0) + 1;
+  S.gen.liveChars = (S.gen.liveChars || 0) + text.length;
+}
+function liveStatHTML() {
+  if (!S.gen || !S.gen.firstTokAt) return "";
+  const sec = (performance.now() - S.gen.firstTokAt) / 1000;
+  const tok = Math.max(S.gen.liveChunks || 0, Math.round((S.gen.liveChars || 0) / 4));
+  if (sec < 0.4 || tok < 3) return "";
+  return `<span class="live-stat">${(tok / sec).toFixed(1)} tok/s · ~${num(tok)} tokens</span>`;
+}
 let rafPending = false;
 function drawLive() { // redraw only the message being written
   if (rafPending) return; rafPending = true;
@@ -892,7 +959,7 @@ function drawLive() { // redraw only the message being written
     const thNew = $(".think", el);
     if (thNew && th) thNew.open = (!hadContent && m.content) ? false : wasOpen;
     const last = $(".body", el).lastElementChild; if (last && m.content) (last.tagName === "DIV" ? $("code", last) || last : last).classList.add("cursor");
-    const w = $("[data-wait]", el); if (w) w.innerHTML = m.content || m.reasoning ? "" : `<span class="spin"></span><span>${esc(S.gen.note || "Reading your message…")}</span>`;
+    const w = $("[data-wait]", el); if (w) w.innerHTML = m.content || m.reasoning ? liveStatHTML() : `<span class="spin"></span><span>${esc(S.gen.note || "Reading your message…")}</span>`;
     scrollDown();
   });
   keepPartial();
@@ -939,6 +1006,7 @@ function drawTools() {
   if (cb) { cb.hidden = !(S.server && S.server.owner) || !nk; cb.innerHTML = `${ic("tool")}<span>${non ? non + " connector" + (non > 1 ? "s" : "") : "Connectors"}</span>`; cb.classList.toggle("on", non > 0); }
   $("#think").innerHTML = `${ic("bulb")}<span>Think</span>`; $("#think").classList.toggle("on", s.thinking);
   $("#model").innerHTML = `<span>${esc(modelTitle() || "No model")}</span>${ic("down")}`;
+  $("#model").classList.toggle("on", !!S.settings.extModel);
   $("#mic").classList.toggle("rec", !!S.rec);
   const tw = isTask() && S.task && S.task.status === "working" && !S.task.q && !$("#input").value.trim();
   const send = $("#send"); send.classList.toggle("stop", g || tw); send.innerHTML = ic(g || tw ? "stop" : "send"); send.title = g || tw ? "Stop" : "Send";
@@ -1337,7 +1405,7 @@ async function streamDirect(msg, signal) {
     if (!line.startsWith("data:")) return;
     let j; try { j = JSON.parse(line.slice(5)); } catch { return; }
     if (j.error) throw new Error(j.error.message || String(j.error) || "The model stopped with an error.");
-    if (j.content) { raw += j.content; show(); }
+    if (j.content) { raw += j.content; noteLiveToken(j.content); show(); }
     if (j.stop) {
       if (j.stop_type === "limit") cut = true;
       const t = j.timings || {};
@@ -1384,8 +1452,8 @@ async function streamOnce(msg, signal) {
     if (j.error) throw new Error(j.error.message || String(j.error) || "The model stopped with an error.");
     for (const ch of j.choices || []) {
       const d = ch.delta || {};
-      if (d.reasoning_content) msg.reasoning = (msg.reasoning || "") + d.reasoning_content;
-      if (d.content) msg.content = (msg.content || "") + d.content;
+      if (d.reasoning_content) { msg.reasoning = (msg.reasoning || "") + d.reasoning_content; noteLiveToken(d.reasoning_content); }
+      if (d.content) { msg.content = (msg.content || "") + d.content; noteLiveToken(d.content); }
       for (const tc of d.tool_calls || []) {
         const e = calls[tc.index || 0] = calls[tc.index || 0] || { id: "", name: "", args: "" };
         if (tc.id) e.id = tc.id; const f = tc.function || {}; if (f.name) e.name += f.name; if (f.arguments) e.args += f.arguments;
@@ -1448,7 +1516,7 @@ async function generate() {
     const rounds = S.cur.project ? 200 : agentOn() ? 30 : 12; // a coding task takes many steps
     for (let round = 0; round < rounds; round++) {
       const msg = { id: uid(), role: "assistant", content: "", reasoning: "", t: Date.now() };
-      c.messages.push(msg); S.gen.msg = msg; S.gen.note = round ? "Reading what it found…" : (c.messages.length > 2 || !toolSpecs() ? "Reading your message…" : "Reading your message and how to use your folder…");
+      c.messages.push(msg); S.gen.msg = msg; S.gen.firstTokAt = 0; S.gen.liveChunks = 0; S.gen.liveChars = 0; S.gen.note = round ? "Reading what it found…" : (c.messages.length > 2 || !toolSpecs() ? "Reading your message…" : "Reading your message and how to use your folder…");
       // The model answers one conversation at a time: poll live queue state while waiting for
       // the first token so the person sees exact queue depth instead of a silent stall.
       const waitFor = S.gen;
@@ -1728,12 +1796,22 @@ async function modelMenu(a) {
   const crew = m.models.filter(x => isCrewModel(x.file));
   const others = m.models.filter(x => (x.node || "").startsWith("ext:") && !isCrewModel(x.file));
   const local = m.models.filter(x => !(x.node || "").startsWith("ext:") && !isCrewModel(x.file));
-  let h = `<h5>Models on your computers</h5>` + (local.length ? local.map(x => mi("m" + idx(x), esc(x.title || x.file), { on: x.running && !ext, check: 1, d: `${gb(x.size)} · on ${esc(x.nodeName)}${x.running ? " · running now" : ""}`, disabled: !m.canSwitch && !x.running })).join("") : `<div class="note">No models are downloaded yet.</div>`);
-  if (crew.length) h += `<h5>Crew (helper models)</h5>` + crew.map(x => mi("m" + idx(x), esc(x.title), { on: ext === x.file, check: 1, d: `${esc(x.nodeName)}${x.ctx ? " · " + num(x.ctx) + " ctx" : ""}` })).join("");
+  const mainTitle = S.server && S.server.model && (S.server.model.title || S.server.model.file);
+  const crewPhase = file => {
+    const cm = ((S.server && S.server.crew) || []).find(c => "crew:" + c.name === file);
+    return cm ? cm.phase : "";
+  };
+  let h = (ext && mainTitle ? mi("main", "Back to " + esc(mainTitle), { icon: "chip", d: S.server.phase === "resting" ? "Main model (resting, wakes on send)" : "Main pooled model" }) + `<hr>` : "") +
+    `<h5>Models on your computers</h5>` + (local.length ? local.map(x => mi("m" + idx(x), esc(x.title || x.file), { on: x.running && !ext, check: 1, d: `${gb(x.size)} · on ${esc(x.nodeName)}${x.running ? " · running now" : ""}`, disabled: !m.canSwitch && !x.running })).join("") : `<div class="note">No models are downloaded yet.</div>`);
+  if (crew.length) h += `<h5>Crew (helper models)</h5>` + crew.map(x => {
+    const ph = crewPhase(x.file);
+    return mi("m" + idx(x), esc(x.title), { on: ext === x.file, check: 1, d: `${esc(x.nodeName)}${x.ctx ? " · " + num(x.ctx) + " ctx" : ""}${ph ? " · " + esc(ph) : ""}` });
+  }).join("");
   if (others.length) h += `<h5>Your other AI setups</h5>` + others.map(x => mi("m" + idx(x), esc(x.title), { on: ext === x.file, check: 1, d: "from " + esc(x.nodeName) })).join("");
   h += `<hr>` + (running() ? mi("ctx", "Conversation memory", { icon: "chip", d: `${num(ctxSize())} tokens. Change it by reloading the model.`, disabled: !m.canSwitch || isCrewModel(ext) }) : "");
   h += m.canSwitch ? mi("panel", "Find and download more models", { icon: "plus", d: "Opens the control panel" }) : `<div class="note">Only the computer running Potluck can switch models.</div>`;
   showPop(a, h, v => {
+    if (v === "main") { S.settings.extModel = ""; S.settings.extTitle = ""; saveSettings(); drawStatus && drawStatus(); drawTools(); return toast("Back to " + (mainTitle || "main model") + "."); }
     if (v === "panel") return window.open(S.server.panel + "/#models", "_blank", "noopener");
     if (v === "ctx") return switchSheet(m.models.find(x => x.running) || { file: cur, title: modelTitle(), running: true });
     const x = m.models[+v.slice(1)]; if (!x) return;
@@ -1960,14 +2038,23 @@ function drawSlash() {
   box.hidden = false; const sel = $(".sel", box); sel && sel.scrollIntoView({ block: "nearest" });
 }
 function palette() {
-  sheet(`<div class="palette"><input id="pal-q" type="text" placeholder="Search chats and commands" autocomplete="off"><div class="list" id="pal-list"></div></div>`);
+  sheet(`<div class="palette"><input id="pal-q" type="text" placeholder="Search chats, models, and commands" autocomplete="off"><div class="list" id="pal-list"></div></div>`);
   let sel = 0, items = [];
   const draw = () => {
     const q = $("#pal-q").value.trim().toLowerCase();
+    const crewItems = ((S.server && S.server.crew) || []).filter(cm => cm.phase === "running" && (!q || cm.name.toLowerCase().includes(q) || (cm.nodeName || "").toLowerCase().includes(q) || "crew".includes(q))).map(cm => ({
+      label: `Use crew: ${cm.name} (${cm.nodeName || "helper"})`, k: "crew",
+      run: () => { S.settings.extModel = "crew:" + cm.name; S.settings.extTitle = cm.name; saveSettings(); drawStatus(); drawTools(); toast("Chatting with " + cm.name + "."); }
+    }));
+    const backMain = S.settings.extModel && (!q || "main model".includes(q) || (S.server && S.server.model && (S.server.model.title || "").toLowerCase().includes(q))) ? [{
+      label: "Switch back to main model", k: "model",
+      run: () => { S.settings.extModel = ""; S.settings.extTitle = ""; saveSettings(); drawStatus(); drawTools(); toast("Back to main model."); }
+    }] : [];
     const taskItems = (S.tasks || []).filter(t => !q || (t.title || "").toLowerCase().includes(q) || ((t.project && t.project.name) || "").toLowerCase().includes(q)).slice(0, q ? 20 : 5).map(t => ({ label: t.title || "Task", k: "task · " + t.status, run: () => openTask(t.id) }));
     const projItems = ((S.ctx && S.ctx.projects) || []).filter(p => p.path && (!q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q))).slice(0, q ? 15 : 4).map(p => ({ label: p.name, k: "project", run: () => openProject(p.path, p.name) }));
-    const chatItems = S.chats.filter(c => !q || (c.title || "").toLowerCase().includes(q) || (c.text || "").includes(q)).sort((a, b) => b.updated - a.updated).slice(0, q ? 30 : 8).map(c => ({ label: c.title || "New chat", k: "chat", run: () => openChat(c.id) }));
+    const chatItems = S.chats.filter(c => !q || (c.title || "").toLowerCase().includes(q) || (c.text || "").includes(q)).sort((a, b) => b.updated - a.updated).slice(0, q ? 30 : 8).map(c => ({ label: c.title || "New chat", k: "chat", run: () => openChat(c.id, q) }));
     items = [
+      ...backMain, ...crewItems,
       ...COMMANDS.filter(c => !q || c[0].includes(q) || c[1].toLowerCase().includes(q)).map(c => ({ label: c[1], k: "/" + c[0], run: c[2] })),
       ...taskItems, ...projItems, ...chatItems,
     ];
@@ -2025,8 +2112,8 @@ function wire() {
     const it = e.target.closest("[data-proj]"); if (it) openProject(it.dataset.proj, it.dataset.name);
   };
   $("#project-list").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { const it = e.target.closest("[role=button]"); if (it) { e.preventDefault(); it.click(); } } };
-  $("#chat-list").onclick = e => { const more = e.target.closest("[data-a=chat-more]"); if (more) { e.stopPropagation(); return chatMenu(more, more.dataset.id); } const it = e.target.closest(".chat-item"); if (it) openChat(it.dataset.id); };
-  $("#chat-list").onkeydown = e => { if ((e.key === "Enter" || e.key === " ") && e.target.classList.contains("chat-item")) { e.preventDefault(); openChat(e.target.dataset.id); } };
+  $("#chat-list").onclick = e => { const more = e.target.closest("[data-a=chat-more]"); if (more) { e.stopPropagation(); return chatMenu(more, more.dataset.id); } const it = e.target.closest(".chat-item"); if (it) openChat(it.dataset.id, S.filter.trim()); };
+  $("#chat-list").onkeydown = e => { if ((e.key === "Enter" || e.key === " ") && e.target.classList.contains("chat-item")) { e.preventDefault(); openChat(e.target.dataset.id, S.filter.trim()); } };
   $("#cluster-chip").onclick = () => usageSheet();
   $("#open-settings").onclick = () => settingsSheet();
   $("#chat-title").onclick = () => { if ($("#chat-title").contentEditable !== "true") startRename(); };

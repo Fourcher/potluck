@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,24 +79,26 @@ type Msg struct {
 
 // Peer is a control connection that both sides can send requests over.
 type Peer struct {
-	c      net.Conn
-	r      *bufio.Reader
-	wmu    sync.Mutex
-	mu     sync.Mutex
-	next   uint64
-	pend   map[uint64]chan Msg
-	OnReq  func(method string, data json.RawMessage) (any, error)
-	OnEvt  func(method string, data json.RawMessage)
-	closed chan struct{}
-	once   sync.Once
-	lastRx atomic.Int64 // unix time of the last message received
+	c         net.Conn
+	r         *bufio.Reader
+	wmu       sync.Mutex
+	mu        sync.Mutex
+	next      uint64
+	pend      map[uint64]chan Msg
+	reqCancel map[uint64]context.CancelFunc
+	OnReq     func(method string, data json.RawMessage) (any, error)
+	OnReqCtx  func(ctx context.Context, method string, data json.RawMessage) (any, error)
+	OnEvt     func(method string, data json.RawMessage)
+	closed    chan struct{}
+	once      sync.Once
+	lastRx    atomic.Int64 // unix time of the last message received
 }
 
 // Quiet reports how long it has been since the other side said anything.
 func (p *Peer) Quiet() time.Duration { return time.Since(time.Unix(p.lastRx.Load(), 0)) }
 
 func newPeer(c net.Conn) *Peer {
-	p := &Peer{c: c, r: bufio.NewReaderSize(c, 64<<10), pend: map[uint64]chan Msg{}, closed: make(chan struct{})}
+	p := &Peer{c: c, r: bufio.NewReaderSize(c, 64<<10), pend: map[uint64]chan Msg{}, reqCancel: map[uint64]context.CancelFunc{}, closed: make(chan struct{})}
 	p.lastRx.Store(time.Now().Unix())
 	return p
 }
@@ -114,6 +117,14 @@ func (p *Peer) send(m Msg) error {
 
 // Call sends a request and waits for the answer.
 func (p *Peer) Call(method string, in, out any, timeout time.Duration) error {
+	return p.CallContext(context.Background(), method, in, out, timeout)
+}
+
+// CallContext sends a request and waits for the answer, cancelling early when ctx is done.
+func (p *Peer) CallContext(ctx context.Context, method string, in, out any, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var raw json.RawMessage
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -135,6 +146,8 @@ func (p *Peer) Call(method string, in, out any, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 24 * time.Hour
 	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case m := <-ch:
 		if m.E != "" {
@@ -144,9 +157,13 @@ func (p *Peer) Call(method string, in, out any, timeout time.Duration) error {
 			return json.Unmarshal(m.D, out)
 		}
 		return nil
+	case <-ctx.Done():
+		_ = p.send(Msg{T: "evt", M: "cancel", ID: id})
+		return ctx.Err()
 	case <-p.closed:
 		return errors.New("connection lost")
-	case <-time.After(timeout):
+	case <-timer.C:
+		_ = p.send(Msg{T: "evt", M: "cancel", ID: id})
 		return fmt.Errorf("%s timed out", method)
 	}
 }
@@ -216,8 +233,24 @@ func (p *Peer) Run() {
 		switch m.T {
 		case "req":
 			go func(m Msg) {
+				rctx, cancel := context.WithCancel(context.Background())
+				p.mu.Lock()
+				p.reqCancel[m.ID] = cancel
+				p.mu.Unlock()
+				defer func() {
+					cancel()
+					p.mu.Lock()
+					delete(p.reqCancel, m.ID)
+					p.mu.Unlock()
+				}()
 				res := Msg{T: "res", ID: m.ID}
-				if p.OnReq == nil {
+				if p.OnReqCtx != nil {
+					if out, err := p.OnReqCtx(rctx, m.M, m.D); err != nil {
+						res.E = err.Error()
+					} else if out != nil {
+						res.D, _ = json.Marshal(out)
+					}
+				} else if p.OnReq == nil {
 					res.E = "not supported"
 				} else if out, err := p.OnReq(m.M, m.D); err != nil {
 					res.E = err.Error()
@@ -239,6 +272,15 @@ func (p *Peer) Run() {
 			}
 		case "evt":
 			if m.M == "keepalive" {
+				continue
+			}
+			if m.M == "cancel" {
+				p.mu.Lock()
+				cancel := p.reqCancel[m.ID]
+				p.mu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
 				continue
 			}
 			if p.OnEvt != nil {

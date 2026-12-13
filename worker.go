@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -515,7 +516,7 @@ func (w *Helper) session(addr, wantFP, secret string) error {
 	}
 	w.a.notify = peer.Notify
 	w.a.mu.Unlock()
-	peer.OnReq = func(method string, data json.RawMessage) (any, error) {
+	peer.OnReqCtx = func(ctx context.Context, method string, data json.RawMessage) (any, error) {
 		if method == "open_tunnel" {
 			var in struct{ Session, Target string }
 			if err := json.Unmarshal(data, &in); err != nil {
@@ -548,7 +549,7 @@ func (w *Helper) session(addr, wantFP, secret string) error {
 			}()
 			return nil, nil
 		}
-		return w.a.Handle(method, data)
+		return w.a.HandleContext(ctx, method, data)
 	}
 	w.mu.Lock()
 	w.peer = peer

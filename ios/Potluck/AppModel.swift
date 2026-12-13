@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 import SwiftUI
 import UIKit
@@ -7,6 +8,8 @@ struct Attachment: Codable, Equatable, Identifiable {
     var id = UUID()
     var name: String
     var text: String
+    var imageDataURL: String? = nil
+    var isImage: Bool { imageDataURL != nil }
 }
 
 struct Message: Codable, Equatable, Identifiable {
@@ -65,6 +68,8 @@ final class AppModel {
     private var sendTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathKey: String = ""
     private var pendingPushToken: String?
     private var registeredPushToken: String?
 
@@ -96,8 +101,14 @@ final class AppModel {
 
     // MARK: pairing
 
-    func pair(_ code: PairingCode) async throws {
-        let (c, key) = try await PotluckClient.pair(code, phoneName: UIDevice.current.name)
+    func pair(_ code: PairingCode, phoneName: String? = nil) async throws {
+        let trimmed = (phoneName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = UserDefaults.standard.string(forKey: "phoneName")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let chosen = !trimmed.isEmpty ? trimmed : (!saved.isEmpty ? saved : UIDevice.current.name)
+        if !trimmed.isEmpty {
+            UserDefaults.standard.set(trimmed, forKey: "phoneName")
+        }
+        let (c, key) = try await PotluckClient.pair(code, phoneName: chosen)
         try Keychain.save(key, account: c.id)
         if let old = computer, old.id != c.id { Keychain.delete(account: old.id) }
         UserDefaults.standard.set(try JSONEncoder().encode(c), forKey: "computer")
@@ -130,8 +141,7 @@ final class AppModel {
 
     func forget() {
         stop()
-        pollTask?.cancel()
-        pollTask = nil
+        stopPolling()
         let oldClient = client
         if let oldClient {
             Task {
@@ -156,8 +166,27 @@ final class AppModel {
     // MARK: status
 
     /// Keeps the status fresh while the app is open: every 3 s while something changes,
-    /// every 10 s otherwise.
+    /// every 10 s otherwise. Also watches Wi-Fi / cellular / Tailscale path switches so the app
+    /// fails over to the right address immediately instead of waiting for a poll timeout.
     func startPolling() {
+        if pathMonitor == nil && !isDemo {
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                let ifaces = path.availableInterfaces.map { "\($0.type.hashValue):\($0.name)" }.sorted().joined(separator: ",")
+                let key = "\(path.status == .satisfied)|\(ifaces)"
+                Task { @MainActor [weak self] in
+                    guard let self, self.client != nil, !self.isDemo else { return }
+                    let changed = !self.lastPathKey.isEmpty && self.lastPathKey != key
+                    self.lastPathKey = key
+                    if changed && path.status == .satisfied {
+                        self.client?.addr = nil
+                        self.startPolling()
+                    }
+                }
+            }
+            monitor.start(queue: DispatchQueue(label: "io.github.fourcher.potluck.netpath"))
+            pathMonitor = monitor
+        }
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             var connected = false
@@ -194,7 +223,13 @@ final class AppModel {
         }
     }
 
-    func stopPolling() { pollTask?.cancel() }
+    func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastPathKey = ""
+    }
 
     /// Answers a task's question: "yes", "no", or the person's own words.
     func answer(_ q: TaskQuestion, _ text: String) async throws {
@@ -407,17 +442,30 @@ final class AppModel {
     }
 
     /// The conversation as the model reads it. Attached files go in front of the message
-    /// they came with. Earlier thinking is left out: the engine does not read it back.
-    private func apiMessages(_ msgs: [Message]) -> [[String: String]] {
-        var out: [[String: String]] = [["role": "system", "content": "You are a helpful assistant, running privately on the user's own computer through Potluck. The user is writing from their phone, so keep answers easy to read on a small screen. Today is \(Date().formatted(date: .complete, time: .omitted))."]]
+    /// they came with; attached photos are sent as OpenAI multimodal image_url parts.
+    /// Earlier thinking is left out: the engine does not read it back.
+    private func apiMessages(_ msgs: [Message]) -> [APIMessage] {
+        var out: [APIMessage] = [
+            APIMessage(role: "system", content: .text("You are a helpful assistant, running privately on the user's own computer through Potluck. The user is writing from their phone, so keep answers easy to read on a small screen. Today is \(Date().formatted(date: .complete, time: .omitted))."))
+        ]
         for m in msgs where m.error == nil || !m.content.isEmpty {
+            let textAtts = m.attachments.filter { !$0.isImage }
+            let imageAtts = m.attachments.compactMap(\.imageDataURL)
             var text = m.content
-            if !m.attachments.isEmpty {
-                let files = m.attachments.map { "File: \($0.name)\n```\n\($0.text)\n```" }.joined(separator: "\n\n")
+            if !textAtts.isEmpty {
+                let files = textAtts.map { "File: \($0.name)\n```\n\($0.text)\n```" }.joined(separator: "\n\n")
                 text = files + (text.isEmpty ? "" : "\n\n" + text)
             }
             if m.role == "assistant" && text.isEmpty { continue }
-            out.append(["role": m.role, "content": text])
+            if m.role == "user" && !imageAtts.isEmpty {
+                var parts: [APIMessage.Part] = [.text(text.isEmpty ? "See the attached image." : text)]
+                for url in imageAtts {
+                    parts.append(.image(url))
+                }
+                out.append(APIMessage(role: m.role, content: .parts(parts)))
+            } else {
+                out.append(APIMessage(role: m.role, content: .text(text)))
+            }
         }
         return out
     }

@@ -128,6 +128,46 @@ enum ChatEvent {
     case stats(Stats)
 }
 
+struct APIMessage: Encodable, Sendable {
+    struct ImageURL: Encodable, Sendable { let url: String }
+    struct Part: Encodable, Sendable {
+        let type: String
+        let text: String?
+        let image_url: ImageURL?
+        static func text(_ s: String) -> Part { Part(type: "text", text: s, image_url: nil) }
+        static func image(_ url: String) -> Part { Part(type: "image_url", text: nil, image_url: ImageURL(url: url)) }
+    }
+    enum Content: Encodable, Sendable {
+        case text(String)
+        case parts([Part])
+        var plainText: String {
+            switch self {
+            case .text(let s): return s
+            case .parts(let p): return p.compactMap(\.text).joined(separator: "\n")
+            }
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.singleValueContainer()
+            switch self {
+            case .text(let s): try c.encode(s)
+            case .parts(let p): try c.encode(p)
+            }
+        }
+    }
+    let role: String
+    let content: Content
+}
+
+private struct ChatRequestBody: Encodable, Sendable {
+    struct StreamOptions: Encodable, Sendable { let include_usage: Bool }
+    let messages: [APIMessage]
+    let stream: Bool
+    let stream_options: StreamOptions
+    let cache_prompt: Bool
+    let thinking: String
+    let model: String?
+}
+
 final class PotluckClient: @unchecked Sendable {
     let computer: Computer
     private let key: String
@@ -324,11 +364,11 @@ final class PotluckClient: @unchecked Sendable {
         try Self.check(data, resp)
     }
 
-    /// Streams one answer. `messages` are OpenAI-style {role, content}.
-    func chat(messages: [[String: String]], think: Bool, model: String? = nil) -> AsyncThrowingStream<ChatEvent, Error> {
+    /// Streams one answer. `messages` are OpenAI-style {role, content} (text or multimodal parts).
+    func chat(messages: [APIMessage], think: Bool, model: String? = nil) -> AsyncThrowingStream<ChatEvent, Error> {
         AsyncThrowingStream { cont in
             if self.isDemo {
-                let answer = Self.demoAnswer(messages.last?["content"] ?? "")
+                let answer = Self.demoAnswer(messages.last?.content.plainText ?? "")
                 let task = Task {
                     for word in answer.split(separator: " ", omittingEmptySubsequences: false) {
                         if Task.isCancelled { break }
@@ -346,17 +386,18 @@ final class PotluckClient: @unchecked Sendable {
                     var req = try request("/v1/chat/completions")
                     req.httpMethod = "POST"
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    var body: [String: Any] = [
-                        "messages": messages,
-                        "stream": true,
-                        "stream_options": ["include_usage": true],
-                        "cache_prompt": true,
+                    let chosen = (model?.isEmpty == false) ? model : nil
+                    let payload = ChatRequestBody(
+                        messages: messages,
+                        stream: true,
+                        stream_options: .init(include_usage: true),
+                        cache_prompt: true,
                         // Potluck's one thinking switch: the computer turns it into what the model
                         // reads (its effort level or enable_thinking), with a backstop budget.
-                        "thinking": think ? "high" : "off",
-                    ]
-                    if let model, !model.isEmpty { body["model"] = model }
-                    req.httpBody = try JSONSerialization.data(withJSONObject: body)
+                        thinking: think ? "high" : "off",
+                        model: chosen
+                    )
+                    req.httpBody = try JSONEncoder().encode(payload)
                     let (bytes, resp) = try await session.bytes(for: req)
                     if let h = resp as? HTTPURLResponse, h.statusCode != 200 {
                         var data = Data()
