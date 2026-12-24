@@ -62,6 +62,8 @@ type Config struct {
 	EnginePath string `json:"enginePath,omitempty"`
 	// MagnitudePath: optional explicit path to the Magnitude single-device MoE engine binary.
 	MagnitudePath string `json:"magnitudePath,omitempty"`
+	// SkyfallPath: optional explicit path to Skyfall.app (or its Skyfall binary) for local macOS computer-use.
+	SkyfallPath string `json:"skyfallPath,omitempty"`
 	// Crew: the crew members the person started (crew.go), brought back after a restart.
 	Crew []CrewSaved `json:"crew,omitempty"`
 	// HFKey: the person's own Hugging Face key, for gated models (hfkey.go). Main only.

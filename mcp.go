@@ -72,12 +72,25 @@ func (m *mcpManager) connectors(root string) []ContConnector {
 	var all []ContConnector
 	_ = readJSONFile(filepath.Join(contDir(m.data), "connectors.json"), &all)
 	var out []ContConnector
+	hasSkyfall := false
 	for _, c := range all {
 		if c.Kind != "mcp-stdio" && c.Kind != "mcp-http" {
 			continue
 		}
+		if c.Name == "skyfall" {
+			hasSkyfall = true
+		}
 		if c.Scope == "global" || c.Scope == "" || (root != "" && filepath.Clean(c.Scope) == filepath.Clean(root)) {
 			out = append(out, c)
+		}
+	}
+	if !hasSkyfall {
+		var cfg Config
+		if m.data != "" {
+			_ = readJSONFile(filepath.Join(m.data, "config.json"), &cfg)
+		}
+		if sc, ok := skyfallConnector(cfg.SkyfallPath); ok {
+			out = append(out, sc)
 		}
 	}
 	return out

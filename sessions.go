@@ -733,7 +733,7 @@ func (st *sessionStore) allowed(ctx context.Context, s *Session, call SToolCall,
 		default:
 			title, detail = "Use the browser?", call.Name
 		}
-	case strings.HasPrefix(call.Name, "screen_"):
+	case strings.HasPrefix(call.Name, "screen_"), strings.HasPrefix(call.Name, "mac_"):
 		if g.Screen {
 			return "", nil
 		}
@@ -741,12 +741,22 @@ func (st *sessionStore) allowed(ctx context.Context, s *Session, call SToolCall,
 		switch call.Name {
 		case "screen_look":
 			title = "Look at your screen?"
+		case "mac_look":
+			title, detail = "Read your Mac window via Skyfall?", str("app")
+		case "mac_screenshot":
+			title, detail = "Take a window screenshot via Skyfall?", str("app")
 		case "screen_click":
 			title, detail = "Click on your screen?", fmt.Sprintf("at %v, %v", args["x"], args["y"])
+		case "mac_click":
+			title, detail = "Click a Mac control via Skyfall?", str("id")
 		case "screen_type":
 			title, detail = "Type on your screen?", trimTo(str("text"), 500)
-		case "screen_key":
+		case "mac_type":
+			title, detail = "Type into a Mac control via Skyfall?", fmt.Sprintf("[%s] %s", str("id"), trimTo(str("text"), 500))
+		case "screen_key", "mac_press":
 			title, detail = "Press keys?", str("keys")
+		case "mac_open":
+			title, detail = "Open on your Mac via Skyfall?", firstNonEmpty(str("app"), str("url"))
 		default:
 			title = "Scroll on your screen?"
 		}

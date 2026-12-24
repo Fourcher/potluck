@@ -656,6 +656,9 @@ function localSettings() {
       <span class="muted">It loads again by itself with your next message.</span></p>
     <p class="small" style="margin-top:10px"><label>AI engine when a model runs here alone <select data-local="engine" style="max-width:100%">${engSel}</select></label></p>
     <p class="small" style="margin-top:10px"><label>Magnitude MoE engine path (optional) <input type="text" data-local="magnitudepath" value="${esc(m.magnitudePath || "")}" placeholder="${esc(detectedMag || "/path/to/magnitude")}" style="min-width:280px"></label> <button class="btn sm quiet" data-a="magnitudepath">Save</button>${detectedMag && !m.magnitudePath ? ` <span class="muted">Detected: ${esc(detectedMag)}</span>` : ""}</p>
+    ${m.skyfall && (m.skyfall.supported || m.skyfall.installed) ? `<p class="small" style="margin-top:10px"><label>Skyfall Mac computer-use (ANE) <input type="text" data-local="skyfallpath" value="${esc(m.skyfallPath || "")}" placeholder="${esc(m.skyfall.appPath || "/Applications/Skyfall.app")}" style="min-width:280px"></label> <button class="btn sm quiet" data-a="skyfallpath">Save</button>${m.skyfall.appPath ? ` <button class="btn sm quiet" data-a="skyfallopen">Open Skyfall</button>` : ""}
+      <span class="badge ${m.skyfall.socketReady ? "ok" : m.skyfall.installed ? "warn" : ""}">${m.skyfall.socketReady ? "Agents live" : m.skyfall.installed ? "Installed" : "Not installed"}</span>${m.skyfall.modelReady ? ` <span class="badge ok">ANE model ready</span>` : ""}
+      <br><span class="muted">${esc(m.skyfall.note || "")}</span></p>` : ""}
     <p class="small" style="margin-top:10px"><label>Agent mode in the chat starts commands in <input type="text" data-local="agentdir" value="${esc(m.agentDir || "")}" style="min-width:300px"></label> <button class="btn sm quiet" data-a="agentdir">Save</button></p>
     <p class="small" style="margin-top:10px"><label>Hugging Face key, for gated models <input type="password" data-local="hfkey" placeholder="${m.hasHFKey ? "Saved. Type a new one to replace it" : "hf_…"}" autocomplete="off" style="min-width:260px"></label> <button class="btn sm quiet" data-a="hfkey">Save</button>${m.hasHFKey ? ` <button class="btn sm quiet" data-a="hfkeyrm">Remove</button>` : ""}</p>
     <p class="small" style="margin-top:10px"><label>Hugging Face OAuth Client ID <input type="text" data-local="hfoauthid" value="${esc(m.hfOAuthClientID || "")}" placeholder="OAuth app client_id (PKCE)" style="min-width:240px"></label> <button class="btn sm quiet" data-a="hfoauthid">Save</button>${m.hfOAuthConfigured ? ` <button class="btn sm" data-a="hfoauthstart">Sign in with Hugging Face</button>` : ""}</p>
@@ -1145,6 +1148,8 @@ const actions = {
     }).catch(e => toast(e.message));
   },
   magnitudepath() { const v = $("[data-local=magnitudepath]").value.trim(); act(() => api("/api/local", { magnitudePath: v }).then(() => toast(v ? "Magnitude path saved" : "Magnitude path cleared"))); },
+  skyfallpath() { const v = $("[data-local=skyfallpath]").value.trim(); act(() => api("/api/local", { skyfallPath: v }).then(() => toast(v ? "Skyfall path saved" : "Skyfall path cleared"))); },
+  skyfallopen() { act(() => api("/api/skyfall", { action: "open" }).then(() => toast("Opened Skyfall. Turn on Settings > Agents to connect."))); },
   tasklimits() {
     const maxSteps = parseInt(($("[data-local=maxsteps]") || {}).value, 10) || 0;
     const thinkBudget = Math.max(0, parseInt(($("[data-local=thinkbudget]") || {}).value, 10) || 0);

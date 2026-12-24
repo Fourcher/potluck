@@ -518,6 +518,20 @@ func (st *sessionStore) tools(ctx context.Context, s *Session) []toolSpec {
 			spec("screen_key", "Press keys, e.g. enter, tab, escape, cmd+s, ctrl+shift+t.", `{"type":"object","properties":{"keys":{"type":"string"}},"required":["keys"]}`),
 			spec("screen_scroll", "Scroll at a point: positive amount scrolls down, negative up.", `{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"amount":{"type":"integer"}},"required":["x","y"]}`))
 	}
+	if runtime.GOOS == "darwin" {
+		sf := detectSkyfall(st.host.cfg.Get().SkyfallPath)
+		if sf.SocketReady || sf.CLIPath != "" {
+			t = append(t, spec("mac_look", "Read a macOS app window via Skyfall's Accessibility tree (fast, structured text + control IDs like [e12], works without vision). Give app or find to narrow it.", `{"type":"object","properties":{"app":{"type":"string","description":"Name of a running macOS app, e.g. Notes or Safari"},"find":{"type":"string","description":"Filter lines containing these words"}}}`))
+		}
+		if sf.SocketReady {
+			t = append(t,
+				spec("mac_click", "Click a macOS UI control or menu command by its Skyfall id (from mac_look, e.g. e12).", `{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`),
+				spec("mac_type", "Type text into a macOS text field by its Skyfall id (from mac_look).", `{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"},"submit":{"type":"boolean"}},"required":["id","text"]}`),
+				spec("mac_press", "Press a key or shortcut in the front macOS app via Skyfall (e.g. return, escape, cmd+t).", `{"type":"object","properties":{"keys":{"type":"string"}},"required":["keys"]}`),
+				spec("mac_scroll", "Scroll a macOS window or control via Skyfall.", `{"type":"object","properties":{"id":{"type":"string"},"direction":{"type":"string","enum":["up","down"]},"amount":{"type":"integer"}},"required":["direction"]}`),
+				spec("mac_open", "Open or bring to front a macOS app or URL via Skyfall.", `{"type":"object","properties":{"app":{"type":"string"},"url":{"type":"string"}}}`))
+		}
+	}
 	if crew := st.host.crewRoster(); len(crew) > 0 {
 		t = append(t, spec("delegate", delegateHelp(proj != nil),
 			`{"type":"object","properties":{"member":{"type":"string","description":"The crew member's name"},"task":{"type":"string","description":"The complete sub-task, with all the material it needs"}},"required":["member","task"]}`))
@@ -1355,6 +1369,12 @@ func (st *sessionStore) runTool(ctx context.Context, s *Session, call SToolCall)
 			return browserTool(ctx, st.host.a.dir, s.ID, call.Name, args)
 		case "screen_look", "screen_click", "screen_type", "screen_key", "screen_scroll":
 			text, pic, err := screenTool(ctx, st.host.a.dir, call.Name, args)
+			if pic != "" {
+				res.Images = []string{pic}
+			}
+			return text, err
+		case "mac_look", "mac_click", "mac_type", "mac_press", "mac_scroll", "mac_open", "mac_screenshot":
+			text, pic, err := skyfallTool(ctx, st.host.a.dir, st.host.cfg.Get().SkyfallPath, s.ID, call.Name, args)
 			if pic != "" {
 				res.Images = []string{pic}
 			}

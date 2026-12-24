@@ -887,9 +887,20 @@ func loadContContext(data string) ContContext {
 	}
 	_ = readJSONFile(filepath.Join(dir, "projects.json"), &c.Projects)
 	_ = readJSONFile(filepath.Join(dir, "connectors.json"), &c.Connectors)
+	hasSkyfall := false
 	for i := range c.Connectors {
+		if c.Connectors[i].Name == "skyfall" {
+			hasSkyfall = true
+		}
 		for k := range c.Connectors[i].Env {
 			c.Connectors[i].Env[k] = "(set)" // values stay on disk; the pages only learn they exist
+		}
+	}
+	if !hasSkyfall {
+		var cfg Config
+		_ = readJSONFile(filepath.Join(data, "config.json"), &cfg)
+		if sc, ok := skyfallConnector(cfg.SkyfallPath); ok {
+			c.Connectors = append(c.Connectors, sc)
 		}
 	}
 	_ = readJSONFile(filepath.Join(dir, "sources.json"), &c.Sources)

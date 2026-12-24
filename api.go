@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -718,6 +719,7 @@ func (app *App) serveUI() error {
 		var in struct {
 			EnginePath      *string   `json:"enginePath"`
 			MagnitudePath   *string   `json:"magnitudePath"`
+			SkyfallPath     *string   `json:"skyfallPath"`
 			ModelDirs       *[]string `json:"modelDirs"`
 			IdleUnload      *int      `json:"idleUnload"`
 			Single          *bool     `json:"single"`
@@ -741,6 +743,11 @@ func (app *App) serveUI() error {
 				return nil, errors.New("there is no Magnitude program at " + strings.TrimSpace(*in.MagnitudePath))
 			}
 		}
+		if in.SkyfallPath != nil && strings.TrimSpace(*in.SkyfallPath) != "" {
+			if skyfallExecutableFrom(*in.SkyfallPath) == "" {
+				return nil, errors.New("there is no Skyfall app or executable at " + strings.TrimSpace(*in.SkyfallPath))
+			}
+		}
 		if in.AgentDir != nil && *in.AgentDir != "" {
 			if st, err := os.Stat(*in.AgentDir); err != nil || !st.IsDir() {
 				return nil, errors.New("there is no folder at " + *in.AgentDir)
@@ -752,6 +759,9 @@ func (app *App) serveUI() error {
 			}
 			if in.MagnitudePath != nil {
 				c.MagnitudePath = strings.TrimSpace(*in.MagnitudePath)
+			}
+			if in.SkyfallPath != nil {
+				c.SkyfallPath = strings.TrimSpace(*in.SkyfallPath)
 			}
 			if in.ModelDirs != nil {
 				c.ModelDirs = *in.ModelDirs
@@ -796,6 +806,45 @@ func (app *App) serveUI() error {
 		app.agent.engineChoiceAt = time.Time{}
 		app.agent.mu.Unlock()
 		return nil, nil
+	})
+
+	// Skyfall local macOS computer-use status & on-demand launcher (skyfall.go).
+	api("/api/skyfall", func(r *http.Request) (any, error) {
+		cfg := app.cfg.Get()
+		st := detectSkyfall(cfg.SkyfallPath)
+		if r.Method == http.MethodPost {
+			var in struct {
+				Action string `json:"action"` // status | open | test
+			}
+			if err := body(r, &in); err != nil {
+				return nil, err
+			}
+			switch in.Action {
+			case "", "status":
+				return st, nil
+			case "open":
+				if st.AppPath == "" {
+					return nil, errors.New("Skyfall.app is not installed on this Mac")
+				}
+				target := st.AppPath
+				if idx := strings.Index(target, ".app/"); idx > 0 {
+					target = target[:idx+4]
+				}
+				if err := exec.Command("open", "-g", target).Start(); err != nil {
+					return nil, err
+				}
+				return detectSkyfall(cfg.SkyfallPath), nil
+			case "test":
+				txt, _, err := skyfallTool(r.Context(), app.dir, cfg.SkyfallPath, "panel-test", "mac_look", map[string]any{})
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"status": st, "preview": trimTo(txt, 1500)}, nil
+			default:
+				return nil, errors.New("unknown action")
+			}
+		}
+		return st, nil
 	})
 
 	// Clear or inspect memory guard ceilings (hostguard.go).
@@ -1267,7 +1316,7 @@ func (app *App) state() map[string]any {
 			"headChoice": c.HeadChoice, "chatURL": "http://127.0.0.1:" + strconv.Itoa(portChat),
 			"totalOffer": total, "biggestOffer": biggest, "lastModel": c.LastModel, "firewall": app.firewall(), "profiles": c.Profiles, "measured": c.Measured,
 			"shareChat": c.ShareChat, "sharedURL": shared, "shareURLs": shareURLs, "shareKey": shareKey, "dataDir": app.dir, "pauseWhy": pauseWhy, "stale": stale,
-			"lastCtx": lastCtx, "single": c.Single, "idleUnload": c.IdleUnload, "asleep": asleep, "enginePath": c.EnginePath, "magnitudePath": c.MagnitudePath, "modelDirs": c.ModelDirs, "agentDir": app.agentDir(), "hasHFKey": c.HFKey != "",
+			"lastCtx": lastCtx, "single": c.Single, "idleUnload": c.IdleUnload, "asleep": asleep, "enginePath": c.EnginePath, "magnitudePath": c.MagnitudePath, "skyfallPath": c.SkyfallPath, "skyfall": detectSkyfall(c.SkyfallPath), "modelDirs": c.ModelDirs, "agentDir": app.agentDir(), "hasHFKey": c.HFKey != "",
 			"hfOAuthConfigured": h.hfOAuthClientID("") != "", "hfOAuthClientID": c.HFOAuthClientID, "ceilings": c.Ceilings, "maxSteps": c.MaxSteps, "thinkBudget": c.ThinkBudget, "ignoreThermal": c.IgnoreThermal,
 		}
 	}

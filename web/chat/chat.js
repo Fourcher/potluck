@@ -839,6 +839,12 @@ function toolLabel(c, res) {
     screen_capture: [`Capturing screen`, `Captured screen`, `Asked to capture screen`],
     screen_click: [`Clicking on screen`, `Clicked on screen`, `Asked to click on screen`],
     screen_type: [`Typing on screen`, `Typed on screen`, `Asked to type on screen`],
+    mac_look: [`Reading Mac window via Skyfall`, `Read Mac window via Skyfall`, `Asked to read Mac window via Skyfall`],
+    mac_click: [`Clicking Mac control via Skyfall`, `Clicked Mac control via Skyfall`, `Asked to click Mac control via Skyfall`],
+    mac_type: [`Typing via Skyfall`, `Typed via Skyfall`, `Asked to type via Skyfall`],
+    mac_press: [`Pressing keys via Skyfall`, `Pressed keys via Skyfall`, `Asked to press keys via Skyfall`],
+    mac_scroll: [`Scrolling via Skyfall`, `Scrolled via Skyfall`, `Asked to scroll via Skyfall`],
+    mac_open: [`Opening via Skyfall`, `Opened via Skyfall`, `Asked to open via Skyfall`],
   }[c.name] || (c.name.startsWith("mcp__") ? (n => [`Using ${n}`, `Used ${n}`, `Asked to use ${n}`])(esc(c.name.slice(5).replace("__", ": "))) : [`Using ${esc(c.name)}`, `Used ${esc(c.name)}`, `Asked to use ${esc(c.name)}`]);
   return forms[!res ? 0 : res.state === "ok" ? 1 : 2];
 }
