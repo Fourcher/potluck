@@ -546,7 +546,10 @@ type PlanNode struct {
 	HasGPU   bool    `json:"hasGPU"`   // the engine on this computer lists a GPU device, even when its memory is full
 	Cores    int     `json:"cores"`
 	RAMTotal int64   `json:"ramTotal"`
-	LinkMs   float64 `json:"linkMs"` // typical round trip to this computer, 0 when not measured
+	LinkMs   float64 `json:"linkMs"`           // typical round trip to this computer, 0 when not measured
+	LinkUs   int64   `json:"linkUs,omitempty"` // microsecond RTT for link-tier planning
+	Cabled   bool    `json:"cabled,omitempty"` // true when connected over a sub-500us Thunderbolt/USB4 cabled link
+	MemGBs   float64 `json:"memGBs,omitempty"` // measured memory read bandwidth from Profile (bench.go)
 	// For streaming from disk (InferSSD): free space where the models go, and which package
 	// suits this computer ("" with the reason when none does).
 	DiskFree      int64  `json:"diskFree"`
@@ -555,6 +558,9 @@ type PlanNode struct {
 	// Optional Magnitude single-device MoE engine availability (magnitude.go).
 	MagnitudeOK  bool   `json:"magnitudeOK,omitempty"`
 	MagnitudeWhy string `json:"magnitudeWhy,omitempty"`
+	// Optional solo Apple Silicon MLX backend availability (mlx.go).
+	MLXOK  bool   `json:"mlxOK,omitempty"`
+	MLXWhy string `json:"mlxWhy,omitempty"`
 }
 
 // PlanShare is what one computer ends up holding.
@@ -578,6 +584,7 @@ type Plan struct {
 	Shares      []PlanShare `json:"shares"`
 	NGL         int         `json:"ngl"`
 	TensorSplit string      `json:"tensorSplit"`
+	SplitMode   string      `json:"splitMode,omitempty"` // "layer" (default) | "row" | "tensor" (sub-250us cabled link)
 	WorkerOrder []string    `json:"workerOrder"`
 	DevOwner    []string    `json:"devOwner"`  // which computer each device in the split belongs to
 	DevLayers   []int       `json:"devLayers"` // layers on each of those devices
@@ -589,6 +596,7 @@ type Plan struct {
 	Solo       bool  `json:"solo"`                // one computer alone, letting its disk stand in for missing memory
 	Stream     bool  `json:"stream"`              // that computer runs InferSSD, streaming experts from its disk
 	Magnitude  bool  `json:"magnitude,omitempty"` // that computer runs Magnitude, streaming MoE experts on one device
+	MLX        bool  `json:"mlx,omitempty"`       // that computer runs MLX on Apple Silicon unified memory
 	Overflow   int64 `json:"overflow"`            // bytes of the model that do not fit in that computer's memory
 	ModelBytes int64 `json:"modelBytes"`
 	OfferedSum int64 `json:"offeredSum"`
@@ -771,10 +779,101 @@ func planLayoutAll(m *ModelInfo, nodes []PlanNode, headID string) *Plan {
 		}
 		return n
 	}
+	// workerThroughput scores a helper's expected token-generation throughput from its measured
+	// memory bandwidth (Profile.MemGBs), boosted when its layers run on a GPU. Returns 0 when
+	// the computer has not been benchmarked yet so legacy ordering stays unchanged.
+	workerThroughput := func(w PlanNode) float64 {
+		if w.MemGBs <= 0 {
+			return 0
+		}
+		score := w.MemGBs
+		if w.Unified || w.TwoDev {
+			score *= 1.6
+		}
+		if w.LinkMs > 20 {
+			// High-latency WAN/Wi-Fi penalty when choosing among otherwise similar helpers.
+			score *= 20.0 / w.LinkMs
+		}
+		return score
+	}
+	// rebalanceByCompute weights layer counts across the chosen helpers in proportion to each
+	// helper's measured throughput (clamped to its memory capacity) so a fast GPU/RAM helper
+	// carries proportionally more layers than a slow helper when multiple helpers are used.
+	rebalanceByCompute := func(wl []int, total int, workerEdge int64) []int {
+		var active []int
+		scored := 0
+		for i, l := range wl {
+			if l > 0 {
+				active = append(active, i)
+				if workerThroughput(workers[i]) > 0 {
+					scored++
+				}
+			}
+		}
+		if len(active) < 2 || scored < 2 || total <= 0 {
+			return wl
+		}
+		caps := make([]int, len(workers))
+		var weightSum float64
+		for _, i := range active {
+			caps[i] = wcap(workers[i], workerEdge)
+			weightSum += workerThroughput(workers[i])
+		}
+		if weightSum <= 0 {
+			return wl
+		}
+		out := make([]int, len(workers))
+		assigned := 0
+		// Reserve at least 1 layer for each selected helper, then distribute proportionally.
+		for _, i := range active {
+			want := int(math.Round(float64(total) * workerThroughput(workers[i]) / weightSum))
+			if want < 1 {
+				want = 1
+			}
+			if want > caps[i] {
+				want = caps[i]
+			}
+			out[i] = want
+			assigned += want
+		}
+		// Sort active helpers fastest-first to absorb any rounding surplus/deficit.
+		fastest := append([]int(nil), active...)
+		sort.SliceStable(fastest, func(a, b int) bool {
+			return workerThroughput(workers[fastest[a]]) > workerThroughput(workers[fastest[b]])
+		})
+		for assigned < total {
+			progressed := false
+			for _, i := range fastest {
+				if assigned < total && out[i] < caps[i] {
+					out[i]++
+					assigned++
+					progressed = true
+				}
+			}
+			if !progressed {
+				return wl
+			}
+		}
+		for assigned > total {
+			progressed := false
+			for k := len(fastest) - 1; k >= 0; k-- {
+				i := fastest[k]
+				if assigned > total && out[i] > 1 {
+					out[i]--
+					assigned--
+					progressed = true
+				}
+			}
+			if !progressed {
+				return wl
+			}
+		}
+		return out
+	}
 	// Which helpers to use. Measured on the real cluster: one helper was faster than two
 	// whenever one was enough (3.6 to 4.1 words/s against 3.3), because every helper in the
 	// chain adds two network hand-offs per word. So: the fewest helpers; when two choices
-	// need equally many, the better-connected helpers.
+	// need equally many, prefer higher measured compute throughput and lower link latency.
 	bySize := make([]int, len(workers))
 	for i := range bySize {
 		bySize[i] = i
@@ -787,13 +886,55 @@ func planLayoutAll(m *ModelInfo, nodes []PlanNode, headID string) *Plan {
 		}
 		return la < lb
 	})
+	byCompute := append([]int(nil), bySize...)
+	hasCompute := false
+	for _, w := range workers {
+		if workerThroughput(w) > 0 {
+			hasCompute = true
+			break
+		}
+	}
+	if hasCompute {
+		sort.SliceStable(byCompute, func(a, b int) bool {
+			ta, tb := workerThroughput(workers[byCompute[a]]), workerThroughput(workers[byCompute[b]])
+			if ta != tb {
+				return ta > tb
+			}
+			la, lb := workers[byCompute[a]].LinkMs, workers[byCompute[b]].LinkMs
+			if la > 0 && lb > 0 && la != lb {
+				return la < lb
+			}
+			return capWorker(workers[byCompute[a]]) > capWorker(workers[byCompute[b]])
+		})
+	}
 	pick := func(left int, workerEdge int64) ([]int, int) {
+		wlC, leftC := assign(byCompute, left, workerEdge)
 		wlL, leftL := assign(byLink, left, workerEdge)
 		wlS, leftS := assign(bySize, left, workerEdge)
-		if leftL == 0 && (leftS > 0 || used(wlL) <= used(wlS)) {
-			return wlL, leftL
+		bestWL, bestLeft := wlS, leftS
+		if leftL == 0 && (bestLeft > 0 || used(wlL) <= used(bestWL)) {
+			bestWL, bestLeft = wlL, leftL
 		}
-		return wlS, leftS
+		if hasCompute && leftC == 0 && (bestLeft > 0 || used(wlC) < used(bestWL) || (used(wlC) == used(bestWL) && used(wlC) > 0)) {
+			// When compute throughput is measured, prefer the higher-throughput helper set
+			// whenever it uses no more helpers than link/size order.
+			scoreSum := func(wl []int) float64 {
+				var sum float64
+				for i, l := range wl {
+					if l > 0 {
+						sum += workerThroughput(workers[i])
+					}
+				}
+				return sum
+			}
+			if bestLeft > 0 || used(wlC) < used(bestWL) || scoreSum(wlC) > scoreSum(bestWL) {
+				bestWL, bestLeft = wlC, leftC
+			}
+		}
+		if bestLeft == 0 && used(bestWL) > 1 {
+			bestWL = rebalanceByCompute(bestWL, left, workerEdge)
+		}
+		return bestWL, bestLeft
 	}
 
 	// finish turns layer counts into the engine's settings: device list, -ngl, --tensor-split.
@@ -880,6 +1021,22 @@ func planLayoutAll(m *ModelInfo, nodes []PlanNode, headID string) *Plan {
 		for _, s := range p.Shares {
 			if s.CPULayers+s.GPULayers > 0 {
 				p.Machines++
+			}
+		}
+		p.SplitMode = "layer"
+		if len(p.WorkerOrder) > 0 && headCPU == 0 && !p.CardTrunk && head.GPUBytes > 0 {
+			allFastCable := true
+			for i, w := range workers {
+				if wl[i] == 0 {
+					continue
+				}
+				if !w.Cabled || w.LinkUs <= 0 || w.LinkUs > 250 {
+					allFastCable = false
+					break
+				}
+			}
+			if allFastCable {
+				p.SplitMode = "row"
 			}
 		}
 		p.Fits = true

@@ -348,7 +348,7 @@ func (app *App) serveUI() error {
 		// to big enough) on that computer alone with its disk covering the difference.
 		// A third, for the model families InferSSD knows: one computer streaming the experts
 		// from its disk, which reaches much bigger models than either of the others.
-		return map[string]any{"model": m, "info": info, "plan": h.planFor(info, "", m.Node), "solo": h.bestSolo(info, m.Node), "stream": h.bestStream(info, m.Node), "magnitude": h.bestMagnitude(info, m.Node)}, nil
+		return map[string]any{"model": m, "info": info, "plan": h.planFor(info, "", m.Node), "solo": h.bestSolo(info, m.Node), "stream": h.bestStream(info, m.Node), "magnitude": h.bestMagnitude(info, m.Node), "mlx": h.bestMLX(info, m.Node)}, nil
 	})
 
 	api("/api/start", func(r *http.Request) (any, error) {
@@ -719,6 +719,7 @@ func (app *App) serveUI() error {
 		var in struct {
 			EnginePath      *string   `json:"enginePath"`
 			MagnitudePath   *string   `json:"magnitudePath"`
+			MLXPath         *string   `json:"mlxPath"`
 			SkyfallPath     *string   `json:"skyfallPath"`
 			ModelDirs       *[]string `json:"modelDirs"`
 			IdleUnload      *int      `json:"idleUnload"`
@@ -743,6 +744,11 @@ func (app *App) serveUI() error {
 				return nil, errors.New("there is no Magnitude program at " + strings.TrimSpace(*in.MagnitudePath))
 			}
 		}
+		if in.MLXPath != nil && strings.TrimSpace(*in.MLXPath) != "" {
+			if st, err := os.Stat(strings.TrimSpace(*in.MLXPath)); err != nil || st.IsDir() {
+				return nil, errors.New("there is no MLX server program at " + strings.TrimSpace(*in.MLXPath))
+			}
+		}
 		if in.SkyfallPath != nil && strings.TrimSpace(*in.SkyfallPath) != "" {
 			if skyfallExecutableFrom(*in.SkyfallPath) == "" {
 				return nil, errors.New("there is no Skyfall app or executable at " + strings.TrimSpace(*in.SkyfallPath))
@@ -759,6 +765,9 @@ func (app *App) serveUI() error {
 			}
 			if in.MagnitudePath != nil {
 				c.MagnitudePath = strings.TrimSpace(*in.MagnitudePath)
+			}
+			if in.MLXPath != nil {
+				c.MLXPath = strings.TrimSpace(*in.MLXPath)
 			}
 			if in.SkyfallPath != nil {
 				c.SkyfallPath = strings.TrimSpace(*in.SkyfallPath)
@@ -799,7 +808,7 @@ func (app *App) serveUI() error {
 				}
 			}
 		})
-		if app.host != nil && (in.Single != nil || in.MagnitudePath != nil) {
+		if app.host != nil && (in.Single != nil || in.MagnitudePath != nil || in.MLXPath != nil) {
 			app.host.refreshNode(app.id.FP)
 		}
 		app.agent.mu.Lock()
@@ -1316,7 +1325,7 @@ func (app *App) state() map[string]any {
 			"headChoice": c.HeadChoice, "chatURL": "http://127.0.0.1:" + strconv.Itoa(portChat),
 			"totalOffer": total, "biggestOffer": biggest, "lastModel": c.LastModel, "firewall": app.firewall(), "profiles": c.Profiles, "measured": c.Measured,
 			"shareChat": c.ShareChat, "sharedURL": shared, "shareURLs": shareURLs, "shareKey": shareKey, "dataDir": app.dir, "pauseWhy": pauseWhy, "stale": stale,
-			"lastCtx": lastCtx, "single": c.Single, "idleUnload": c.IdleUnload, "asleep": asleep, "enginePath": c.EnginePath, "magnitudePath": c.MagnitudePath, "skyfallPath": c.SkyfallPath, "skyfall": detectSkyfall(c.SkyfallPath), "modelDirs": c.ModelDirs, "agentDir": app.agentDir(), "hasHFKey": c.HFKey != "",
+			"lastCtx": lastCtx, "single": c.Single, "idleUnload": c.IdleUnload, "asleep": asleep, "enginePath": c.EnginePath, "magnitudePath": c.MagnitudePath, "mlxPath": c.MLXPath, "skyfallPath": c.SkyfallPath, "skyfall": detectSkyfall(c.SkyfallPath), "modelDirs": c.ModelDirs, "agentDir": app.agentDir(), "hasHFKey": c.HFKey != "",
 			"hfOAuthConfigured": h.hfOAuthClientID("") != "", "hfOAuthClientID": c.HFOAuthClientID, "ceilings": c.Ceilings, "maxSteps": c.MaxSteps, "thinkBudget": c.ThinkBudget, "ignoreThermal": c.IgnoreThermal,
 		}
 	}

@@ -135,23 +135,93 @@ func localIPv4s() []string {
 	return out
 }
 
-// rankAddr orders candidate addresses: the home network first, then VPN-style addresses.
+// isCabledInterface reports whether a network interface name corresponds to a direct
+// point-to-point cabled fabric such as Thunderbolt Bridge or Linux thunderbolt-net.
+func isCabledInterface(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "thunderbolt") || strings.HasPrefix(low, "tb") ||
+		strings.HasPrefix(low, "usb4") || strings.Contains(low, "thunderbolt")
+}
+
+// localCabledIPs returns IPv4 addresses bound to detected Thunderbolt/USB4 cabled interfaces.
+func localCabledIPs() map[string]bool {
+	out := map[string]bool{}
+	ifs, _ := net.Interfaces()
+	for _, ifc := range ifs {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if !isCabledInterface(ifc.Name) {
+			continue
+		}
+		addrs, _ := ifc.Addrs()
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok {
+				if ip4 := ipn.IP.To4(); ip4 != nil {
+					out[ip4.String()] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// classifyLinkTier maps measured round-trip latency and peer address into a link tier
+// ("cabled", "lan", "wifi", "tailscale", or "wan") for planning and UI badges.
+func classifyLinkTier(linkUs int64, cabled bool, peerAddr string) string {
+	if cabled || (linkUs > 0 && linkUs < 500) {
+		return "cabled"
+	}
+	host := peerAddr
+	if h, _, err := net.SplitHostPort(peerAddr); err == nil {
+		host = h
+	}
+	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1]&0xC0 == 64 {
+			return "tailscale"
+		}
+	}
+	if linkUs <= 0 {
+		return ""
+	}
+	switch {
+	case linkUs < 5000:
+		return "lan"
+	case linkUs < 30000:
+		return "wifi"
+	default:
+		return "wan"
+	}
+}
+
+// rankAddr orders candidate addresses: cabled Thunderbolt/USB4 first, then home network LAN,
+// then VPN-style (Tailscale) addresses.
 func rankAddr(ip net.IP) int {
+	return rankAddrWithCabled(ip, nil)
+}
+
+func rankAddrWithCabled(ip net.IP, cabled map[string]bool) int {
 	ip4 := ip.To4()
 	switch {
 	case ip4 == nil:
-		return 3
-	case ip4.IsPrivate():
+		return 4
+	case cabled != nil && cabled[ip4.String()]:
 		return 0
-	case ip4[0] == 100 && ip4[1]&0xC0 == 64: // 100.64.0.0/10, used by Tailscale and similar
+	case ip4.IsPrivate():
 		return 1
+	case ip4[0] == 100 && ip4[1]&0xC0 == 64: // 100.64.0.0/10, used by Tailscale and similar
+		return 2
 	}
-	return 2
+	return 3
 }
 
 // resolveCandidates turns "ip:port" strings into addresses, best first, without repeats.
 func resolveCandidates(addrs []string) []*net.UDPAddr {
 	seen := map[string]bool{}
+	cabled := localCabledIPs()
 	var out []*net.UDPAddr
 	for _, a := range addrs {
 		ua, err := net.ResolveUDPAddr("udp4", a)
@@ -161,7 +231,7 @@ func resolveCandidates(addrs []string) []*net.UDPAddr {
 		seen[ua.String()] = true
 		out = append(out, ua)
 	}
-	sort.SliceStable(out, func(i, j int) bool { return rankAddr(out[i].IP) < rankAddr(out[j].IP) })
+	sort.SliceStable(out, func(i, j int) bool { return rankAddrWithCabled(out[i].IP, cabled) < rankAddrWithCabled(out[j].IP, cabled) })
 	if len(out) > 8 {
 		out = out[:8]
 	}

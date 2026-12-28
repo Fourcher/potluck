@@ -62,6 +62,8 @@ type Config struct {
 	EnginePath string `json:"enginePath,omitempty"`
 	// MagnitudePath: optional explicit path to the Magnitude single-device MoE engine binary.
 	MagnitudePath string `json:"magnitudePath,omitempty"`
+	// MLXPath: optional explicit path to an Apple Silicon MLX server binary (omlx / mlx_lm.server / mlx-lm).
+	MLXPath string `json:"mlxPath,omitempty"`
 	// SkyfallPath: optional explicit path to Skyfall.app (or its Skyfall binary) for local macOS computer-use.
 	SkyfallPath string `json:"skyfallPath,omitempty"`
 	// Crew: the crew members the person started (crew.go), brought back after a restart.
@@ -164,6 +166,9 @@ type Agent struct {
 	vision    bool        // the model running here was loaded with its image add-on
 	rpcPort   int
 	apiPort   int
+	seedSrv   *http.Server
+	seedPort  int
+	seedToken string
 	aux       map[string]*auxEngine // extra engines: the helper and crew members (aux.go)
 	auxEpoch  uint64                // incremented by stopAllAux so stale starts abort
 	procEpoch uint64                // incremented by Stop so concurrent startRPC/startHead/startStream/startMagnitude abort cleanly
@@ -259,6 +264,7 @@ func (a *Agent) Info() NodeInfo {
 		snap.Limits.Enabled = false
 	}
 	snap.MagnitudePath = magnitudeBin(c.MagnitudePath, a.dir)
+	snap.MLXPath = mlxBin(c.MLXPath, a.dir)
 
 	a.mu.Lock()
 	a.info = snap
@@ -404,6 +410,8 @@ type (
 		URL   string     `json:"url"`
 		Items []SeedItem `json:"items"`
 		HFKey string     `json:"hfKey,omitempty"`
+		Peer  string     `json:"peer,omitempty"`  // head node ID when seeding a local-only GGUF file over LAN/cabled peer tunnel
+		Token string     `json:"token,omitempty"` // per-start X-Seed-Token authenticating local seed range requests
 	}
 	StartHeadReq struct {
 		KVKeyQ8 bool       `json:"kvKeyQ8,omitempty"` // the cache's keys in 8 bits (-ctk q8_0): the plan needed the room
@@ -414,7 +422,9 @@ type (
 		Workers []string   `json:"workers"`          // node ids, in --rpc order
 		NGL     int        `json:"ngl"`
 		Split   string     `json:"split"`
-		Ctx     int        `json:"ctx"`
+		// SplitMode selects llama.cpp -sm ("layer" default, "row" or "tensor" on sub-250us cabled links).
+		SplitMode string `json:"splitMode,omitempty"`
+		Ctx       int    `json:"ctx"`
 		// RPCDevices is how many devices the helpers offer in total (a helper with a
 		// graphics card offers two).
 		RPCDevices int `json:"rpcDevices"`
@@ -437,6 +447,8 @@ type (
 		Stream bool `json:"stream,omitempty"`
 		// Magnitude: run an MoE model on this computer alone using the optional Magnitude backend.
 		Magnitude bool `json:"magnitude,omitempty"`
+		// MLX: run the model on this Apple Silicon Mac alone using the optional MLX backend.
+		MLX bool `json:"mlx,omitempty"`
 		// DenseBytes is the size of the part of the model every word uses. InferSSD puts it on
 		// the graphics card; when the card is too small for it, the card is left out.
 		DenseBytes int64 `json:"denseBytes,omitempty"`
@@ -638,6 +650,31 @@ func (a *Agent) HandleContext(ctx context.Context, method string, raw json.RawMe
 		a.note("Magnitude engine ready", 0, 0)
 		return map[string]string{"bin": bin}, nil
 
+	case "ensure_mlx":
+		bin := mlxBin(a.cfg.Get().MLXPath, a.dir)
+		if bin == "" {
+			return nil, errors.New("MLX is not installed on this Mac (install omlx or mlx-lm, or set its path in settings)")
+		}
+		a.note("MLX engine ready", 0, 0)
+		return map[string]string{"bin": bin}, nil
+
+	case "start_local_seed":
+		var in struct {
+			File string `json:"file"`
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		tok, parts, err := a.startLocalSeed(in.File)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"token": tok, "parts": parts}, nil
+
+	case "stop_local_seed":
+		a.stopLocalSeed()
+		return nil, nil
+
 	case "fetch_model":
 		var in FetchModelReq
 		if err := json.Unmarshal(raw, &in); err != nil {
@@ -720,9 +757,14 @@ func (a *Agent) HandleContext(ctx context.Context, method string, raw json.RawMe
 		if err := json.Unmarshal(raw, &in); err != nil {
 			return nil, err
 		}
-		err := seedCache(withHFKey(a.jobCtx("seed"), in.HFKey), in.URL, filepath.Join(a.dir, "cache", "rpc"), in.Items, 8, func(d, t int64, s string) {
-			a.note("Its share of the model: downloading", d, t)
-		})
+		var err error
+		if in.Peer != "" {
+			err = a.seedFromPeer(a.jobCtx("seed"), in)
+		} else {
+			err = seedCache(withHFKey(a.jobCtx("seed"), in.HFKey), in.URL, filepath.Join(a.dir, "cache", "rpc"), in.Items, 8, func(d, t int64, s string) {
+				a.note("Its share of the model: downloading", d, t)
+			})
+		}
 		if err != nil {
 			a.note("Its share of the model did not download: "+err.Error(), 0, 0)
 			return nil, err
@@ -980,6 +1022,9 @@ func (a *Agent) headArgs(in StartHeadReq, model, rt, gpuDev string, rpcList []st
 	if in.Split != "" && in.NGL > 0 {
 		args = append(args, "-ts", in.Split)
 	}
+	if (in.SplitMode == "row" || in.SplitMode == "tensor") && len(rpcList) > 0 && in.NGL > 0 {
+		args = append(args, "-sm", in.SplitMode)
+	}
 	args = append(args, placementArgs(in.NGL, in.ExpertCPU, in.KVKeyQ8, in.KVValQ8, in.OpOffload)...)
 	if in.OutputCPU && in.NGL > 0 {
 		// Each -ot adds a rule and names are matched with regex_search (llama.cpp b12728
@@ -1023,6 +1068,9 @@ func (a *Agent) headArgs(in StartHeadReq, model, rt, gpuDev string, rpcList []st
 }
 
 func (a *Agent) startHead(in StartHeadReq) (any, error) {
+	if in.MLX {
+		return a.startMLX(in)
+	}
 	if in.Magnitude {
 		return a.startMagnitude(in)
 	}
@@ -1235,6 +1283,7 @@ func (a *Agent) Stop() {
 	a.vision = false
 	a.status, a.done, a.total = "", 0, 0
 	a.mu.Unlock()
+	a.stopLocalSeed()
 	head.Stop()
 	rpc.Stop()
 	for _, l := range ls {
@@ -1254,6 +1303,10 @@ func (a *Agent) localPort(target string) (int, error) {
 	case "api":
 		if a.head.Running() {
 			return a.apiPort, nil
+		}
+	case "seed":
+		if a.seedPort > 0 {
+			return a.seedPort, nil
 		}
 	default:
 		if p, ok := a.auxPortLocked(target); ok {
@@ -1372,9 +1425,8 @@ func (a *Agent) pruneEngines(keep string) {
 
 var localSplit = regexp.MustCompile(`-(\d{5})-of-(\d{5})\.gguf$`)
 
-// localHeader reads the blueprint of a model file in this computer's models folder,
-// following the other files when the model comes in several pieces.
-func (a *Agent) localHeader(file string) (*ModelInfo, error) {
+// localPartPaths returns the ordered disk paths for a local single-file or split GGUF model.
+func (a *Agent) localPartPaths(file string) ([]string, error) {
 	dir := filepath.Join(a.dir, "models")
 	names := []string{file}
 	if m := localSplit.FindStringSubmatch(file); m != nil {
@@ -1387,23 +1439,36 @@ func (a *Agent) localHeader(file string) (*ModelInfo, error) {
 			names = append(names, localSplit.ReplaceAllString(file, fmt.Sprintf("-%05d-of-%s.gguf", i, m[2])))
 		}
 	}
-	var infos []*ModelInfo
-	for i, name := range names {
+	paths := make([]string, 0, len(names))
+	for _, name := range names {
 		path := filepath.Join(dir, name)
 		if a.isFound(name) {
 			path = a.modelPath(name)
 		}
-		_, err := os.Stat(path)
-		if err != nil {
+		if _, err := os.Stat(path); err != nil {
 			return nil, fmt.Errorf("%s is missing from the models folder", name)
 		}
+		paths = append(paths, path)
+	}
+	return paths, nil
+}
+
+// localHeader reads the blueprint of a model file in this computer's models folder,
+// following the other files when the model comes in several pieces.
+func (a *Agent) localHeader(file string) (*ModelInfo, error) {
+	paths, err := a.localPartPaths(file)
+	if err != nil {
+		return nil, err
+	}
+	var infos []*ModelInfo
+	for i, path := range paths {
 		hint := 0
 		if i > 0 {
 			hint = infos[0].Layers
 		}
 		info, err := readHeaderFile(path, hint)
 		if err != nil {
-			return nil, fmt.Errorf("%s does not look like a model file: %w", name, err)
+			return nil, fmt.Errorf("%s does not look like a model file: %w", filepath.Base(path), err)
 		}
 		infos = append(infos, info)
 	}

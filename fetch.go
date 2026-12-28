@@ -71,6 +71,22 @@ func hostOf(u string) string {
 	return u
 }
 
+type seedTokenCtxKey struct{}
+
+func withSeedToken(ctx context.Context, token string) context.Context {
+	if token == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, seedTokenCtxKey{}, token)
+}
+
+func seedToken(ctx context.Context) string {
+	if v, ok := ctx.Value(seedTokenCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
 func rangeGet(ctx context.Context, u string, start, end int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
@@ -78,7 +94,11 @@ func rangeGet(ctx context.Context, u string, start, end int64) (*http.Response, 
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	hfAuth(req)
+	if tok := seedToken(ctx); tok != "" {
+		req.Header.Set("X-Seed-Token", tok)
+	} else {
+		hfAuth(req)
+	}
 	res, err := dlClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -460,6 +480,7 @@ func (f *fnv64) Write(p []byte) {
 // SeedItem is one byte range of the model file that belongs in a worker's cache.
 type SeedItem struct {
 	URL  string `json:"url,omitempty"` // the file it is in, when the model comes as several files
+	Key  string `json:"key,omitempty"` // optional stable cache key when URL uses an ephemeral local proxy port
 	Off  int64  `json:"off"`
 	Size int64  `json:"size"`
 }
@@ -480,7 +501,12 @@ func seedCache(ctx context.Context, u, cacheDir string, items []SeedItem, jobs i
 		}
 		return u
 	}
-	key := func(it SeedItem) string { return fmt.Sprintf("%s#%d+%d", src(it), it.Off, it.Size) }
+	key := func(it SeedItem) string {
+		if it.Key != "" {
+			return it.Key
+		}
+		return fmt.Sprintf("%s#%d+%d", src(it), it.Off, it.Size)
+	}
 	var total, done atomic.Int64
 	var todo []SeedItem
 	for _, it := range items {

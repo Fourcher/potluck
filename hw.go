@@ -111,6 +111,8 @@ type NodeInfo struct {
 	SpeedLimit int `json:"speedLimit,omitempty"`
 	// MagnitudePath is non-empty when the optional Magnitude MoE backend binary is available on this node.
 	MagnitudePath string `json:"magnitudePath,omitempty"`
+	// MLXPath is non-empty when an Apple Silicon MLX backend (omlx / mlx_lm.server / mlx-lm) is available.
+	MLXPath string `json:"mlxPath,omitempty"`
 }
 
 // throttled says why a computer is too slowed down to be given work now, or "" when it is not

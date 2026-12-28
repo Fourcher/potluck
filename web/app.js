@@ -222,7 +222,10 @@ function activeCeilings() {
 function nodeCard(n) {
   const i = n.info, L = i.limits || {};
   const badge = n.role === "head" ? `<span class="badge ok">Runs the model</span>` : n.role === "worker" ? `<span class="badge ok">Holds part of the model</span>` : "";
-  const linkBadge = !n.isMain && n.online && n.linkMs > 0 ? `<span class="badge ${n.linkMs > 30 ? "warn" : ""}" title="Round-trip latency">${Math.round(n.linkMs)} ms${n.linkMode ? " · " + (n.linkMode === "direct" ? "Direct" : "Relayed") : ""}</span>` : "";
+  const tierLabel = { cabled: "Cabled", lan: "LAN", wifi: "Wi-Fi", tailscale: "Tailscale", wan: "WAN" }[n.linkTier] || "";
+  const rttText = n.linkUs > 0 && n.linkUs < 1000 ? `${n.linkUs} µs` : `${Math.round(n.linkMs)} ms`;
+  const linkBadge = !n.isMain && n.online && (n.linkMs > 0 || n.linkUs > 0) ? `<span class="badge ${n.linkTier === "cabled" ? "ok" : n.linkMs > 30 ? "warn" : ""}" title="Round-trip latency and link tier">${rttText}${tierLabel ? " · " + tierLabel : ""}${n.linkMode ? " · " + (n.linkMode === "direct" ? "Direct" : "Relayed") : ""}</span>` : "";
+  const bwBadge = n.online && n.memGBs > 0 ? `<span class="badge" title="Measured memory read bandwidth">${Math.round(n.memGBs)} GB/s</span>` : "";
   const lend = !n.online ? `<span class="muted">${esc(lastSeen(n.lastSeen))}${n.disconnectWhy ? " (" + esc(n.disconnectWhy) + ")" : ""}</span>` : !n.active ? `<span class="muted">${L.enabled ? "Resting (outside its hours)" : "Not lending"}</span>` : `Lends <b>${gb(n.offer)}</b> of memory, ${Math.max(1, Math.round((i.perfThreads || i.cores || 1) * (L.pedal || 0) / 100))} of ${i.perfThreads || i.cores || "?"} ${i.perfThreads ? "fast-core threads" : "cores"}`;
   const ver = i.version ? `<div class="small muted" style="margin-top:4px">Potluck ${esc(i.version)}</div>` : "";
   const updating = !!updatingNodes[i.id];
@@ -236,7 +239,7 @@ function nodeCard(n) {
   const logBox = nlog && nlog.open ? `<div style="margin-top:8px"><pre class="log">${esc(nlog.loading ? "Loading log…" : (nlog.text || "(No engine log yet)"))}</pre></div>` : "";
   return `<div class="card ${n.online ? "" : "off"}" data-node="${esc(i.id)}">
     <div class="row spread"><div class="row"><span class="dot ${n.online ? "on" : ""}" title="${n.online ? "Connected" : "Not connected"}"></span><h3>${esc(i.name)}</h3></div>
-      <div class="row">${linkBadge}${n.isMain ? `<span class="badge main">Main computer</span>` : ""}${badge}</div></div>
+      <div class="row">${bwBadge}${linkBadge}${n.isMain ? `<span class="badge main">Main computer</span>` : ""}${badge}</div></div>
     ${specs(i)}
     ${ver}<div class="lend">${lend}</div>${old}${slow}${noGPU}${therm}${ceilNote}${profileLine(n)}
     ${limitsUI(i.id, L, n.isMain)}
@@ -646,6 +649,7 @@ function localSettings() {
   const m = S.main, engines = (found.data && found.data.engines) || [];
   const mainNode = (m.nodes || []).find(n => n.isMain);
   const detectedMag = mainNode && mainNode.info ? mainNode.info.magnitudePath || "" : "";
+  const detectedMLX = mainNode && mainNode.info ? mainNode.info.mlxPath || "" : "";
   const opt = (v, label, on) => `<option value="${esc(v)}" ${on ? "selected" : ""}>${esc(label)}</option>`;
   const engSel = opt("", "Automatic: one already on this computer if it is new enough, else Potluck's own", !m.enginePath) + opt("potluck", "Always Potluck's own", m.enginePath === "potluck") +
     engines.filter(e => e.build).map(e => opt(e.path, `${e.path} (version ${e.build})`, m.enginePath === e.path)).join("");
@@ -656,7 +660,8 @@ function localSettings() {
       <span class="muted">It loads again by itself with your next message.</span></p>
     <p class="small" style="margin-top:10px"><label>AI engine when a model runs here alone <select data-local="engine" style="max-width:100%">${engSel}</select></label></p>
     <p class="small" style="margin-top:10px"><label>Magnitude MoE engine path (optional) <input type="text" data-local="magnitudepath" value="${esc(m.magnitudePath || "")}" placeholder="${esc(detectedMag || "/path/to/magnitude")}" style="min-width:280px"></label> <button class="btn sm quiet" data-a="magnitudepath">Save</button>${detectedMag && !m.magnitudePath ? ` <span class="muted">Detected: ${esc(detectedMag)}</span>` : ""}</p>
-    ${m.skyfall && (m.skyfall.supported || m.skyfall.installed) ? `<p class="small" style="margin-top:10px"><label>Skyfall Mac computer-use (ANE) <input type="text" data-local="skyfallpath" value="${esc(m.skyfallPath || "")}" placeholder="${esc(m.skyfall.appPath || "/Applications/Skyfall.app")}" style="min-width:280px"></label> <button class="btn sm quiet" data-a="skyfallpath">Save</button>${m.skyfall.appPath ? ` <button class="btn sm quiet" data-a="skyfallopen">Open Skyfall</button>` : ""}
+    <p class="small" style="margin-top:10px"><label>MLX path (Apple Silicon, optional) <input type="text" data-local="mlxpath" value="${esc(m.mlxPath || "")}" placeholder="${esc(detectedMLX || "/opt/homebrew/bin/omlx")}" style="min-width:280px"></label> <button class="btn sm quiet" data-a="mlxpath">Save</button>${detectedMLX && !m.mlxPath ? ` <span class="muted">Detected: ${esc(detectedMLX)}</span>` : ""}</p>
+    ${m.skyfall && (m.skyfall.supported || m.skyfall.installed) ? `<p class="small" style="margin-top:10px"><label>Skyfall Mac computer-use (ANE) <input type="text" data-local="skyfallpath" value="${esc(m.skyfallPath || "")}" placeholder="${esc(m.skyfall.appPath || "/Applications/Skyfall.app")}" style="min-width:280px"></label> <button class="btn sm quiet" data-a="skyfallpath">Save</button>${m.skyfall.appPath ? ` <button class="btn sm quiet" data-a="skyfallopen">Open Skyfall</button>` : ""}${m.skyfall.installed ? ` <button class="btn sm quiet" data-a="skyfalltest">Test read</button>` : ""}
       <span class="badge ${m.skyfall.socketReady ? "ok" : m.skyfall.installed ? "warn" : ""}">${m.skyfall.socketReady ? "Agents live" : m.skyfall.installed ? "Installed" : "Not installed"}</span>${m.skyfall.modelReady ? ` <span class="badge ok">ANE model ready</span>` : ""}
       <br><span class="muted">${esc(m.skyfall.note || "")}</span></p>` : ""}
     <p class="small" style="margin-top:10px"><label>Agent mode in the chat starts commands in <input type="text" data-local="agentdir" value="${esc(m.agentDir || "")}" style="min-width:300px"></label> <button class="btn sm quiet" data-a="agentdir">Save</button></p>
@@ -709,7 +714,7 @@ function details(inner) {
 function viewSheet() {
   if (!sheet) return "";
   if (sheet.loading) return `<div class="sheet" role="dialog" aria-modal="true" aria-label="Model layout"><div class="card"><p>Reading the model's blueprint and working out a layout…</p></div></div>`;
-  const p = sheet.plan, solo = sheet.solo, stream = sheet.stream, mag = sheet.magnitude, m = sheet.model, info = sheet.info;
+  const p = sheet.plan, solo = sheet.solo, stream = sheet.stream, mag = sheet.magnitude, mlx = sheet.mlx, m = sheet.model, info = sheet.info;
   const isLocal = m.source === "local";
   const go = isLocal ? "Run it" : "Download and run";
   const ctx = `<label class="small">Conversation memory <select id="ctx"><option value="0" selected>Automatic (as long as fits without slowing down)</option><option value="8192">8,192 tokens</option><option value="16384">16,384</option><option value="32768">32,768</option><option value="65536">65,536</option><option value="131072">131,072</option><option value="262144">262,144</option></select></label>`;
@@ -720,7 +725,7 @@ function viewSheet() {
       : `<div class="note">Fits in ${pName}'s memory, so it runs there${p.machines > 1 ? " with help from the others" : ""}.</div>`;
     body = `${verdict}${p.kvKeyQ8 ? `<p class="small muted">To fit, Potluck stores the conversation memory a little more compactly. Answers are practically the same.</p>` : ""}${details(planBar(p))}
       <div class="row" style="margin-top:16px">${ctx}<button class="btn" data-a="start">${go}</button>${isLocal ? "" : `<button class="btn ghost" data-a="prefetch" data-node="${esc(p.head || "")}" title="Download in the background without stopping the running model">Download only</button>`}</div>
-      <p class="muted small">${isLocal ? "The file is already on " + pName + (p.machines > 1 ? ". Helpers receive their share from it over your network, which is slower the first time than a download." : ", so nothing is downloaded.")
+      <p class="muted small">${isLocal ? "The file is already on " + pName + (p.machines > 1 ? ". Helpers pull their share directly from it over your network and cache it for fast restarts." : ", so nothing is downloaded.")
         : "Each computer downloads its own share. The first start takes as long as the download; later starts take a few minutes."}</p>`;
     if (p.needsPool && solo && solo.fits) {
       const sName = esc(headName(solo));
@@ -757,6 +762,14 @@ function viewSheet() {
       <p class="muted small">Uses the Magnitude single-device MoE engine: shared weights and active experts stay in ${n}'s memory while cold experts stream on demand from disk${mag.overflow > 0 ? ` (about ${gb(mag.overflow)} above its free memory)` : ""}. Runs on that one computer without network pooling.</p>
       ${onlyOpt ? `<div class="row" style="margin-top:12px">${ctx}<button class="btn" data-a="start" data-solo="magnitude:${esc(mag.head)}">${go} with Magnitude</button></div>`
         : `<button class="btn ghost" data-a="start" data-solo="magnitude:${esc(mag.head)}">Run with Magnitude on ${n}</button>`}`;
+  }
+  // Fifth way, optional solo Apple Silicon MLX backend.
+  if (mlx && mlx.fits) {
+    const n = esc(headName(mlx)), onlyOpt = !p.fits && !(solo && solo.fits) && !(stream && stream.fits) && !(mag && mag.fits);
+    body += `<h2 style="font-size:16px">${onlyOpt ? "It can run on " + n + " with MLX" : "Or: run on " + n + " with MLX"}</h2>
+      <p class="muted small">Uses Apple Silicon MLX unified memory on ${n} alone without network pooling.</p>
+      ${onlyOpt ? `<div class="row" style="margin-top:12px">${ctx}<button class="btn" data-a="start" data-solo="mlx:${esc(mlx.head)}">${go} with MLX</button></div>`
+        : `<button class="btn ghost" data-a="start" data-solo="mlx:${esc(mlx.head)}">Run with MLX on ${n}</button>`}`;
   }
   return `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(m.title || m.file)}" data-a="closesheet"><div class="card" data-stop>
     <div class="row spread"><h1 style="font-size:21px">${esc(m.title || m.file)}</h1><button class="link" data-a="closesheet">Close</button></div>
@@ -872,9 +885,12 @@ function viewRunMain() {
   if (rt.vision) rtChips.push("Vision");
   if (rt.stream) rtChips.push("InferSSD");
   if (rt.magnitude) rtChips.push("Magnitude");
+  if (rt.mlx) rtChips.push("MLX");
+  if (rt.splitMode === "row") rtChips.push("Row split");
+  if (rt.splitMode === "tensor") rtChips.push("Tensor split");
   const qBadge = q.active || q.waiting ? `<span class="badge ${q.waiting ? "warn" : "ok"}">${q.active || 0} active${q.waiting ? `, ${q.waiting} waiting` : ""}</span>` : "";
   return `<div class="row spread"><div><h1>${title} is running</h1>
-      <p class="muted">${p.magnitude ? `Running on ${pHead} with Magnitude.` : p.stream ? `Running on ${pHead}, streaming from its disk with InferSSD.` : p.solo ? `Running on ${pHead} alone${p.overflow > 0 ? `, reading about ${gb(p.overflow)} of it from disk as needed` : ""}.` : p.needsPool ? `Too big for the memory of any one of your computers. Pooled across ${p.machines}.` : `Running on ${p.machines || 1} ${p.machines > 1 ? "computers" : "computer"}.`}</p>
+      <p class="muted">${p.mlx ? `Running on ${pHead} with MLX.` : p.magnitude ? `Running on ${pHead} with Magnitude.` : p.stream ? `Running on ${pHead}, streaming from its disk with InferSSD.` : p.solo ? `Running on ${pHead} alone${p.overflow > 0 ? `, reading about ${gb(p.overflow)} of it from disk as needed` : ""}.` : p.needsPool ? `Too big for the memory of any one of your computers. Pooled across ${p.machines}.` : `Running on ${p.machines || 1} ${p.machines > 1 ? "computers" : "computer"}.`}</p>
       ${rtChips.length || qBadge ? `<div class="row small" style="margin-top:6px;gap:6px;flex-wrap:wrap">${rtChips.map(x => `<span class="badge">${esc(x)}</span>`).join("")}${qBadge}</div>` : ""}</div>
       <div class="row"><a class="btn" href="${esc(m.chatURL)}" target="_blank" rel="noopener">Open chat</a><button class="btn quiet" data-a="sleep" title="Free memory now; auto-wakes on next message">Sleep</button><button class="btn ghost" data-a="stop">Stop</button><button class="btn ghost" data-a="yieldall" title="Unload main model, crew, and helper across all nodes">Yield all</button></div></div>
     ${m.stale ? `<div class="banner"><div class="row spread"><div>A pedal changed on a computer that is part of this model. It takes effect when the model is laid out again.</div><button class="btn" data-a="again">Apply now</button></div></div>` : ""}
@@ -1054,7 +1070,7 @@ const actions = {
     const c = S.main.cluster, m = c.model || S.main.lastModel;
     if (m) {
       logText = "";
-      const solo = c.plan && c.plan.magnitude ? "magnitude:" + c.plan.head : c.plan && c.plan.stream ? "stream:" + c.plan.head : c.plan && c.plan.solo ? c.plan.head : "";
+      const solo = c.plan && c.plan.mlx ? "mlx:" + c.plan.head : c.plan && c.plan.magnitude ? "magnitude:" + c.plan.head : c.plan && c.plan.stream ? "stream:" + c.plan.head : c.plan && c.plan.solo ? c.plan.head : "";
       act(() => api("/api/start", { ...m, ctx: S.main.lastCtx || 0, solo }));
     }
   },
@@ -1148,8 +1164,14 @@ const actions = {
     }).catch(e => toast(e.message));
   },
   magnitudepath() { const v = $("[data-local=magnitudepath]").value.trim(); act(() => api("/api/local", { magnitudePath: v }).then(() => toast(v ? "Magnitude path saved" : "Magnitude path cleared"))); },
+  mlxpath() { const v = $("[data-local=mlxpath]").value.trim(); act(() => api("/api/local", { mlxPath: v }).then(() => toast(v ? "MLX path saved" : "MLX path cleared"))); },
   skyfallpath() { const v = $("[data-local=skyfallpath]").value.trim(); act(() => api("/api/local", { skyfallPath: v }).then(() => toast(v ? "Skyfall path saved" : "Skyfall path cleared"))); },
   skyfallopen() { act(() => api("/api/skyfall", { action: "open" }).then(() => toast("Opened Skyfall. Turn on Settings > Agents to connect."))); },
+  skyfalltest() {
+    api("/api/skyfall", { action: "test" })
+      .then(r => toast(r && r.preview ? "Skyfall mac_look OK: " + String(r.preview).slice(0, 120) : "Skyfall mac_look succeeded."))
+      .catch(e => toast("Skyfall test failed: " + e.message));
+  },
   tasklimits() {
     const maxSteps = parseInt(($("[data-local=maxsteps]") || {}).value, 10) || 0;
     const thinkBudget = Math.max(0, parseInt(($("[data-local=thinkbudget]") || {}).value, 10) || 0);

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -88,8 +89,11 @@ type Node struct {
 	prepNext   time.Time
 	LastSeen   time.Time `json:"lastSeen"`
 	// LinkMs is the average round trip to this computer over the last couple of minutes,
-	// jitter included. 0 until measured.
+	// jitter included. 0 until measured. LinkUs stores microsecond precision for link-tier checks.
 	LinkMs        float64 `json:"linkMs"`
+	LinkUs        int64   `json:"linkUs,omitempty"`
+	LinkTier      string  `json:"linkTier,omitempty"` // cabled | lan | wifi | tailscale | wan
+	MemGBs        float64 `json:"memGBs,omitempty"`   // measured memory read bandwidth from Profile
 	LinkMode      string  `json:"linkMode,omitempty"` // direct | relay
 	DisconnectWhy string  `json:"disconnectWhy,omitempty"`
 	rtts          []float64
@@ -114,14 +118,16 @@ type Step struct {
 }
 
 type RuntimeSummary struct {
-	Ctx       int  `json:"ctx,omitempty"`
-	KVKeyQ8   bool `json:"kvKeyQ8,omitempty"`
-	KVValQ8   bool `json:"kvValQ8,omitempty"`
-	OpOffload bool `json:"opOffload,omitempty"`
-	MTP       bool `json:"mtp,omitempty"`
-	Vision    bool `json:"vision,omitempty"`
-	Stream    bool `json:"stream,omitempty"`
-	Magnitude bool `json:"magnitude,omitempty"`
+	Ctx       int    `json:"ctx,omitempty"`
+	KVKeyQ8   bool   `json:"kvKeyQ8,omitempty"`
+	KVValQ8   bool   `json:"kvValQ8,omitempty"`
+	OpOffload bool   `json:"opOffload,omitempty"`
+	MTP       bool   `json:"mtp,omitempty"`
+	Vision    bool   `json:"vision,omitempty"`
+	Stream    bool   `json:"stream,omitempty"`
+	Magnitude bool   `json:"magnitude,omitempty"`
+	MLX       bool   `json:"mlx,omitempty"`
+	SplitMode string `json:"splitMode,omitempty"`
 }
 
 // ClusterState is the running (or starting) model.
@@ -445,7 +451,7 @@ func (h *Host) serveControl(c *tls.Conn, fp string, hello Hello) {
 		n.peer.Close()
 	}
 	n.peer, n.Online, n.LastSeen = peer, true, time.Now()
-	n.NoGPU, n.rtts, n.LinkMs, n.LinkMode, n.DisconnectWhy = false, nil, 0, "", ""
+	n.NoGPU, n.rtts, n.LinkMs, n.LinkUs, n.LinkTier, n.LinkMode, n.DisconnectWhy = false, nil, 0, 0, "", "", ""
 	if n.Info.ID == "" {
 		n.Info = NodeInfo{ID: fp, Name: name, OS: hello.OS, Version: hello.Version}
 	} else if hello.Version != "" {
@@ -536,7 +542,9 @@ func (h *Host) refreshNode(id string) {
 		// Time a request that costs the helper nothing: that is the connection alone.
 		t := time.Now()
 		if h.call(id, "ping", nil, nil, 5*time.Second) == nil {
-			ms := float64(time.Since(t).Microseconds()) / 1000
+			us := time.Since(t).Microseconds()
+			ms := float64(us) / 1000
+			cabledIPs := localCabledIPs()
 			h.mu.Lock()
 			if n := h.nodes[id]; n != nil {
 				n.rtts = append(n.rtts, ms)
@@ -548,6 +556,13 @@ func (h *Host) refreshNode(id string) {
 					sum += v
 				}
 				n.LinkMs = sum / float64(len(n.rtts))
+				n.LinkUs = int64(math.Round(n.LinkMs * 1000))
+				remoteAddr, localHost := "", ""
+				if n.peer != nil && n.peer.c != nil {
+					remoteAddr = n.peer.c.RemoteAddr().String()
+					localHost = addrHost(n.peer.c.LocalAddr())
+				}
+				n.LinkTier = classifyLinkTier(n.LinkUs, cabledIPs[localHost], remoteAddr)
 			}
 			h.mu.Unlock()
 		}
@@ -1212,11 +1227,22 @@ func (h *Host) planNodes() []PlanNode {
 		}
 		pn := PlanNode{ID: id, Name: n.Info.Name, CPUBytes: cpu, GPUBytes: gpu, Unified: uni, Cores: n.Info.Cores,
 			TwoDev: twoDev(n.Info), HasGPU: n.Info.usableGPU() != nil, RAMTotal: int64(n.Info.RAMTotal), LinkMs: n.LinkMs,
+			LinkUs: n.LinkUs, Cabled: n.LinkTier == "cabled",
 			DiskFree: int64(n.Info.DiskFree)}
+		if h.cfg != nil {
+			if prof := h.cfg.Get().Profiles[id]; prof != nil && !prof.Stale(n.Info) && prof.MemGBs > 0 {
+				pn.MemGBs = prof.MemGBs
+				n.MemGBs = prof.MemGBs
+			}
+		}
 		pn.StreamVariant, pn.StreamWhy = streamVariant(n.Info)
 		pn.MagnitudeOK = n.Info.MagnitudePath != ""
 		if !pn.MagnitudeOK {
 			pn.MagnitudeWhy = "not installed (install magnitude or set its path in settings)"
+		}
+		pn.MLXOK = n.Info.MLXPath != ""
+		if !pn.MLXOK {
+			pn.MLXWhy = "not installed (install mlx-lm or omlx on Apple Silicon)"
 		}
 		if n.NoGPU && !uni {
 			pn.GPUBytes, pn.TwoDev, pn.HasGPU = 0, false, false
@@ -1318,7 +1344,7 @@ func (h *Host) planFor(info *ModelInfo, solo, head string) *Plan {
 	// Too big as it is: try again with the conversation memory's keys stored in 8 bits
 	// (about a quarter less memory, close to no loss in quality, and it works on every
 	// device, unlike 8-bit values, which need flash attention).
-	if !p.Fits && !info.KVKeyQ8 && !p.Stream && !p.Magnitude && info.ContextTotal(max(info.PlanCtx, 1)) > 0 {
+	if !p.Fits && !info.KVKeyQ8 && !p.Stream && !p.Magnitude && !p.MLX && info.ContextTotal(max(info.PlanCtx, 1)) > 0 {
 		sq := *info
 		sq.KVKeyQ8 = true
 		if q := h.planForKV(&sq, solo, head); q.Fits {
@@ -1363,6 +1389,17 @@ func (h *Host) planForKV(info *ModelInfo, solo, head string) *Plan {
 		for _, n := range nodes {
 			if n.ID == id {
 				return planMagnitude(info, n, head == id)
+			}
+		}
+		return &Plan{Reason: "That computer is not available right now."}
+	}
+	if id, ok := mlxChoice(solo); ok {
+		if head != "" && head != id {
+			return &Plan{Reason: "The model file is on another computer; MLX can only run on the computer that holds it."}
+		}
+		for _, n := range nodes {
+			if n.ID == id {
+				return planMLX(info, n, head == id)
 			}
 		}
 		return &Plan{Reason: "That computer is not available right now."}
@@ -1633,6 +1670,9 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 					ni.GPUs[i].Usable = false // install the plain build
 				}
 			}
+			if plan.MLX {
+				return h.callCtx(pctx, p.id, "ensure_mlx", nil, nil, time.Minute)
+			}
 			if plan.Magnitude {
 				return h.callCtx(pctx, p.id, "ensure_magnitude", nil, nil, time.Minute)
 			}
@@ -1686,11 +1726,24 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 	case local && len(plan.WorkerOrder) == 0:
 		text = "Finding the model file"
 	case local:
-		text = "Getting the helpers ready (the head sends them their share)"
+		text = "Seeding the helpers from the head over your network"
 	case len(parts) == 1:
 		text = "Downloading the model"
 	}
 	done = h.step(text)
+	var localSeedToken string
+	if local && len(plan.WorkerOrder) > 0 {
+		var seedInfo struct {
+			Token string `json:"token"`
+			Parts int    `json:"parts"`
+		}
+		if err := h.callCtx(ctx, plan.Head, "start_local_seed", map[string]string{"file": model.File}, &seedInfo, 30*time.Second); err == nil {
+			localSeedToken = seedInfo.Token
+			defer func() {
+				_ = h.call(plan.Head, "stop_local_seed", nil, nil, 15*time.Second)
+			}()
+		}
+	}
 	split := parseSplit(plan.TensorSplit)
 	if err := parallelDo(ctx, parts, func(pctx context.Context, p part) error {
 		if p.isHead {
@@ -1709,8 +1762,8 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		if err := h.callCtx(pctx, p.id, "start_rpc", nil, &res, time.Minute); err != nil {
 			return err
 		}
-		if local {
-			return nil // nothing to download from: the head pushes this share over the network
+		if local && localSeedToken == "" {
+			return nil // head could not open local seed range server: fall back to RPC push
 		}
 		var items []SeedItem
 		for _, t := range info.Tensors {
@@ -1726,13 +1779,22 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 			}
 			if dev := deviceOfLayer(layer, info.EngineLayers(), plan.NGL, split); dev >= 0 && dev < len(plan.DevOwner) && plan.DevOwner[dev] == p.id {
 				it := SeedItem{Off: t.Off, Size: t.Size}
-				if t.Part < len(model.Parts) {
+				if local {
+					it.URL = fmt.Sprintf("/part/%d", t.Part)
+					it.Key = fmt.Sprintf("local:%s:%s:%d#%d+%d", plan.Head, model.File, t.Part, t.Off, t.Size)
+				} else if t.Part < len(model.Parts) {
 					it.URL = model.Parts[t.Part].URL
 				}
 				items = append(items, it)
 			}
 		}
-		if err := h.callCtx(pctx, p.id, "seed", SeedReq{URL: model.URL, Items: items, HFKey: currentHFKey()}, nil, 24*time.Hour); err != nil {
+		var sreq SeedReq
+		if local {
+			sreq = SeedReq{Peer: plan.Head, Token: localSeedToken, Items: items}
+		} else {
+			sreq = SeedReq{URL: model.URL, Items: items, HFKey: currentHFKey()}
+		}
+		if err := h.callCtx(pctx, p.id, "seed", sreq, nil, 24*time.Hour); err != nil {
 			if pctx.Err() != nil {
 				return pctx.Err()
 			}
@@ -1780,12 +1842,12 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		}
 	}
 	h.mu.Unlock()
-	req := StartHeadReq{File: model.File, Vision: model.Vision, HFKey: currentHFKey(), Workers: plan.WorkerOrder, NGL: ngl, Split: plan.TensorSplit, Ctx: ctxSize, RPCDevices: rpcDevs, Stream: plan.Stream, Magnitude: plan.Magnitude, DenseBytes: info.denseBytes(), KVKeyQ8: plan.KVKeyQ8,
-		ExpertCPU: plan.ExpertCPU, Sampling: samplingArgs(info), MTP: info.MTP && !plan.Stream && !plan.Magnitude,
+	req := StartHeadReq{File: model.File, Vision: model.Vision, HFKey: currentHFKey(), Workers: plan.WorkerOrder, NGL: ngl, Split: plan.TensorSplit, SplitMode: plan.SplitMode, Ctx: ctxSize, RPCDevices: rpcDevs, Stream: plan.Stream, Magnitude: plan.Magnitude, MLX: plan.MLX, DenseBytes: info.denseBytes(), KVKeyQ8: plan.KVKeyQ8,
+		ExpertCPU: plan.ExpertCPU, Sampling: samplingArgs(info), MTP: info.MTP && !plan.Stream && !plan.Magnitude && !plan.MLX,
 		// Every hardware thread except where it measured slower: the disk in play, or pooled with
 		// whole layers on the head's processor (see threadsFor).
 		AllThreads: plan.Overflow == 0 && !(!plan.Solo && len(plan.Shares) > 0 && plan.Shares[0].CPULayers > 0)}
-	if req.MTP && info.NextN > 0 && !plan.Stream && !plan.Magnitude {
+	if req.MTP && info.NextN > 0 && !plan.Stream && !plan.Magnitude && !plan.MLX {
 		// The predictor's layers (the file's last NextN): their experts stay in memory like the
 		// others' when the plan keeps experts there, and the rest goes where the layers go.
 		for l := max(0, info.Layers-info.NextN); l < info.Layers && l < len(info.LayerBytes); l++ {
@@ -1816,7 +1878,7 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 	// Check the start against the engine's own report of what it will allocate on each device
 	// (this computer's cards, and each helper's share through its engine), and shrink the
 	// prompt batch or the conversation memory until it truly fits.
-	if !plan.Stream && !plan.Magnitude && (ngl > 0 || len(plan.WorkerOrder) > 0) {
+	if !plan.Stream && !plan.Magnitude && !plan.MLX && (ngl > 0 || len(plan.WorkerOrder) > 0) {
 		if len(plan.WorkerOrder) == 0 {
 			done = h.step("Checking that it fits on the graphics card")
 		} else {
@@ -1888,6 +1950,8 @@ func (h *Host) start(ctx context.Context, model ModelRef, ctxSize int, solo stri
 		Vision:    req.Vision != nil,
 		Stream:    req.Stream,
 		Magnitude: req.Magnitude,
+		MLX:       req.MLX,
+		SplitMode: req.SplitMode,
 	}
 	h.mu.Unlock()
 	deadline := time.Now().Add(3 * time.Hour)

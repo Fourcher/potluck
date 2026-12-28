@@ -507,6 +507,35 @@ func (a *Agent) engineCmd(bin string, args ...string) *exec.Cmd {
 	return a.engineCmdContext(context.Background(), bin, args...)
 }
 
+// rpcEngineEnv appends safe wire-compatible RPC/MTP optimization flags for llama-server and
+// ggml-rpc-server without overwriting any variable the user already set in the environment.
+// Stock llama.cpp ignores unknown variables; patched RPC/MTP engines activate command packing,
+// coalescing, pipelined gets, graph inputs, fast keys, MTP reuse, and KV alignment.
+func rpcEngineEnv(existing []string) []string {
+	defaults := [][2]string{
+		{"GGML_RPC_PACK_COMMANDS", "1"},
+		{"GGML_RPC_COALESCE", "1"},
+		{"GGML_RPC_PIPELINE_GETS", "1"},
+		{"GGML_RPC_GRAPH_INPUTS", "1"},
+		{"GGML_RPC_FAST_KEYS", "1"},
+		{"LLAMA_MTP_REUSE", "1"},
+		{"LLAMA_KV_ALIGN", "1"},
+	}
+	seen := make(map[string]bool, len(existing))
+	for _, kv := range existing {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			seen[k] = true
+		}
+	}
+	var add []string
+	for _, d := range defaults {
+		if !seen[d[0]] {
+			add = append(add, d[0]+"="+d[1])
+		}
+	}
+	return add
+}
+
 func (a *Agent) engineCmdContext(ctx context.Context, bin string, args ...string) *exec.Cmd {
 	binDir := filepath.Dir(bin)
 	var cmd *exec.Cmd
@@ -518,10 +547,14 @@ func (a *Agent) engineCmdContext(ctx context.Context, bin string, args ...string
 	}
 	cmd.Dir = binDir // engine backends are looked up next to the program and in the current folder
 	cmd.Env = append(os.Environ(), "LLAMA_CACHE="+filepath.Join(a.dir, "cache"), "HF_HUB_CACHE="+filepath.Join(a.dir, "cache", "hub"))
-	if strings.HasPrefix(strings.ToLower(filepath.Base(bin)), "inferssd") {
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(bin), ".exe"))
+	if base == "llama-server" || base == "ggml-rpc-server" || base == "rpc-server" {
+		cmd.Env = append(cmd.Env, rpcEngineEnv(cmd.Env)...)
+	}
+	if strings.HasPrefix(base, "inferssd") {
 		cmd.Env = append(cmd.Env, a.streamEnv()...)
 	}
-	isMagnitude := strings.HasPrefix(strings.ToLower(filepath.Base(bin)), "magnitude")
+	isMagnitude := strings.HasPrefix(base, "magnitude")
 	if !isMagnitude && a.cfg != nil {
 		if cfgMag := strings.TrimSpace(a.cfg.Get().MagnitudePath); cfgMag != "" && filepath.Clean(bin) == filepath.Clean(cfgMag) {
 			isMagnitude = true
