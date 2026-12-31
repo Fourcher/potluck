@@ -1,6 +1,6 @@
 {
  "version": 1,
- "updated": "2026-12-30T16:59Z",
+ "updated": "2026-12-31T17:11Z",
  "source": "Hugging Face public API (downloads, likes and trending as Hugging Face reports them)",
  "picks": [
   {
@@ -151,147 +151,147 @@
   {
    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
    "downloads": 50615288,
-   "likes": 5317,
+   "likes": 5438,
    "created": "2026-12-03"
-  },
-  {
-   "repo": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
-   "downloads": 206344,
-   "likes": 664,
-   "created": "2026-12-22"
   },
   {
    "repo": "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
    "downloads": 1108093,
-   "likes": 446,
+   "likes": 514,
    "created": "2026-12-24"
   },
   {
-   "repo": "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
-   "downloads": 1775737,
-   "likes": 725,
-   "created": "2026-12-21"
+   "repo": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+   "downloads": 206344,
+   "likes": 733,
+   "created": "2026-12-22"
   },
   {
    "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
    "downloads": 21597927,
-   "likes": 5405,
+   "likes": 5515,
    "created": "2026-12-04"
   },
   {
    "repo": "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
    "downloads": 5452011,
-   "likes": 1418,
+   "likes": 1494,
    "created": "2026-12-18"
-  },
-  {
-   "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
-   "downloads": 4523281,
-   "likes": 1216,
-   "created": "2026-12-18"
-  },
-  {
-   "repo": "LoyalAI/loyal-6gb",
-   "downloads": 611538,
-   "likes": 1264,
-   "created": "2026-12-16"
   },
   {
    "repo": "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
    "downloads": 198772,
-   "likes": 305,
+   "likes": 376,
    "created": "2026-12-22"
   },
   {
-   "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
-   "downloads": 3334842,
-   "likes": 503,
-   "created": "2026-12-22"
+   "repo": "LoyalAI/loyal-6gb",
+   "downloads": 611538,
+   "likes": 1317,
+   "created": "2026-12-16"
+  },
+  {
+   "repo": "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+   "downloads": 1775737,
+   "likes": 774,
+   "created": "2026-12-21"
+  },
+  {
+   "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+   "downloads": 4523281,
+   "likes": 1277,
+   "created": "2026-12-18"
   },
   {
    "repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
    "downloads": 13229152,
-   "likes": 2269,
+   "likes": 2348,
    "created": "2026-12-04"
   },
   {
-   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
-   "downloads": 8377118,
-   "likes": 2994,
-   "created": "2026-12-05"
+   "repo": "openbmb/MiniCPM-o-5_5-gguf",
+   "downloads": 32101,
+   "likes": 173,
+   "created": "2026-12-28"
+  },
+  {
+   "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+   "downloads": 1257602,
+   "likes": 1321,
+   "created": "2026-12-14"
   }
  ],
  "new": [
   {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "downloads": 8377118,
+   "likes": 3039,
+   "created": "2026-12-05"
+  },
+  {
    "repo": "orcarouter/Qwen4-35B-A3B-abliterated-GGUF",
    "downloads": 624114,
-   "likes": 1980,
+   "likes": 1993,
    "created": "2026-12-04"
   },
   {
    "repo": "strata-engine/Qwen4-35B-A3B-Strata",
    "downloads": 3096519,
-   "likes": 1545,
+   "likes": 1554,
    "created": "2026-12-04"
-  },
-  {
-   "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
-   "downloads": 1257602,
-   "likes": 1244,
-   "created": "2026-12-14"
   },
   {
    "repo": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
    "downloads": 807984,
-   "likes": 966,
+   "likes": 974,
    "created": "2026-12-04"
   },
   {
    "repo": "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF",
    "downloads": 5081170,
-   "likes": 935,
+   "likes": 951,
    "created": "2026-12-09"
-  },
-  {
-   "repo": "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
-   "downloads": 4276572,
-   "likes": 918,
-   "created": "2026-12-05"
   },
   {
    "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
    "downloads": 2399480,
-   "likes": 902,
+   "likes": 937,
    "created": "2026-12-14"
+  },
+  {
+   "repo": "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+   "downloads": 4276572,
+   "likes": 927,
+   "created": "2026-12-05"
   },
   {
    "repo": "SC117/Qwen4-35B-A3B-abliterated-Strata",
    "downloads": 1330686,
-   "likes": 878,
+   "likes": 885,
    "created": "2026-12-04"
   },
   {
    "repo": "banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF",
    "downloads": 1071690,
-   "likes": 827,
+   "likes": 834,
    "created": "2026-12-08"
   },
   {
    "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
    "downloads": 3891903,
-   "likes": 786,
+   "likes": 822,
    "created": "2026-12-18"
   },
   {
    "repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
    "downloads": 4254084,
-   "likes": 773,
+   "likes": 788,
    "created": "2026-12-04"
   },
   {
    "repo": "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
    "downloads": 3587369,
-   "likes": 760,
+   "likes": 770,
    "created": "2026-12-07"
   }
  ],
@@ -299,73 +299,73 @@
   {
    "repo": "ego-ai/Gemma-4-31B-Persona-Voice-GGUF",
    "downloads": 22552943,
-   "likes": 556,
+   "likes": 563,
    "created": "2026-12-10"
   },
   {
    "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
    "downloads": 9702375,
-   "likes": 1934,
+   "likes": 1939,
    "created": "2026-08-26"
   },
   {
    "repo": "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF",
    "downloads": 9478673,
-   "likes": 755,
+   "likes": 762,
    "created": "2026-12-04"
   },
   {
    "repo": "unsloth/Inkling-2-Mini-GGUF",
    "downloads": 8976993,
-   "likes": 2348,
+   "likes": 2358,
    "created": "2026-11-20"
   },
   {
    "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
    "downloads": 7813224,
-   "likes": 1306,
+   "likes": 1310,
    "created": "2026-09-07"
   },
   {
    "repo": "0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF",
    "downloads": 6576103,
-   "likes": 1130,
+   "likes": 1147,
    "created": "2026-08-14"
   },
   {
    "repo": "bartowski/TheDrummer_Artemis-31B-v1.2-GGUF",
    "downloads": 6431903,
-   "likes": 69,
+   "likes": 72,
    "created": "2026-09-25"
   },
   {
    "repo": "turintech/Nemotron-3.5-Bolt-E4B-Artemis-GGUF",
    "downloads": 6196272,
-   "likes": 46,
+   "likes": 50,
    "created": "2026-10-28"
   },
   {
    "repo": "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF",
    "downloads": 5877067,
-   "likes": 374,
+   "likes": 378,
    "created": "2026-12-04"
   },
   {
    "repo": "ornith-ai/Ornith-1.5-9B-GGUF",
    "downloads": 5819623,
-   "likes": 3541,
+   "likes": 3547,
    "created": "2026-08-19"
   },
   {
    "repo": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
    "downloads": 5751801,
-   "likes": 3012,
+   "likes": 3020,
    "created": "2026-08-16"
   },
   {
    "repo": "unsloth/Qwen3.5-9B-GGUF",
-   "downloads": 4724589,
-   "likes": 1277,
+   "downloads": 4873639,
+   "likes": 1292,
    "created": "2026-02-28"
   }
  ],
